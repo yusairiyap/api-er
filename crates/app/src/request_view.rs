@@ -247,10 +247,14 @@ impl RequestView {
         cx: &mut Context<Self>,
     ) {
         match e {
-            InputEvent::PressEnter { .. } => self.send(window, cx),
-            InputEvent::Change => {
+            InputEvent::PressEnter { .. } if !url.read(cx).value().trim_start().starts_with("curl ") => {
+                self.send(window, cx)
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Change => {
                 let v = url.read(cx).value().to_string();
-                if self.req.protocol == Protocol::Http && v.trim_start().starts_with("curl ") {
+                // Pasted, or typed and finished with Enter. Not on every key while typing.
+                let whole = matches!(e, InputEvent::PressEnter { .. }) || v.len() > self.req.url.len() + 8;
+                if whole && self.req.protocol == Protocol::Http && v.trim_start().starts_with("curl ") {
                     match curl::parse(&v) {
                         Ok(mut r) => {
                             r.id = self.req.id.clone();
