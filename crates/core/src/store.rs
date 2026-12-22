@@ -1,0 +1,312 @@
+//! Everything api-er remembers, as readable JSON files in one folder.
+//!
+//! ```text
+//! settings.json  session.json  globals.json  history.json  logs.json
+//! collections/<id>.json   environments/<id>.json
+//! ```
+
+use crate::http::HttpDefaults;
+use crate::*;
+use anyhow::{Context as _, Result};
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Simple hides tools, it never disables data: switching back shows everything again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Simple,
+    Power,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tools {
+    pub scripts: bool,
+    pub runner: bool,
+    pub load: bool,
+    pub logs: bool,
+    pub telnet: bool,
+    pub panes: bool,
+    pub console: bool,
+    pub history: bool,
+    pub examples: bool,
+    pub request_options: bool,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self::preset(Mode::Simple)
+    }
+}
+
+impl Tools {
+    pub fn preset(m: Mode) -> Self {
+        let p = m == Mode::Power;
+        Self {
+            scripts: p,
+            runner: true,
+            load: p,
+            logs: p,
+            telnet: p,
+            panes: p,
+            console: p,
+            history: true,
+            examples: true,
+            request_options: p,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub onboarded: bool,
+    pub look: Look,
+    /// Accent name from the app's palette, or `#rrggbb`.
+    pub accent: String,
+    /// 1.0 is 100%.
+    pub scale: f32,
+    pub code_size: f32,
+    pub animations: bool,
+    pub mode: Mode,
+    pub tools: Tools,
+    pub wrap_lines: bool,
+    pub side_by_side: bool,
+    pub verify_tls: bool,
+    pub follow_redirects: bool,
+    pub timeout_ms: u64,
+    pub proxy: String,
+    pub history_limit: usize,
+    pub redact_logs: bool,
+    pub active_env: Option<Id>,
+    pub sidebar_open: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let d = HttpDefaults::default();
+        Self {
+            onboarded: false,
+            look: Look::System,
+            accent: "Lagoon".into(),
+            scale: 1.0,
+            code_size: 13.0,
+            animations: true,
+            mode: Mode::Simple,
+            tools: Tools::default(),
+            wrap_lines: true,
+            side_by_side: false,
+            verify_tls: d.verify_tls,
+            follow_redirects: d.follow_redirects,
+            timeout_ms: d.timeout_ms,
+            proxy: d.proxy,
+            history_limit: 200,
+            redact_logs: true,
+            active_env: None,
+            sidebar_open: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn http(&self) -> HttpDefaults {
+        HttpDefaults {
+            verify_tls: self.verify_tls,
+            follow_redirects: self.follow_redirects,
+            timeout_ms: self.timeout_ms,
+            proxy: self.proxy.clone(),
+        }
+    }
+}
+
+/// An open tab. Unsaved edits are part of it, so closing the app loses nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TabState {
+    pub request: Request,
+    pub pinned: bool,
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PaneState {
+    pub tabs: Vec<TabState>,
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Session {
+    pub panes: Vec<PaneState>,
+    #[serde(default)]
+    pub expanded: Vec<Id>,
+}
+
+/// A past request, small enough to keep a few hundred of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub at: chrono::DateTime<chrono::Local>,
+    pub status: u16,
+    pub ok: bool,
+    pub ms: f64,
+    pub request: Request,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+/// Ids become file names, so anything unusual (from an imported file) is replaced.
+fn safe(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
+impl Store {
+    /// `API_ER_HOME`, else a `data` folder beside the exe (portable), else the user profile.
+    pub fn default_dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("API_ER_HOME") {
+            return d.into();
+        }
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("data")))
+            && d.is_dir()
+        {
+            return d;
+        }
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join(".config")));
+        base.unwrap_or_default().join("api-er")
+    }
+
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        for d in ["collections", "environments"] {
+            std::fs::create_dir_all(dir.join(d))
+                .with_context(|| format!("Cannot create {}", dir.display()))?;
+        }
+        Ok(Self { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Load `<name>.json`. A damaged file is set aside as `.bad`, never overwritten.
+    pub fn load<T: DeserializeOwned + Default>(&self, name: &str) -> T {
+        read(&self.dir.join(format!("{name}.json"))).unwrap_or_default()
+    }
+
+    pub fn save<T: Serialize>(&self, name: &str, v: &T) -> Result<()> {
+        write(&self.dir.join(format!("{name}.json")), v)
+    }
+
+    pub fn collections(&self) -> Vec<Collection> {
+        let mut v: Vec<Collection> = self.all("collections");
+        v.sort_by_key(|c| c.root.name.to_lowercase());
+        v
+    }
+
+    pub fn environments(&self) -> Vec<Environment> {
+        let mut v: Vec<Environment> = self.all("environments");
+        v.sort_by_key(|e| e.name.to_lowercase());
+        v
+    }
+
+    fn all<T: DeserializeOwned>(&self, sub: &str) -> Vec<T> {
+        let dir = std::fs::read_dir(self.dir.join(sub)).into_iter().flatten().flatten();
+        dir.map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| read(&p))
+            .collect()
+    }
+
+    pub fn save_collection(&self, c: &Collection) -> Result<()> {
+        write(&self.dir.join("collections").join(format!("{}.json", safe(&c.root.id))), c)
+    }
+
+    pub fn save_environment(&self, e: &Environment) -> Result<()> {
+        write(&self.dir.join("environments").join(format!("{}.json", safe(&e.id))), e)
+    }
+
+    /// Deleted items move to `trash/` so a wrong click can be undone by hand.
+    pub fn trash(&self, sub: &str, id: &str) -> Result<()> {
+        let name = format!("{}.json", safe(id));
+        let bin = self.dir.join("trash");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::rename(self.dir.join(sub).join(&name), bin.join(format!("{sub}-{name}")))?;
+        Ok(())
+    }
+}
+
+fn read<T: DeserializeOwned>(p: &Path) -> Option<T> {
+    let bytes = std::fs::read(p).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("api-er: {} is damaged ({e}), kept as .bad", p.display());
+            let _ = std::fs::rename(p, p.with_extension("bad"));
+            None
+        }
+    }
+}
+
+/// Write beside the target, then swap, so a crash never leaves half a file.
+fn write<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)
+        .with_context(|| format!("Cannot write {}", p.display()))?;
+    std::fs::rename(&tmp, p).with_context(|| format!("Cannot write {}", p.display()))?;
+    Ok(())
+}
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_loads_and_survives_damage() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let mut c = Collection::new("A");
+        c.root.id = "../evil".into();
+        c.root.items.push(Item::Request(Box::default()));
+        s.save_collection(&c).unwrap();
+        assert_eq!(s.collections(), vec![c.clone()]);
+        assert!(d.path().join("collections/___evil.json").exists());
+        s.trash("collections", &c.root.id).unwrap();
+        assert!(s.collections().is_empty());
+
+        std::fs::write(d.path().join("settings.json"), "{oops").unwrap();
+        assert_eq!(s.load::<Settings>("settings"), Settings::default());
+        assert!(d.path().join("settings.bad").exists());
+        std::fs::write(d.path().join("settings.json"), r#"{"scale":1.5}"#).unwrap();
+        assert_eq!(s.load::<Settings>("settings").scale, 1.5);
+    }
+
+    #[test]
+    fn tree_moves() {
+        let mut c = Collection::new("A");
+        let (r1, r2) = (Request::default(), Request::default());
+        let mut f = Folder::new("F");
+        f.items.push(Item::Request(Box::new(r1.clone())));
+        c.root.items.extend([Item::Folder(f), Item::Request(Box::new(r2.clone()))]);
+        let it = c.take(&r1.id).unwrap();
+        c.insert_after(&r2.id, it).unwrap();
+        assert_eq!(c.requests(None).iter().map(|r| &r.id).collect::<Vec<_>>(), [&r2.id, &r1.id]);
+        assert_eq!(c.path_to(&r1.id).unwrap().len(), 1);
+    }
+}

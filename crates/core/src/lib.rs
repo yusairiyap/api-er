@@ -1,0 +1,19 @@
+//! Engine behind api-er. Nothing in this crate knows about the UI, so every
+//! feature here can be tested with plain `cargo test -p api-er-core`.
+
+pub mod cloudwatch;
+pub mod codegen;
+pub mod curl;
+pub mod http;
+pub mod logs;
+pub mod model;
+pub mod postman;
+pub mod runner;
+pub mod script;
+pub mod send;
+pub mod store;
+pub mod telnet;
+pub mod transcript;
+pub mod vars;
+
+pub use model::*;

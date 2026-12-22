@@ -1,0 +1,161 @@
+//! End to end over real sockets against a tiny local server.
+
+use api_er_core::http::HttpDefaults;
+use api_er_core::runner::*;
+use api_er_core::send::{Job, send};
+use api_er_core::vars::Scope;
+use api_er_core::*;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Echoes the request back as JSON. `/slow` waits, `/bad` is a 500, `/go` redirects.
+async fn server() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut b = [0u8; 4096];
+                loop {
+                    let head = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        match s.read(&mut b).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&buf[..head]).into_owned();
+                    let len = text
+                        .lines()
+                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    while buf.len() < head + len {
+                        let n = s.read(&mut b).await.unwrap();
+                        buf.extend_from_slice(&b[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[head..head + len]).into_owned();
+                    buf.drain(..head + len);
+                    let path = text.split(' ').nth(1).unwrap().to_owned();
+                    if path.starts_with("/slow") {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                    let (code, extra) = match path.as_str() {
+                        "/bad" => ("500 Internal Server Error", ""),
+                        "/go" => ("302 Found", "Location: /landed\r\n"),
+                        _ => ("200 OK", "X-Demo: yes\r\n"),
+                    };
+                    let out = serde_json::json!({"head": text, "path": path, "body": body}).to_string();
+                    let msg = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{out}", out.len());
+                    if s.write_all(msg.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn job(r: Request, url: &str) -> Job {
+    let mut scope = Scope::default();
+    scope.env.insert("url".into(), url.into());
+    Job::new(r, Inherited::default(), scope, HttpDefaults { proxy: String::new(), ..Default::default() })
+}
+
+fn get(path: &str) -> Request {
+    Request { url: format!("{{{{url}}}}{path}"), ..Default::default() }
+}
+
+#[tokio::test]
+async fn scripts_variables_and_body_reach_the_wire() {
+    let url = server().await;
+    let mut r = get("/pay?a={{x}}");
+    r.method = "POST".into();
+    r.headers.push(Param::new("X-Id", "{{id}}"));
+    r.body = Body::Raw { text: r#"{"n": {{x}}}"#.into(), lang: RawLang::Json };
+    r.scripts.pre = "pm.environment.set('x', 5); pm.variables.set('id', 'abc'); pm.request.headers.add({key:'X-Late', value:'{{x}}'})".into();
+    r.scripts.post = r#"
+        pm.test("ok", () => { pm.response.to.have.status(200); pm.response.to.have.header("X-Demo", "yes"); });
+        pm.sendRequest(pm.environment.get("url") + "/second", (e, res) => pm.environment.set("second", res.json().path));
+    "#.into();
+    let (x, scope) = send(job(r, &url)).await;
+    assert_eq!(x.error, None);
+    assert!(x.ok(), "{:?}", x.tests);
+    let v: serde_json::Value = serde_json::from_slice(&x.response.as_ref().unwrap().body).unwrap();
+    assert_eq!(v["path"], "/pay?a=5");
+    assert_eq!(v["body"], r#"{"n": 5}"#);
+    let head = v["head"].as_str().unwrap();
+    assert!(head.contains("X-Id: abc") && head.contains("X-Late: 5"), "{head}");
+    assert!(head.contains("Content-Type: application/json"));
+    assert_eq!(scope.env["second"], "/second");
+    assert!(x.timing.total_ms >= x.timing.wait_ms && x.timing.connect_ms > 0.0);
+    let log = transcript::full(&x, true);
+    assert!(log.contains("--- Response ---\nHTTP/1.1 200 OK") && log.contains("[PASS] ok"));
+}
+
+#[tokio::test]
+async fn timeouts_redirects_and_refusals_are_explained() {
+    let url = server().await;
+    let mut slow = get("/slow");
+    slow.options.timeout_ms = Some(50);
+    assert_eq!(send(job(slow, &url)).await.0.error.unwrap(), "No response within 50 ms");
+
+    let (x, _) = send(job(get("/go"), &url)).await;
+    assert!(x.response.unwrap().text().contains("/landed"));
+    let mut stay = get("/go");
+    stay.options.follow_redirects = Some(false);
+    assert_eq!(send(job(stay, &url)).await.0.status(), 302);
+
+    let (x, _) = send(job(get(""), "http://127.0.0.1:1")).await;
+    assert!(x.error.unwrap().to_lowercase().contains("connect"));
+}
+
+#[tokio::test]
+async fn functional_run_carries_variables_and_stops() {
+    let url = server().await;
+    let mut a = get("/a");
+    a.scripts.post = "pm.environment.set('n', String(+(pm.environment.get('n') || 0) + 1))".into();
+    let plan = |items: Vec<Request>| Plan {
+        items: items.into_iter().map(|r| (r, Inherited::default())).collect(),
+        scope: job(get(""), &url).scope,
+        defaults: HttpDefaults::default(),
+    };
+    let spec = FunctionalSpec { iterations: 3, delay_ms: 0, stop_on_error: true, parallel: 1, data: vec![] };
+    let seen = Arc::new(Mutex::new(vec![]));
+    let s = seen.clone();
+    let scope = functional(plan(vec![a, get("/b/{{n}}")]), spec.clone(), Cancel::default(), move |i, x| {
+        s.lock().unwrap().push((i, x.sent.url))
+    })
+    .await;
+    assert_eq!(scope.env["n"], "3");
+    assert!(seen.lock().unwrap()[5].1.ends_with("/b/3"));
+
+    let n = Arc::new(Mutex::new(0));
+    let c = n.clone();
+    functional(plan(vec![get("/bad"), get("/b")]), spec, Cancel::default(), move |_, _| *c.lock().unwrap() += 1).await;
+    assert_eq!(*n.lock().unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_test_counts_every_request() {
+    let url = server().await;
+    let plan = Plan {
+        items: [get("/a"), get("/bad")].map(|r| (r, Inherited::default())).to_vec(),
+        scope: job(get(""), &url).scope,
+        defaults: HttpDefaults::default(),
+    };
+    let stats = Arc::new(Mutex::new(LoadStats::default()));
+    let spec = LoadSpec { users: 8, load: Load::Requests(400), ramp_s: 0, think_ms: 0 };
+    load(plan, spec, Cancel::default(), stats.clone()).await;
+    let s = stats.lock().unwrap();
+    assert!(s.done);
+    assert_eq!(s.total.count(), 400);
+    assert_eq!(s.errors, s.statuses[&500]);
+    assert_eq!(s.statuses.values().sum::<u64>(), 400);
+    assert_eq!(s.failures[0].0, "HTTP 500");
+    assert_eq!(s.ticks.iter().map(|t| t.latency.count()).sum::<u64>(), 400);
+}
