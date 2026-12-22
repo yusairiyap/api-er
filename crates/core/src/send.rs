@@ -85,36 +85,28 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
         return (x, scope);
     }
 
-    let mut prepared = http::prepare(&request, inherited.auth.as_ref(), &scope);
-    let mut touched = false;
-    let pre = inherited.pre.iter().chain([&request.scripts.pre]);
+    // Scripts edit the request as written; variables go in once they are done.
+    let mut request = request;
+    let pre = inherited.pre.iter().cloned().chain([request.scripts.pre.clone()]);
     for code in pre.filter(|c| !c.trim().is_empty()) {
-        let before = scope.clone();
-        let (o, s, p) = run_script(
-            code.clone(),
-            scope.clone(),
-            Some(prepared.clone()),
-            None,
-            info.clone(),
-            defaults.clone(),
-        )
-        .await;
+        let written = http::as_written(&request);
+        let (o, s, after) =
+            run_script(code, scope.clone(), Some(written.clone()), None, info.clone(), defaults.clone())
+                .await;
         let ok = absorb(&mut x, o, "Pre-request");
         if !ok {
             x.error = x.tests.last().map(|t| format!("Pre-request script failed: {}", t.message));
-            x.sent.method = prepared.method;
-            x.sent.url = prepared.url;
+            let p = http::prepare(&request, inherited.auth.as_ref(), &scope);
+            x.sent.method = p.method;
+            x.sent.url = p.url;
             return (x, scope);
         }
         scope = s;
-        touched |= p.as_ref().is_some_and(|p| *p != prepared);
-        if touched {
-            // The script touched the request itself: keep its edits, fill in new variables.
-            prepared = resolve_again(p.unwrap_or(prepared), &scope);
-        } else if scope != before {
-            prepared = http::prepare(&request, inherited.auth.as_ref(), &scope);
+        if let Some(after) = after {
+            http::apply_edits(&mut request, &written, after);
         }
     }
+    let prepared = http::prepare(&request, inherited.auth.as_ref(), &scope);
 
     let out = http::execute(&request, &prepared, &defaults).await;
     x.sent = out.sent;
@@ -142,15 +134,4 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
         }
     }
     (x, scope)
-}
-
-fn resolve_again(mut p: http::Prepared, scope: &Scope) -> http::Prepared {
-    p.url = scope.resolve(&p.url);
-    for h in &mut p.headers {
-        h.1 = scope.resolve(&h.1);
-    }
-    if let http::PreparedBody::Text(t) = &mut p.body {
-        *t = scope.resolve(t);
-    }
-    p
 }

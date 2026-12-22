@@ -13,7 +13,7 @@ crates/core   the engine, no UI. Tested without a window.
   send.rs       Job -> scripts, HTTP or telnet, scripts -> (Exchange, Scope). The one way to send.
   http.rs       reqwest, per-phase timing, client cache
   telnet.rs     steps, expected replies, negotiation
-  script.rs     pm.* in QuickJS; the JS half is prelude.js
+  script.rs     pm.* in QuickJS; the JS half is prelude.js, bundled libraries are in vendor/
   runner.rs     functional runs and load tests, histogram
   logs.rs       following files; cloudwatch.rs for AWS (own SigV4, no SDK)
   postman.rs    import and export, v2.1 format; api-er's extras sit under "_apier"
@@ -53,7 +53,10 @@ cargo fmt --all
 - Saved data changes only through `AppState`, which saves and notifies. A view asks the shell for something with `state.go(Go::…)`.
 - Calling `update` on an entity that is already updating panics. If a child may call back into its parent, use `cx.defer` or `window.defer`.
 - Dialog builders run on every frame. Create inputs before `open_dialog`, not inside it.
-- Colours come from `skin(cx)`, never hex in views. Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
+- Pre-request scripts see the request as written, with `{{variables}}` unresolved, like Postman. Variables go in after the last one.
+- Colours come from `skin(cx)`, never hex in views. Shades go from `bg` (behind everything) to `well` (tab strips, code, response, sidebar), `surface` (cards), `raised` (inputs, hover).
+- A drag hint must show the space the drop will really take: `landing()` in shell.rs mirrors `place()`.
+- Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
 - Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.
 - Motion answers something the person did, is under 300 ms, and respects `settings.animations`.
 - Simple mode only hides. A tool toggle never removes data, and anything a request already uses stays visible.
@@ -68,6 +71,7 @@ cargo fmt --all
 - **A tab type**: variant in `Go` and in `Content` (shell.rs), open it with `self.show(..)`, give it a name and icon in `tab()`.
 - **A request section**: variant in `Section`, list it in `sections()`, draw it in `render`, and collect edits in `pull()`.
 - **A `pm.*` function**: usually only `prelude.js`, plus a test in `script.rs`.
+- **A library for scripts**: the minified file and its licence in `vendor/`, a line in `library()` in `script.rs`, its name in `require` in `prelude.js`.
 - **A protocol**: `Protocol` in `model.rs`, a module filling an `Exchange`, a branch in `send.rs`. The runner, console, history and logs then work with it as they are.
 
 ## Not there yet

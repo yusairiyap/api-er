@@ -1105,9 +1105,11 @@ impl Render for RequestView {
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));
         let group = if side { h_resizable(id) } else { v_resizable(id) };
         div().size_full().child(
-            group
-                .child(resizable_panel().size_range(px(220.)..Pixels::MAX).child(top))
-                .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(bottom)),
+            group.child(resizable_panel().size_range(px(220.)..Pixels::MAX).child(top)).child(
+                resizable_panel()
+                    .size_range(px(120.)..Pixels::MAX)
+                    .child(div().size_full().bg(skin(cx).well).child(bottom)),
+            ),
         )
     }
 }

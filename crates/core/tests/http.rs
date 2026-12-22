@@ -104,6 +104,37 @@ async fn scripts_variables_and_body_reach_the_wire() {
     assert!(log.contains("--- Response ---\nHTTP/1.1 200 OK") && log.contains("[PASS] ok"));
 }
 
+/// A reference id made in the script, then a signature over the finished body.
+#[tokio::test]
+async fn pre_request_sees_the_request_as_written() {
+    let url = server().await;
+    let mut r = get("/sign");
+    r.method = "POST".into();
+    r.body = Body::Raw { text: r#"{"ref":"{{ref}}","sig":"{{sig}}"}"#.into(), lang: RawLang::Json };
+    r.scripts.pre = r#"
+        var moment = require('moment');
+        const ref = pm.variables.get("ref") == "old" ? moment().format("YYYYMMDD") + "-1" : "wrong";
+        pm.environment.set("ref", ref);
+        const raw = pm.variables.replaceIn(pm.request.body.raw);
+        pm.environment.set("sig", raw.includes(ref) ? CryptoJS.MD5(raw).toString().length : "stale");
+        pm.request.headers.add({ key: "X-Ref", value: "{{ref}}" });
+    "#
+    .into();
+    let mut j = job(r, &url);
+    j.scope.env.insert("ref".into(), "old".into());
+    let (x, scope) = send(j).await;
+    assert_eq!(x.error, None);
+    let v: serde_json::Value = serde_json::from_slice(&x.response.unwrap().body).unwrap();
+    let id = &scope.env["ref"];
+    assert!(id.ends_with("-1"));
+    assert_eq!(v["body"], format!(r#"{{"ref":"{id}","sig":"32"}}"#));
+    let head = v["head"].as_str().unwrap();
+    assert!(
+        head.contains(&format!("X-Ref: {id}")) && head.contains("Content-Type: application/json"),
+        "{head}"
+    );
+}
+
 #[tokio::test]
 async fn timeouts_redirects_and_refusals_are_explained() {
     let url = server().await;

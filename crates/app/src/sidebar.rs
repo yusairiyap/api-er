@@ -639,7 +639,7 @@ impl Render for Sidebar {
             .p_2()
             .gap_2()
             .rounded(px(12.))
-            .bg(k.surface)
+            .bg(k.well)
             .child(
                 h_flex()
                     .gap_1()

@@ -219,7 +219,7 @@ impl ResponseView {
                     .gap_1()
                     .p_0p5()
                     .rounded(px(10.))
-                    .bg(k.surface)
+                    .bg(k.well)
                     .child(segmented(
                         "as",
                         [As::Pretty, As::Raw, As::Hex].map(|a| (a, format!("{a:?}").into())),

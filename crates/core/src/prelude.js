@@ -285,12 +285,37 @@
     const no = () => { throw new Error(`CryptoJS.${a} is not supported yet`); };
     CryptoJS[a] = { encrypt: no, decrypt: no };
   }
-  globalThis.require = (n) => {
-    if (n === "crypto-js") return CryptoJS;
-    if (n === "chai") return { expect: pm.expect };
-    if (n === "uuid") return { v4: () => __dynamic("$guid") };
-    throw new Error(`Module '${n}' is not available`);
+  // ---- require: small ones are ours, the big ones load when first asked for ------
+  const loaded = {
+    "crypto-js": () => CryptoJS,
+    chai: () => ({ expect: pm.expect }),
+    uuid: () => ({ v4: () => __dynamic("$guid") }),
+    atob: () => atob,
+    btoa: () => btoa,
   };
+  for (const n of ["moment", "lodash"]) {
+    loaded[n] = () => {
+      const module = { exports: {} };
+      new Function("module", "exports", __library(n))(module, module.exports);
+      loaded[n] = () => module.exports;
+      return module.exports;
+    };
+  }
+  globalThis.require = (n) => {
+    if (Object.hasOwn(loaded, n)) return loaded[n]();
+    throw new Error(`The module '${n}' is not included. Scripts can use ${Object.keys(loaded).join(", ")}`);
+  };
+  let asking = false;
+  Object.defineProperty(globalThis, "_", {
+    configurable: true,
+    get: () => {
+      // lodash itself looks for an older `_` while it loads.
+      if (asking) return undefined;
+      asking = true;
+      try { return require("lodash"); } finally { asking = false; }
+    },
+    set: (value) => Object.defineProperty(globalThis, "_", { value, writable: true, configurable: true }),
+  });
 
   globalThis.__finish = () => {
     for (const [name, v] of Object.entries(globalThis.tests)) S.tests.push({ name, passed: !!v, message: v ? "" : "is falsy" });

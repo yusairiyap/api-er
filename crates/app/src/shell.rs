@@ -7,13 +7,13 @@ use crate::logs_view::{LogsView, SourcesChanged};
 use crate::mood::{Mood, mood, wordmark};
 use crate::request_view::{DraftChanged, RequestView};
 use crate::runner_view::RunnerView;
-use crate::settings_view::{SettingsView, edit, set_mode};
+use crate::settings_view::{SettingsView, edit};
 use crate::sidebar::{DragItem, Side, Sidebar};
 use crate::state::{Go, settings, state};
 use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
-use api_er_core::store::{Mode, PaneState, Session, TabState};
+use api_er_core::store::{PaneState, Session, TabState};
 use api_er_core::{Id, Request};
 use gpui_kit::component::{TitleBar, h_resizable, resizable_panel, v_resizable};
 
@@ -70,6 +70,10 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 const MAX_PANES: usize = 4;
+/// Height of the title bar in rems.
+const TITLE_HEIGHT: f32 = 2.7;
+/// Space around each card, in pixels.
+const GUTTER: f32 = 3.;
 
 #[derive(Clone)]
 enum Content {
@@ -98,11 +102,52 @@ struct Pane {
     seen: std::cell::Cell<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Zone {
     Middle,
     Right,
     Down,
+}
+
+impl Zone {
+    /// The part of a pane the pointer is over.
+    fn at(p: Point<Pixels>, b: Bounds<Pixels>) -> Self {
+        if (p.x - b.left()) / b.size.width > 0.7 {
+            Self::Right
+        } else if (p.y - b.top()) / b.size.height > 0.7 {
+            Self::Down
+        } else {
+            Self::Middle
+        }
+    }
+}
+
+/// Where a drop on `pane` ends up, as x, y, width and height in shares of the work
+/// area. `cells` are the panes as (id, column) in order. `gone` is the pane that the
+/// drop empties. Panes share the space evenly after every change of layout.
+fn landing(cells: &[(usize, usize)], gone: Option<usize>, pane: usize, zone: Zone) -> [f32; 4] {
+    let left: Vec<_> = cells.iter().filter(|c| Some(c.0) != gone).collect();
+    let column = left.iter().find(|c| c.0 == pane).map_or(0, |c| c.1);
+    let mut columns: Vec<usize> = left.iter().map(|c| c.1).collect();
+    columns.dedup();
+    let rows: Vec<usize> = left.iter().filter(|c| c.1 == column).map(|c| c.0).collect();
+    let (mut x, mut w) = (columns.iter().position(|c| *c == column).unwrap_or(0), columns.len().max(1));
+    let (mut y, mut h) = (rows.iter().position(|r| *r == pane).unwrap_or(0), rows.len().max(1));
+    match zone {
+        Zone::Middle => {}
+        Zone::Right => (x, w, y, h) = (x + 1, w + 1, 0, 1),
+        Zone::Down => (y, h) = (y + 1, h + 1),
+    }
+    [x as f32 / w as f32, y as f32 / h as f32, 1. / w as f32, 1. / h as f32]
+}
+
+/// What a drop right now would do.
+#[derive(Clone, Copy, PartialEq)]
+struct Hint {
+    pane: usize,
+    zone: Zone,
+    /// The pane that loses its last tab, and so closes.
+    gone: Option<usize>,
 }
 
 /// A tab in the air.
@@ -135,6 +180,8 @@ pub struct Shell {
     panes: Vec<Pane>,
     /// Index of the pane that last had attention.
     at: usize,
+    /// The pane under a dragged tab, and which part of it.
+    hint: Option<Hint>,
     next_id: usize,
     closed: Vec<TabState>,
     autosave: Option<Task<()>>,
@@ -173,6 +220,7 @@ impl Shell {
             jump: None,
             panes: vec![],
             at: 0,
+            hint: None,
             next_id: 0,
             closed: vec![],
             autosave: None,
@@ -477,6 +525,85 @@ impl Shell {
         self.at = self.panes.iter().position(|p| Some(p.id) == here).unwrap_or(0);
     }
 
+    /// The tab showing the saved request `id`.
+    fn tab_of(&self, id: &Id, cx: &App) -> Option<usize> {
+        let shows = |t: &&Tab| matches!(&t.content, Content::Request(v) if v.read(cx).req.id == *id);
+        self.panes.iter().flat_map(|p| &p.tabs).find(shows).map(|t| t.id)
+    }
+
+    /// Something is dragged at `at`; note the part of the pane it would go to.
+    /// `tab` is the tab it already has, if any.
+    fn hover(
+        &mut self,
+        tab: Option<usize>,
+        pane: usize,
+        at: Point<Pixels>,
+        area: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let new = if area.contains(&at) {
+            let from = tab.and_then(|t| self.find_tab(t)).map(|(p, _)| &self.panes[p]);
+            let filled = self.panes.iter().any(|p| p.id == pane && !p.tabs.is_empty());
+            let only = from.is_some_and(|p| p.id == pane && p.tabs.len() == 1);
+            let split = settings(cx).tools.panes && self.panes.len() < MAX_PANES && filled && !only;
+            let zone = if split { Zone::at(at, area) } else { Zone::Middle };
+            let gone = from.filter(|p| p.id != pane && p.tabs.len() == 1).map(|p| p.id);
+            Some(Hint { pane, zone, gone })
+        } else if self.hint.is_some_and(|h| h.pane == pane) {
+            None
+        } else {
+            return;
+        };
+        if new != self.hint {
+            self.hint = new;
+            cx.notify();
+        }
+    }
+
+    /// Drop a tab where the hint is.
+    fn land(&mut self, tab: usize, pane: usize, cx: &mut Context<Self>) {
+        let zone = self.hint.take().filter(|h| h.pane == pane).map_or(Zone::Middle, |h| h.zone);
+        match self.find_tab(tab) {
+            // Already here: only bring it to the front.
+            Some((p, t)) if zone == Zone::Middle && self.panes[p].id == pane => {
+                self.at = p;
+                self.panes[p].active = t;
+                self.changed(cx);
+                cx.notify();
+            }
+            _ => self.place(tab, pane, None, None, zone, cx),
+        }
+    }
+
+    /// A tint over exactly the space a drop would fill, for the element it is drawn in:
+    /// `pane` when the layout stays as it is, the whole work area when it changes.
+    fn drop_tint(&self, pane: Option<usize>, cx: &App) -> Option<Div> {
+        let h = self.hint.filter(|_| cx.has_active_drag())?;
+        let k = skin(cx);
+        let still = h.zone == Zone::Middle && h.gone.is_none();
+        let [x, y, w, height] = match pane {
+            Some(p) if still && p == h.pane => [0., 0., 1., 1.],
+            None if !still => {
+                let cells: Vec<_> = self.panes.iter().map(|p| (p.id, p.column)).collect();
+                landing(&cells, h.gone, h.pane, h.zone)
+            }
+            _ => return None,
+        };
+        let tint =
+            div().size_full().rounded(px(12.)).border_2().border_color(k.accent).bg(k.accent.opacity(0.22));
+        let inset = if pane.is_some() { 0. } else { GUTTER };
+        Some(
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .w(relative(w))
+                .h(relative(height))
+                .p(px(inset))
+                .child(tint),
+        )
+    }
+
     /// Drop a tab on `pane`, before the tab `before`, or into a new split.
     fn place(
         &mut self,
@@ -625,14 +752,17 @@ impl Shell {
         let active = s.active_env().map(|e| (e.id.clone(), e.name.clone()));
         let label = active.as_ref().map_or("No environment".to_owned(), |e| e.1.clone());
         let on = active.map(|e| e.0);
-        TitleBar::new().bg(k.bg).child(
+        // Windows draws its three buttons right of this row. The same room on the left
+        // keeps the search box in the middle of the window.
+        let balance = if cfg!(windows) { px(3. * 34. - 12. - 8.) } else { px(0.) };
+        TitleBar::new().bg(k.bg).h(rems(TITLE_HEIGHT)).child(
             h_flex()
-                .w_full()
+                .size_full()
                 .pl_1()
                 .pr_2()
                 .gap_3()
-                .child(wordmark(1.25, m, key, cx))
-                .child(div().flex_1())
+                .child(h_flex().flex_1().min_w_0().child(wordmark(1.25, m, key, cx)))
+                .child(div().w(balance))
                 .child(
                     h_flex()
                         .id("jump")
@@ -652,59 +782,68 @@ impl Shell {
                         .child(div().text_xs().child("Ctrl K"))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_jump(w, cx))),
                 )
-                .child(div().flex_1())
                 .child(
-                    div().occlude().child(
-                        Button::new("env")
-                            .ghost()
-                            .small()
-                            .icon(icon(IconName::Layers).text_color(if on.is_some() {
-                                k.good
-                            } else {
-                                k.muted
-                            }))
-                            .label(label)
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |mut m, _, _| {
-                                let none = on.is_none();
-                                m = m.item(
-                                    PopupMenuItem::new("No environment")
-                                        .checked(none)
-                                        .on_click(|_, _, cx| edit(cx, |s| s.active_env = None)),
-                                );
-                                for (id, name) in envs.clone() {
-                                    let checked = on.as_ref() == Some(&id);
-                                    m = m.item(PopupMenuItem::new(name).checked(checked).on_click(
-                                        move |_, _, cx| {
-                                            let id = Some(id.clone());
-                                            edit(cx, |s| s.active_env = id)
-                                        },
-                                    ));
-                                }
-                                let edit_id = on.clone();
-                                m.separator().item(
-                                    PopupMenuItem::new(if none {
-                                        "New environment"
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div().occlude().min_w_0().child(
+                                Button::new("env")
+                                    .ghost()
+                                    .small()
+                                    .icon(icon(IconName::Layers).text_color(if on.is_some() {
+                                        k.good
                                     } else {
-                                        "Edit variables"
-                                    })
-                                    .on_click(move |_, w, cx| {
-                                        match edit_id.clone() {
-                                            Some(id) => {
-                                                state(cx).update(cx, |s, cx| s.go(Go::Environment(id), cx))
-                                            }
-                                            None => crate::sidebar::new_environment(w, cx),
+                                        k.muted
+                                    }))
+                                    .label(label)
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut m, _, _| {
+                                        let none = on.is_none();
+                                        m = m.item(
+                                            PopupMenuItem::new("No environment")
+                                                .checked(none)
+                                                .on_click(|_, _, cx| edit(cx, |s| s.active_env = None)),
+                                        );
+                                        for (id, name) in envs.clone() {
+                                            let checked = on.as_ref() == Some(&id);
+                                            m = m.item(PopupMenuItem::new(name).checked(checked).on_click(
+                                                move |_, _, cx| {
+                                                    let id = Some(id.clone());
+                                                    edit(cx, |s| s.active_env = id)
+                                                },
+                                            ));
                                         }
+                                        let edit_id = on.clone();
+                                        m.separator().item(
+                                            PopupMenuItem::new(if none {
+                                                "New environment"
+                                            } else {
+                                                "Edit variables"
+                                            })
+                                            .on_click(
+                                                move |_, w, cx| match edit_id.clone() {
+                                                    Some(id) => state(cx)
+                                                        .update(cx, |s, cx| s.go(Go::Environment(id), cx)),
+                                                    None => crate::sidebar::new_environment(w, cx),
+                                                },
+                                            ),
+                                        )
                                     }),
+                            ),
+                        )
+                        .child(
+                            div().occlude().child(
+                                tool(
+                                    "look",
+                                    if k.dark { IconName::Sun } else { IconName::Moon },
+                                    "Light or dark",
                                 )
-                            }),
-                    ),
-                )
-                .child(
-                    div().occlude().child(
-                        tool("look", if k.dark { IconName::Sun } else { IconName::Moon }, "Light or dark")
-                            .on_click(|_, _, cx| flip_look(cx)),
-                    ),
+                                .on_click(|_, _, cx| flip_look(cx)),
+                            ),
+                        ),
                 ),
         )
     }
@@ -979,36 +1118,31 @@ impl Shell {
         };
         // Only while something is in the air; otherwise clicks go straight through.
         let zones = cx.has_active_drag().then(|| {
-            let zone = |z: Zone, id: &'static str, cx: &mut Context<Self>| {
-                div()
-                    .id(id)
-                    .absolute()
-                    .rounded(px(10.))
-                    .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.22)))
-                    .drag_over::<DragItem>(move |d, _, _, _| d.bg(k.accent.opacity(0.22)))
-                    .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
-                        this.place(d.id, pane_id, None, None, z, cx)
-                    }))
-                    .on_drop(cx.listener(move |this, d: &DragItem, w, cx| {
-                        let Some(r) = state(cx).read(cx).saved(&d.id).cloned() else { return };
-                        this.at = this.panes.iter().position(|p| p.id == pane_id).unwrap_or(0);
-                        this.open_request(r, w, cx);
-                        let p = &this.panes[this.at];
-                        if let (true, Some(t)) = (z != Zone::Middle, p.tabs.get(p.active)) {
-                            this.place(t.id, pane_id, None, None, z, cx);
-                        }
-                    }))
-            };
-            let (r, b) =
-                if tools.panes { (relative(0.3), relative(0.3)) } else { (relative(0.), relative(0.)) };
             div()
+                .id("drop")
                 .absolute()
                 .inset_0()
-                .child(zone(Zone::Middle, "middle", cx).top_0().left_0().right(r).bottom(b))
-                .when(tools.panes, |d| {
-                    d.child(zone(Zone::Right, "right", cx).top_0().right_0().bottom_0().w(relative(0.3)))
-                        .child(zone(Zone::Down, "down", cx).left_0().bottom_0().right(r).h(relative(0.3)))
-                })
+                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragTab>, _, cx| {
+                    let id = e.drag(cx).id;
+                    this.hover(Some(id), pane_id, e.event.position, e.bounds, cx)
+                }))
+                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragItem>, _, cx| {
+                    let id = e.drag(cx).id.clone();
+                    if state(cx).read(cx).saved(&id).is_some() {
+                        this.hover(this.tab_of(&id, cx), pane_id, e.event.position, e.bounds, cx)
+                    }
+                }))
+                .on_drop(cx.listener(move |this, d: &DragTab, _, cx| this.land(d.id, pane_id, cx)))
+                .on_drop(cx.listener(move |this, d: &DragItem, w, cx| {
+                    let Some(r) = state(cx).read(cx).saved(&d.id).cloned() else { return };
+                    if this.tab_of(&d.id, cx).is_none() {
+                        this.at = this.panes.iter().position(|p| p.id == pane_id).unwrap_or(0);
+                        this.open_request(r, w, cx);
+                    }
+                    if let Some(t) = this.tab_of(&d.id, cx) {
+                        this.land(t, pane_id, cx);
+                    }
+                }))
         });
         let many = self.panes.len() > 1;
         let has_pins = pane.tabs.iter().any(|t| t.pinned);
@@ -1030,13 +1164,16 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .when(has_pins, |d| d.child(h_flex().px_2().pt_1p5().child(self.strip(pane, true, cx))))
+            .when(has_pins, |d| {
+                d.child(h_flex().bg(k.well).px_2().pt_1p5().child(self.strip(pane, true, cx)))
+            })
             .child(
                 h_flex()
                     .flex_none()
+                    .bg(k.well)
                     .px_2()
                     .pt_1p5()
-                    .pb_1()
+                    .pb_1p5()
                     .gap_1()
                     .child(self.strip(pane, false, cx))
                     .child(if telnet {
@@ -1080,6 +1217,8 @@ impl Shell {
                     }),
             )
             .child(div().relative().flex_1().min_h_0().child(content).children(zones))
+            .relative()
+            .children(self.drop_tint(Some(pane_id), cx))
             .into_any_element()
     }
 
@@ -1165,13 +1304,6 @@ impl Shell {
                         .on_click(|_, _, cx| edit(cx, |s| s.scale = 1.)),
                 )
             })
-            .child(segmented(
-                "mode",
-                [(Mode::Simple, "Simple".into()), (Mode::Power, "Power".into())],
-                s.mode,
-                cx,
-                |m, _, cx| set_mode(m, cx),
-            ))
     }
 
     fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1236,29 +1368,31 @@ impl Render for Shell {
                 col = col.child(
                     resizable_panel()
                         .size_range(px(180.)..Pixels::MAX)
-                        .child(div().size_full().p(px(3.)).child(self.pane(ix, cx))),
+                        .child(div().size_full().p(px(GUTTER)).child(self.pane(ix, cx))),
                 );
             }
             body = body.child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(col));
         }
-        let work = v_resizable("work").child(resizable_panel().child(body)).when_some(
-            self.console.clone(),
-            |d, c| {
+        let work = v_resizable("work")
+            .child(
+                resizable_panel()
+                    .child(div().relative().size_full().child(body).children(self.drop_tint(None, cx))),
+            )
+            .when_some(self.console.clone(), |d, c| {
                 d.child(
                     resizable_panel()
                         .size(px(260.))
                         .size_range(px(120.)..px(900.))
-                        .child(div().size_full().p(px(3.)).child(c)),
+                        .child(div().size_full().p(px(GUTTER)).child(c)),
                 )
-            },
-        );
+            });
         let main = h_resizable("main")
             .when(s.sidebar_open, |d| {
                 d.child(
                     resizable_panel()
                         .size(px(280. * s.scale))
                         .size_range(px(180.)..px(640.))
-                        .child(div().size_full().p(px(3.)).child(self.sidebar.clone())),
+                        .child(div().size_full().p(px(GUTTER)).child(self.sidebar.clone())),
                 )
             })
             .child(resizable_panel().child(work));
@@ -1319,6 +1453,8 @@ impl Render for Shell {
                     .items_stretch()
                     .px_1()
                     .gap_1()
+                    // The gutter above the cards counts as title bar to the eye, so tuck it under.
+                    .mt(px(-GUTTER))
                     .child(self.rail(cx))
                     .child(div().flex_1().min_w_0().h_full().child(main)),
             )
@@ -1338,5 +1474,29 @@ impl Render for Shell {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Zone, landing};
+
+    #[test]
+    fn hint_matches_the_new_layout() {
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.001);
+        // One pane: a split takes the other half.
+        assert!(near(landing(&[(1, 0)], None, 1, Zone::Right), [0.5, 0., 0.5, 1.]));
+        assert!(near(landing(&[(1, 0)], None, 1, Zone::Down), [0., 0.5, 1., 0.5]));
+        // Two columns become three.
+        let two = [(1, 0), (2, 1)];
+        assert!(near(landing(&two, None, 1, Zone::Right), [1. / 3., 0., 1. / 3., 1.]));
+        assert!(near(landing(&two, None, 2, Zone::Down), [0.5, 0.5, 0.5, 0.5]));
+        // The pane the tab leaves closes, so the rest grows.
+        assert!(near(landing(&two, Some(1), 2, Zone::Middle), [0., 0., 1., 1.]));
+        assert!(near(landing(&two, Some(1), 2, Zone::Right), [0.5, 0., 0.5, 1.]));
+        // A new column beside a stacked one takes the full height.
+        let stacked = [(1, 0), (2, 0), (3, 1)];
+        assert!(near(landing(&stacked, None, 1, Zone::Right), [1. / 3., 0., 1. / 3., 1.]));
+        assert!(near(landing(&stacked, None, 1, Zone::Down), [0., 1. / 3., 0.5, 1. / 3.]));
     }
 }

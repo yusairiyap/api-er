@@ -30,6 +30,8 @@ pub struct Skin {
     pub bg: Hsla,
     /// Cards: panes, sidebar.
     pub surface: Hsla,
+    /// A step down from a card: tab strips, code, the response, the sidebar.
+    pub well: Hsla,
     /// Inputs, hovered rows, chips.
     pub raised: Hsla,
     pub border: Hsla,
@@ -69,10 +71,11 @@ impl Skin {
         let on_accent = if lum > 0.3 { c(0x101624) } else { c(0xffffff) };
         if dark {
             Self {
-                bg: c(0x171d2b),
-                surface: c(0x222a3b),
-                raised: c(0x2d374c),
-                border: c(0x39455e),
+                bg: c(0x10151f),
+                surface: c(0x212939),
+                well: c(0x191f2d),
+                raised: c(0x2e394e),
+                border: c(0x3a4660),
                 text: c(0xe9edf6),
                 muted: c(0x9caac4),
                 accent,
@@ -85,10 +88,11 @@ impl Skin {
             }
         } else {
             Self {
-                bg: c(0xe8edf5),
-                surface: c(0xffffff),
-                raised: c(0xf0f4fa),
-                border: c(0xd5ddea),
+                bg: c(0xd6dde8),
+                surface: c(0xfafbfd),
+                well: c(0xeff2f7),
+                raised: c(0xe3e9f2),
+                border: c(0xccd5e3),
                 text: c(0x1b2437),
                 muted: c(0x5b6982),
                 accent,
@@ -111,6 +115,7 @@ impl Skin {
         Self {
             bg: m(a.bg, b.bg),
             surface: m(a.surface, b.surface),
+            well: m(a.well, b.well),
             raised: m(a.raised, b.raised),
             border: m(a.border, b.border),
             text: m(a.text, b.text),
@@ -248,8 +253,8 @@ fn install(k: Skin, s: &Settings, cx: &mut App) {
         t.scrollbar_mode = scroll::ScrollbarMode::Hover;
 
         let mut h: HighlightTheme = (*t.highlight_theme).clone();
-        h.style.editor_background = Some(k.surface);
-        h.style.editor_gutter_background = Some(k.surface);
+        h.style.editor_background = Some(k.well);
+        h.style.editor_gutter_background = Some(k.well);
         h.style.editor_foreground = Some(k.text);
         h.style.editor_line_number = Some(k.muted.opacity(0.55));
         h.style.editor_active_line_number = Some(k.text);

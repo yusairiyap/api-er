@@ -73,6 +73,59 @@ fn has(headers: &[(String, String)], name: &str) -> bool {
     headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
 
+/// What a pre-request script sees: the request as written, `{{variables}}` included,
+/// so values the script sets afterwards still find their place.
+pub fn as_written(req: &Request) -> Prepared {
+    let body = match &req.body {
+        Body::None => PreparedBody::None,
+        Body::Raw { text, .. } => PreparedBody::Text(text.clone()),
+        Body::UrlEncoded { fields } => {
+            let rows = fields.iter().filter(|f| f.enabled && !f.key.is_empty());
+            PreparedBody::Text(rows.map(|f| format!("{}={}", f.key, f.value)).collect::<Vec<_>>().join("&"))
+        }
+        Body::GraphQl { query, variables } => {
+            PreparedBody::Text(serde_json::json!({ "query": query, "variables": variables }).to_string())
+        }
+        Body::Form { fields } => PreparedBody::Form(fields.clone()),
+        Body::File { path } => PreparedBody::File(path.clone()),
+    };
+    Prepared {
+        method: req.method.trim().to_uppercase(),
+        url: req.url.trim().to_owned(),
+        headers: req
+            .headers
+            .iter()
+            .filter(|h| h.enabled && !h.key.trim().is_empty())
+            .map(|h| (h.key.trim().to_owned(), h.value.clone()))
+            .collect(),
+        body,
+    }
+}
+
+/// Put a script's changes back into the request, touching only what it changed.
+pub fn apply_edits(req: &mut Request, before: &Prepared, after: Prepared) {
+    if after.method != before.method {
+        req.method = after.method;
+    }
+    if after.url != before.url {
+        req.url = after.url;
+    }
+    if after.headers != before.headers {
+        req.headers = after.headers.into_iter().map(|(k, v)| Param::new(k, v)).collect();
+    }
+    if let (true, PreparedBody::Text(text)) = (after.body != before.body, after.body) {
+        let form = matches!(req.body, Body::UrlEncoded { .. });
+        if form && !req.headers.iter().any(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type")) {
+            req.headers.push(Param::new("Content-Type", "application/x-www-form-urlencoded"));
+        }
+        let lang = match &req.body {
+            Body::Raw { lang, .. } => *lang,
+            _ => crate::RawLang::Json,
+        };
+        req.body = Body::Raw { text, lang };
+    }
+}
+
 /// Resolve variables, apply auth and add the headers a body implies.
 pub fn prepare(req: &Request, inherited: Option<&Auth>, scope: &Scope) -> Prepared {
     let mut url = scope.resolve(req.url.trim());

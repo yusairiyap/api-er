@@ -168,7 +168,7 @@ impl Render for Console {
             .p_2()
             .gap_1()
             .rounded(px(12.))
-            .bg(k.surface)
+            .bg(k.well)
             .child(head.px_1())
             .child(div().flex_1().min_h_0().child(body))
     }

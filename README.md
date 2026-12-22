@@ -54,4 +54,4 @@ Secret variables are masked on screen and left out of exports unless you ask, bu
 
 Start with [CLAUDE.md](CLAUDE.md). It maps the code for people as well as AI assistants.
 
-MIT licensed. Bundled fonts (Figtree, JetBrains Mono) are under the SIL Open Font License.
+MIT licensed. Bundled fonts (Figtree, JetBrains Mono) are under the SIL Open Font License. Scripts can use moment and lodash, both MIT; their licences are in `crates/core/vendor`.
