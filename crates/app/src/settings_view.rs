@@ -22,11 +22,7 @@ pub fn set_mode(m: Mode, cx: &mut App) {
 pub fn look_picker(cx: &App) -> Div {
     segmented(
         "look",
-        [
-            (Look::System, "System".into()),
-            (Look::Light, "Light".into()),
-            (Look::Dark, "Dark".into()),
-        ],
+        [(Look::System, "System".into()), (Look::Light, "Light".into()), (Look::Dark, "Dark".into())],
         settings(cx).look,
         cx,
         |v, _, cx| edit(cx, |s| s.look = v),
@@ -36,7 +32,7 @@ pub fn look_picker(cx: &App) -> Div {
 pub fn accent_picker(cx: &App) -> Div {
     let k = skin(cx);
     let now = settings(cx).accent.clone();
-    h_flex().gap_2().children(ACCENTS.iter().enumerate().map(move |(i, (name, d, l))| {
+    h_flex().gap_2().flex_wrap().children(ACCENTS.iter().enumerate().map(move |(i, (name, d, l))| {
         let on = now == *name;
         let c: Hsla = rgb(if k.dark { *d } else { *l }).into();
         div()
@@ -92,7 +88,14 @@ pub fn mode_picker(cx: &App) -> Div {
                 v_flex()
                     .flex_1()
                     .gap_1p5()
-                    .child(h_flex().flex_1().gap_1p5().items_stretch().child(pane()).when(power, |d| d.child(pane())))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .gap_1p5()
+                            .items_stretch()
+                            .child(pane())
+                            .when(power, |d| d.child(pane())),
+                    )
                     .when(power, |d| {
                         d.child(
                             h_flex()
@@ -114,6 +117,7 @@ pub fn mode_picker(cx: &App) -> Div {
         v_flex()
             .id(name)
             .flex_1()
+            .min_w_0()
             .p_3()
             .gap_2()
             .rounded(px(12.))
@@ -146,13 +150,12 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = settings(cx).clone();
-        let scale =
-            cx.new(|_| SliderState::new().min(80.).max(160.).step(5.).default_value(s.scale * 100.));
+        let scale = cx.new(|_| SliderState::new().min(80.).max(160.).step(5.).default_value(s.scale * 100.));
         let code = cx.new(|_| SliderState::new().min(10.).max(20.).step(1.).default_value(s.code_size));
         let timeout = input(&(s.timeout_ms / 1000).to_string(), "0 waits forever", window, cx);
         let proxy = input(&s.proxy, "System default", window, cx);
         let history = input(&s.history_limit.to_string(), "200", window, cx);
-        let custom = s.accent.starts_with('#').then_some(s.accent.as_str()).unwrap_or("");
+        let custom = if s.accent.starts_with('#') { s.accent.as_str() } else { "" };
         let accent = input(custom, "#rrggbb", window, cx);
         let on = |e: &Entity<InputState>, cx: &mut Context<Self>, f: fn(&mut Settings, &str)| {
             cx.subscribe(e, move |_, e, ev: &InputEvent, cx| {
@@ -210,10 +213,7 @@ impl Render for SettingsView {
         let k = skin(cx);
         let s = settings(cx).clone();
         let group = |name: &'static str| {
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
+            v_flex().w_full().gap_3().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
         };
         let row = |label: &'static str, el: AnyElement| {
             h_flex()
@@ -267,6 +267,7 @@ impl Render for SettingsView {
                             "Accent",
                             h_flex()
                                 .gap_3()
+                                .flex_wrap()
                                 .child(accent_picker(cx))
                                 .child(div().w(rems(6.5)).child(Input::new(&self.accent).small()))
                                 .into_any_element(),
@@ -280,34 +281,35 @@ impl Render for SettingsView {
                             toggle("side", s.side_by_side, |s, v| s.side_by_side = v),
                         )),
                 )
-                .child(
-                    group("Tools").child(mode_picker(cx)).child(h_flex().flex_wrap().gap_2().children(
-                        tools.into_iter().map(|(name, i, on, set)| {
-                            h_flex()
-                                .id(name)
-                                .gap_2()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .text_sm()
-                                .cursor_pointer()
-                                .map(|d| {
-                                    if on {
-                                        d.bg(k.accent.opacity(0.18))
-                                    } else {
-                                        d.bg(k.raised).text_color(k.muted)
-                                    }
-                                })
-                                .child(icon(i).small().text_color(if on { k.accent } else { k.muted }))
-                                .child(name)
-                                .on_click(move |_, _, cx| edit(cx, |s| set(&mut s.tools, !on)))
-                        }),
-                    )),
-                )
+                .child(group("Tools").child(mode_picker(cx)).child(h_flex().flex_wrap().gap_2().children(
+                    tools.into_iter().map(|(name, i, on, set)| {
+                        h_flex()
+                            .id(name)
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .text_sm()
+                            .cursor_pointer()
+                            .map(|d| {
+                                if on {
+                                    d.bg(k.accent.opacity(0.18))
+                                } else {
+                                    d.bg(k.raised).text_color(k.muted)
+                                }
+                            })
+                            .child(icon(i).small().text_color(if on { k.accent } else { k.muted }))
+                            .child(name)
+                            .on_click(move |_, _, cx| edit(cx, |s| set(&mut s.tools, !on)))
+                    }),
+                )))
                 .child(
                     group("Requests")
                         .child(row("Give up after", small(&self.timeout, "seconds, 0 waits forever")))
-                        .child(row("Check certificates", toggle("tls", s.verify_tls, |s, v| s.verify_tls = v)))
+                        .child(row(
+                            "Check certificates",
+                            toggle("tls", s.verify_tls, |s, v| s.verify_tls = v),
+                        ))
                         .child(row(
                             "Follow redirects",
                             toggle("redir", s.follow_redirects, |s, v| s.follow_redirects = v),
@@ -345,15 +347,27 @@ impl Render for SettingsView {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(Button::new("import").icon(icon(IconName::Download)).label("Import").on_click(
-                                    |_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Import, cx)),
-                                ))
-                                .child(Button::new("export").icon(icon(IconName::Upload)).label("Export").on_click(
-                                    |_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Export, cx)),
-                                ))
-                                .child(Button::new("again").ghost().label("Show the welcome tour").on_click(
-                                    |_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Wizard, cx)),
-                                )),
+                                .child(
+                                    Button::new("import")
+                                        .icon(icon(IconName::Download))
+                                        .label("Import")
+                                        .on_click(|_, _, cx| {
+                                            state(cx).update(cx, |s, cx| s.go(Go::Import, cx))
+                                        }),
+                                )
+                                .child(
+                                    Button::new("export")
+                                        .icon(icon(IconName::Upload))
+                                        .label("Export")
+                                        .on_click(|_, _, cx| {
+                                            state(cx).update(cx, |s, cx| s.go(Go::Export, cx))
+                                        }),
+                                )
+                                .child(
+                                    Button::new("again").ghost().label("Show the welcome tour").on_click(
+                                        |_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Wizard, cx)),
+                                    ),
+                                ),
                         ),
                 ),
         )

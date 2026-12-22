@@ -33,11 +33,7 @@ fn absorb(x: &mut Exchange, o: ScriptOutput, stage: &str) -> bool {
     x.console.extend(o.console);
     if let Some(e) = o.error {
         x.console.push(ConsoleLine { level: "error".into(), text: format!("{stage} script: {e}") });
-        x.tests.push(TestResult {
-            name: format!("{stage} script"),
-            passed: false,
-            message: e,
-        });
+        x.tests.push(TestResult { name: format!("{stage} script"), passed: false, message: e });
         return false;
     }
     true
@@ -95,7 +91,12 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
     for code in pre.filter(|c| !c.trim().is_empty()) {
         let before = scope.clone();
         let (o, s, p) = run_script(
-            code.clone(), scope.clone(), Some(prepared.clone()), None, info.clone(), defaults.clone(),
+            code.clone(),
+            scope.clone(),
+            Some(prepared.clone()),
+            None,
+            info.clone(),
+            defaults.clone(),
         )
         .await;
         let ok = absorb(&mut x, o, "Pre-request");

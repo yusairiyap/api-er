@@ -12,7 +12,7 @@ use gpui_kit::component::switch::Switch;
 use std::path::PathBuf;
 
 pub fn import(window: &mut Window, cx: &mut App) {
-    pick(PickWhat::Files, window, cx, |paths, w, cx| import_files(paths, w, cx));
+    pick(PickWhat::Files, window, cx, import_files);
 }
 
 pub fn import_files(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
@@ -22,7 +22,8 @@ pub fn import_files(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
             .into_iter()
             .map(|p| {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let r = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| postman::import(&name, &b));
+                let r =
+                    std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| postman::import(&name, &b));
                 (name, r)
             })
             .collect::<Vec<_>>()
@@ -50,10 +51,8 @@ pub fn import_files(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
 
 /// A name every file system accepts.
 fn file_name(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c })
-        .collect();
+    let s: String =
+        name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
     s.trim_matches([' ', '.']).to_owned()
 }
 
@@ -88,7 +87,8 @@ pub fn export(window: &mut Window, cx: &mut App) {
                 let f = f.read(cx);
                 let st = state(cx);
                 let s = st.read(cx);
-                let c: Vec<_> = s.collections.iter().filter(|c| !f.off.contains(&c.root.id)).cloned().collect();
+                let c: Vec<_> =
+                    s.collections.iter().filter(|c| !f.off.contains(&c.root.id)).cloned().collect();
                 let e: Vec<_> = s.environments.iter().filter(|e| !f.off.contains(&e.id)).cloned().collect();
                 let g = if f.globals { s.globals.clone() } else { vec![] };
                 match postman::export_zip(&c, &e, &g, f.secrets) {
@@ -129,15 +129,19 @@ impl Render for ExportForm {
                     .overflow_y_scroll()
                     .children(rows.into_iter().enumerate().map(|(ix, (id, name, i))| {
                         let on = !self.off.contains(&id);
-                        row(i, name, Checkbox::new(ix).checked(on).on_click(cx.listener(
-                            move |this, v: &bool, _, cx| {
-                                this.off.retain(|x| *x != id);
-                                if !v {
-                                    this.off.push(id.clone());
-                                }
-                                cx.notify();
-                            },
-                        )))
+                        row(
+                            i,
+                            name,
+                            Checkbox::new(ix).checked(on).on_click(cx.listener(
+                                move |this, v: &bool, _, cx| {
+                                    this.off.retain(|x| *x != id);
+                                    if !v {
+                                        this.off.push(id.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
                     }))
                     .child(row(
                         IconName::Globe,

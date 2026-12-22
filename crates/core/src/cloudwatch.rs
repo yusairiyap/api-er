@@ -50,10 +50,8 @@ fn aws_file(var: &str, name: &str) -> Ini {
 /// Profile names and their default region, for the picker.
 pub fn profiles() -> Vec<(String, String)> {
     let mut all: BTreeMap<String, String> = BTreeMap::new();
-    let files = [
-        aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
-        aws_file("AWS_CONFIG_FILE", "config"),
-    ];
+    let files =
+        [aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials"), aws_file("AWS_CONFIG_FILE", "config")];
     for (name, kv) in files.into_iter().flatten() {
         if name.is_empty() || name.starts_with("sso-session ") || name.starts_with("services ") {
             continue;
@@ -76,9 +74,7 @@ fn from_map(m: &BTreeMap<String, String>) -> Option<Credentials> {
 
 pub async fn credentials(profile: &str) -> Result<Credentials> {
     let name = if profile.trim().is_empty() { "default" } else { profile.trim() };
-    if let Some(c) =
-        aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials").get(name).and_then(from_map)
-    {
+    if let Some(c) = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials").get(name).and_then(from_map) {
         return Ok(c);
     }
     let owned = name.to_owned();
@@ -381,15 +377,14 @@ mod tests {
         let when = Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap();
         let h = [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")];
         let s = sign(&c, "us-east-1", "service", when, &h, "");
-        assert!(
-            s.ends_with("5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"),
-            "{s}"
-        );
+        assert!(s.ends_with("5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"), "{s}");
     }
 
     #[test]
     fn reads_profiles_and_rows() {
-        let i = parse_ini("[default]\naws_access_key_id = A\naws_secret_access_key=B=\n# x\n[profile dev]\nregion = ap-southeast-1\n");
+        let i = parse_ini(
+            "[default]\naws_access_key_id = A\naws_secret_access_key=B=\n# x\n[profile dev]\nregion = ap-southeast-1\n",
+        );
         assert_eq!(from_map(&i["default"]).unwrap().secret, "B=");
         assert_eq!(i["dev"]["region"], "ap-southeast-1");
         let r = json!([{"field":"@timestamp","value":"2026-01-02 03:04:05.678"},

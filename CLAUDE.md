@@ -1,0 +1,75 @@
+# api-er
+
+Desktop API testing tool in Rust, drawn with GPUI (`gpui-kit`). The name is always lowercase with a dash. It must stay generic: nothing about any company, its products, hosts or data belongs here, in samples and tests included.
+
+Goals, in order: easy and happy to use, fast, small, complete. When they clash, the earlier one wins.
+
+## Map
+
+```
+crates/core   the engine, no UI. Tested without a window.
+  model.rs      Request, Folder, Collection, Environment, Exchange (one send and its result)
+  vars.rs       {{variables}}, scopes, $dynamic values
+  send.rs       Job -> scripts, HTTP or telnet, scripts -> (Exchange, Scope). The one way to send.
+  http.rs       reqwest, per-phase timing, client cache
+  telnet.rs     steps, expected replies, negotiation
+  script.rs     pm.* in QuickJS; the JS half is prelude.js
+  runner.rs     functional runs and load tests, histogram
+  logs.rs       following files; cloudwatch.rs for AWS (own SigV4, no SDK)
+  postman.rs    import and export, v2.1 format; api-er's extras sit under "_apier"
+  curl.rs codegen.rs transcript.rs   cURL in, cURL/C# out, the copyable full log
+  store.rs      settings, session, JSON files on disk
+crates/app    the window
+  main.rs       start-up, fonts, embedded icons
+  shell.rs      title bar, rail, panes and tabs, shortcuts, session. Handles every `Go`.
+  state.rs      AppState: the only owner of saved data. Views change data through its methods.
+  ui.rs         imports and small helpers used everywhere (icon, tool, segmented, ask, confirm, toast)
+  theme.rs      Skin: all colours. The component library's theme is derived from it.
+  mood.rs       the dash that smiles
+  request_view.rs response_view.rs   a request tab
+  runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs
+  sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
+```
+
+## Run and check
+
+```
+cargo run -p api-er
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+- `API_ER_HOME=<folder>` uses another data folder. Always set it when trying things, so real data stays untouched.
+- The release exe has to be built on Windows, because GPUI compiles its shaders with `fxc.exe`. CI does this on every push. From Linux, `cargo check -p api-er --target x86_64-pc-windows-gnu` at least type-checks the Windows build (needs `mingw-w64`).
+- To see it on a machine without a screen: `Xvfb :7 -screen 0 1440x900x24 &`, a software Vulkan driver (`mesa-vulkan-drivers`), `DISPLAY=:7 cargo run -p api-er`, then `xdotool` to click and `import -window root shot.png`. Look at the picture after every visual change, light and dark.
+- Release: raise `version` in `Cargo.toml`, tag `v<version>`, push the tag. CI publishes the exe.
+
+## Rules
+
+- Core knows nothing about the UI. Logic worth testing goes in core.
+- Never block the UI thread. Network goes on `RT` (tokio), heavy CPU on `cx.background_executor()`, and results come back with `this.update`.
+- Batch bursts: runner results and log lines are drained together, one redraw per batch. Long lists use `uniform_list`.
+- Saved data changes only through `AppState`, which saves and notifies. A view asks the shell for something with `state.go(Go::…)`.
+- Calling `update` on an entity that is already updating panics. If a child may call back into its parent, use `cx.defer` or `window.defer`.
+- Dialog builders run on every frame. Create inputs before `open_dialog`, not inside it.
+- Colours come from `skin(cx)`, never hex in views. Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
+- Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.
+- Motion answers something the person did, is under 300 ms, and respects `settings.animations`.
+- Simple mode only hides. A tool toggle never removes data, and anything a request already uses stays visible.
+- Files on disk must keep loading: new fields get `#[serde(default)]`, renamed ones an alias.
+- New icon: use `IconName::X`. If the `icons_are_embedded` test complains, add it to `icon_assets!` in `main.rs`.
+- Secrets: masked in inputs, left out of exports by default, redacted in copied logs when the setting is on.
+
+## Recipes
+
+- **A setting**: field and default in `store.rs`, a row in `settings_view.rs`, read it with `settings(cx)`.
+- **A tool that power mode has and simple does not**: field in `Tools` and `Tools::preset`, a chip in `settings_view.rs`, and check it where the tool appears.
+- **A tab type**: variant in `Go` and in `Content` (shell.rs), open it with `self.show(..)`, give it a name and icon in `tab()`.
+- **A request section**: variant in `Section`, list it in `sections()`, draw it in `render`, and collect edits in `pull()`.
+- **A `pm.*` function**: usually only `prelude.js`, plus a test in `script.rs`.
+- **A protocol**: `Protocol` in `model.rs`, a module filling an `Exchange`, a branch in `send.rs`. The runner, console, history and logs then work with it as they are.
+
+## Not there yet
+
+Roughly in order of use: OAuth 2 sign-in flow, client certificates, `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, cookie manager, encrypting secrets with Windows DPAPI, load test history to compare runs.

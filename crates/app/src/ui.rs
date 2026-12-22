@@ -7,8 +7,7 @@ pub use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, Inp
 pub use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 pub use gpui_kit::component::scroll::ScrollableElement as _;
 pub use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex,
-    v_flex,
+    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 pub use gpui_kit::prelude::*;
 pub use gpui_kit::*;
@@ -136,12 +135,7 @@ pub fn reveal(key: impl Into<ElementId>, el: Div, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
-pub fn input(
-    value: &str,
-    placeholder: &str,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<InputState> {
+pub fn input(value: &str, placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let (v, p) = (value.to_owned(), placeholder.to_owned());
     cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v))
 }
@@ -198,13 +192,14 @@ pub fn ask(
             .w(px(420.))
             .child(Input::new(&field))
             .button_props(
-                gpui_kit::component::dialog::DialogButtonProps::default()
-                    .ok_text(action)
-                    .show_cancel(true),
+                gpui_kit::component::dialog::DialogButtonProps::default().ok_text(action).show_cancel(true),
             )
-            .footer(gpui_kit::component::dialog::DialogFooter::new().child(
-                gpui_kit::component::dialog::DialogAction::new().child(Button::new("ok").primary().label(action)),
-            ))
+            .footer(
+                gpui_kit::component::dialog::DialogFooter::new().child(
+                    gpui_kit::component::dialog::DialogAction::new()
+                        .child(Button::new("ok").primary().label(action)),
+                ),
+            )
             .on_ok(move |_, w, cx| {
                 let v = f.read(cx).value().trim().to_owned();
                 if v.is_empty() {

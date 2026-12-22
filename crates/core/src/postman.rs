@@ -215,9 +215,7 @@ fn url_in(v: &Value) -> (String, Vec<Param>) {
             Some(r) => text(r, ""),
             None => {
                 let join = |k: &str, sep: &str| match &v[k] {
-                    Value::Array(a) => {
-                        a.iter().map(|x| text(x, "")).collect::<Vec<_>>().join(sep)
-                    }
+                    Value::Array(a) => a.iter().map(|x| text(x, "")).collect::<Vec<_>>().join(sep),
                     x => text(x, ""),
                 };
                 let proto = text(&v["protocol"], "http");
@@ -569,9 +567,8 @@ pub fn export_zip(
         z.write_all(data.as_bytes())?;
         Ok(())
     };
-    let ids = |l: Vec<&Id>| -> Map<String, Value> {
-        l.into_iter().map(|i| (i.clone(), json!(true))).collect()
-    };
+    let ids =
+        |l: Vec<&Id>| -> Map<String, Value> { l.into_iter().map(|i| (i.clone(), json!(true))).collect() };
     add(
         "archive.json".into(),
         json!({"collection": ids(collections.iter().map(|c| &c.root.id).collect()),

@@ -116,31 +116,22 @@ pub fn prepare(req: &Request, inherited: Option<&Auth>, scope: &Scope) -> Prepar
 
     let (body, implied) = match &req.body {
         Body::None => (PreparedBody::None, None),
-        Body::Raw { text, lang } => {
-            (PreparedBody::Text(scope.resolve(text)), Some(lang.content_type()))
+        Body::Raw { text, lang } => (PreparedBody::Text(scope.resolve(text)), Some(lang.content_type())),
+        Body::UrlEncoded { fields } => {
+            (PreparedBody::Text(form_encode(fields, scope)), Some("application/x-www-form-urlencoded"))
         }
-        Body::UrlEncoded { fields } => (
-            PreparedBody::Text(form_encode(fields, scope)),
-            Some("application/x-www-form-urlencoded"),
-        ),
         Body::Form { fields } => {
             let f = fields
                 .iter()
                 .filter(|f| f.enabled && !f.key.is_empty())
-                .map(|f| Param {
-                    key: scope.resolve(&f.key),
-                    value: scope.resolve(&f.value),
-                    ..f.clone()
-                })
+                .map(|f| Param { key: scope.resolve(&f.key), value: scope.resolve(&f.value), ..f.clone() })
                 .collect();
             (PreparedBody::Form(f), None)
         }
-        Body::File { path } => {
-            (PreparedBody::File(scope.resolve(path)), Some("application/octet-stream"))
-        }
+        Body::File { path } => (PreparedBody::File(scope.resolve(path)), Some("application/octet-stream")),
         Body::GraphQl { query, variables } => {
-            let vars: serde_json::Value = serde_json::from_str(&scope.resolve(variables))
-                .unwrap_or_else(|_| serde_json::json!({}));
+            let vars: serde_json::Value =
+                serde_json::from_str(&scope.resolve(variables)).unwrap_or_else(|_| serde_json::json!({}));
             let text = serde_json::json!({ "query": scope.resolve(query), "variables": vars });
             (PreparedBody::Text(text.to_string()), Some("application/json"))
         }
@@ -150,9 +141,7 @@ pub fn prepare(req: &Request, inherited: Option<&Auth>, scope: &Scope) -> Prepar
     {
         headers.push(("Content-Type".into(), ct.into()));
     }
-    for (k, v) in
-        [("User-Agent", concat!("api-er/", env!("CARGO_PKG_VERSION"))), ("Accept", "*/*")]
-    {
+    for (k, v) in [("User-Agent", concat!("api-er/", env!("CARGO_PKG_VERSION"))), ("Accept", "*/*")] {
         if !has(&headers, k) {
             headers.push((k.into(), v.into()));
         }
@@ -235,8 +224,7 @@ type ClientKey = (bool, bool, HttpVersion, String);
 
 /// One pooled client per distinct set of connection options. Cookies live in
 /// the client, so requests with the same options share a cookie jar.
-static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, reqwest::Client>>> =
-    LazyLock::new(Default::default);
+static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, reqwest::Client>>> = LazyLock::new(Default::default);
 
 fn client(req: &Request, d: &HttpDefaults) -> Result<reqwest::Client> {
     let o = &req.options;
@@ -372,10 +360,7 @@ async fn run(
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    form.part(
-                        f.key.clone(),
-                        reqwest::multipart::Part::bytes(data).file_name(name),
-                    )
+                    form.part(f.key.clone(), reqwest::multipart::Part::bytes(data).file_name(name))
                 } else {
                     form.text(f.key.clone(), f.value.clone())
                 };

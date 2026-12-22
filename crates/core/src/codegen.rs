@@ -67,14 +67,12 @@ pub fn csharp(p: &Prepared) -> String {
         }
     }
     if let (Some(ct), PreparedBody::Text(_) | PreparedBody::File(_)) = (ct, &p.body) {
-        let _ = writeln!(
-            o,
-            "request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({});",
-            q(ct)
-        );
+        let _ = writeln!(o, "request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse({});", q(ct));
     }
     o.push_str("\nusing var response = await client.SendAsync(request);\n");
-    o.push_str("Console.WriteLine($\"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}\");\n");
+    o.push_str(
+        "Console.WriteLine($\"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}\");\n",
+    );
     o
 }
 

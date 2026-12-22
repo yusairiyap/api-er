@@ -131,68 +131,102 @@ fn new_request(parent: &str, telnet: bool, cx: &mut App) {
     });
 }
 
+/// What a menu item does with the row's id.
+type Act = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
 fn row_menu(m: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
     let id = row.id.clone();
     let tools = settings(cx).tools;
-    let item = |label: &'static str, i: IconName, f: Rc<dyn Fn(&str, &mut Window, &mut App)>| {
+    let item = |label: &'static str, i: IconName, f: Act| {
         let id = id.clone();
         PopupMenuItem::new(label).icon(icon(i)).on_click(move |_, w, cx| f(&id, w, cx))
     };
     let name = row.name.to_string();
     let rename = {
         let name = name.clone();
-        item("Rename", IconName::Pencil, Rc::new(move |id, w, cx| {
-            let id = id.to_owned();
-            ask("Rename", &name, "Rename", w, cx, move |v, _, cx| {
-                state(cx).update(cx, |s, cx| s.rename(&id, v, cx))
-            })
-        }))
-    };
-    let duplicate = item("Duplicate", IconName::Copy, Rc::new(|id, _, cx| {
-        state(cx).update(cx, |s, cx| s.duplicate(id, cx))
-    }));
-    let delete = item("Delete", IconName::Trash, Rc::new(move |id, w, cx| {
-        let id = id.to_owned();
-        confirm(
-            format!("Delete {name}?"),
-            "Everything inside goes with it.",
-            "Delete",
-            w,
-            cx,
-            move |_, cx| state(cx).update(cx, |s, cx| s.remove(&id, cx)),
+        item(
+            "Rename",
+            IconName::Pencil,
+            Rc::new(move |id, w, cx| {
+                let id = id.to_owned();
+                ask("Rename", &name, "Rename", w, cx, move |v, _, cx| {
+                    state(cx).update(cx, |s, cx| s.rename(&id, v, cx))
+                })
+            }),
         )
-    }));
+    };
+    let duplicate = item(
+        "Duplicate",
+        IconName::Copy,
+        Rc::new(|id, _, cx| state(cx).update(cx, |s, cx| s.duplicate(id, cx))),
+    );
+    let delete = item(
+        "Delete",
+        IconName::Trash,
+        Rc::new(move |id, w, cx| {
+            let id = id.to_owned();
+            confirm(
+                format!("Delete {name}?"),
+                "Everything inside goes with it.",
+                "Delete",
+                w,
+                cx,
+                move |_, cx| state(cx).update(cx, |s, cx| s.remove(&id, cx)),
+            )
+        }),
+    );
     match &row.kind {
         Kind::Collection { .. } | Kind::Folder => {
             let root = matches!(row.kind, Kind::Collection { .. });
-            let m = m.item(item("Add request", IconName::Plus, Rc::new(|id, _, cx| new_request(id, false, cx))));
+            let m =
+                m.item(item("Add request", IconName::Plus, Rc::new(|id, _, cx| new_request(id, false, cx))));
             let m = if tools.telnet {
-                m.item(item("Add telnet request", IconName::Plug, Rc::new(|id, _, cx| new_request(id, true, cx))))
+                m.item(item(
+                    "Add telnet request",
+                    IconName::Plug,
+                    Rc::new(|id, _, cx| new_request(id, true, cx)),
+                ))
             } else {
                 m
             };
-            let m = m.item(item("Add folder", IconName::FolderPlus, Rc::new(|id, w, cx| {
-                let id = id.to_owned();
-                ask("New folder", "", "Create", w, cx, move |v, _, cx| {
-                    state(cx).update(cx, |s, cx| s.add_item(&id, Item::Folder(Folder::new(v)), cx))
-                })
-            })));
+            let m = m.item(item(
+                "Add folder",
+                IconName::FolderPlus,
+                Rc::new(|id, w, cx| {
+                    let id = id.to_owned();
+                    ask("New folder", "", "Create", w, cx, move |v, _, cx| {
+                        state(cx).update(cx, |s, cx| s.add_item(&id, Item::Folder(Folder::new(v)), cx))
+                    })
+                }),
+            ));
             let m = if tools.runner {
-                m.item(item("Run all", IconName::Play, Rc::new(|id, _, cx| go(Go::Runner(Some(id.into())), cx))))
+                m.item(item(
+                    "Run all",
+                    IconName::Play,
+                    Rc::new(|id, _, cx| go(Go::Runner(Some(id.into())), cx)),
+                ))
             } else {
                 m
             };
             let m = m
                 .separator()
-                .item(item("Settings", IconName::Settings2, Rc::new(|id, _, cx| go(Go::Folder(id.into()), cx))))
+                .item(item(
+                    "Settings",
+                    IconName::Settings2,
+                    Rc::new(|id, _, cx| go(Go::Folder(id.into()), cx)),
+                ))
                 .item(rename);
             let m = if root {
-                m.item(item("Export", IconName::Upload, Rc::new(|id, w, cx| {
-                    let st = state(cx);
-                    if let Some(c) = st.read(cx).collection_of(id).cloned() {
-                        crate::transfer::export_one(&c, w, cx);
-                    }
-                })))
+                m.item(item(
+                    "Export",
+                    IconName::Upload,
+                    Rc::new(|id, w, cx| {
+                        let st = state(cx);
+                        if let Some(c) = st.read(cx).collection_of(id).cloned() {
+                            crate::transfer::export_one(&c, w, cx);
+                        }
+                    }),
+                ))
             } else {
                 m.item(duplicate)
             };
@@ -201,16 +235,20 @@ fn row_menu(m: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
         Kind::Request { .. } => m.item(rename).item(duplicate).separator().item(delete),
         Kind::Example { request, .. } => {
             let request = request.clone();
-            m.item(item("Delete", IconName::Trash, Rc::new(move |id, _, cx| {
-                state(cx).update(cx, |s, cx| {
-                    s.edit_collection(&request, cx, |c| {
-                        if let Some(r) = c.find_mut(&request) {
-                            r.examples.retain(|e| e.id != id);
-                        }
-                    });
-                    s.go(Go::Refresh, cx);
-                })
-            })))
+            m.item(item(
+                "Delete",
+                IconName::Trash,
+                Rc::new(move |id, _, cx| {
+                    state(cx).update(cx, |s, cx| {
+                        s.edit_collection(&request, cx, |c| {
+                            if let Some(r) = c.find_mut(&request) {
+                                r.examples.retain(|e| e.id != id);
+                            }
+                        });
+                        s.go(Go::Refresh, cx);
+                    })
+                }),
+            ))
         }
     }
 }
@@ -241,8 +279,19 @@ impl Sidebar {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(Button::new("import").primary().small().label("Import").on_click(|_, _, cx| go(Go::Import, cx)))
-                        .child(Button::new("new").small().label("New collection").on_click(|_, w, cx| new_collection(w, cx))),
+                        .child(
+                            Button::new("import")
+                                .primary()
+                                .small()
+                                .label("Import")
+                                .on_click(|_, _, cx| go(Go::Import, cx)),
+                        )
+                        .child(
+                            Button::new("new")
+                                .small()
+                                .label("New collection")
+                                .on_click(|_, w, cx| new_collection(w, cx)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -300,24 +349,22 @@ impl Sidebar {
                 })
             }
         };
-        let arrow = div()
-            .id(("arrow", ix))
-            .flex_none()
-            .w(rems(1.))
-            .when(folds, |d| {
-                let t = toggle.clone();
-                d.child(
-                    icon(if row.open { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .xsmall()
-                        .text_color(k.muted),
-                )
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    t(cx)
-                })
-            });
+        let arrow = div().id(("arrow", ix)).flex_none().w(rems(1.)).when(folds, |d| {
+            let t = toggle.clone();
+            d.child(
+                icon(if row.open { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .xsmall()
+                    .text_color(k.muted),
+            )
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                t(cx)
+            })
+        });
         let lead = match &row.kind {
-            Kind::Collection { .. } => icon(IconName::Library).small().text_color(k.accent).into_any_element(),
+            Kind::Collection { .. } => {
+                icon(IconName::Library).small().text_color(k.accent).into_any_element()
+            }
             Kind::Folder => icon(if row.open { IconName::FolderOpen } else { IconName::Folder })
                 .small()
                 .text_color(k.muted)
@@ -354,7 +401,9 @@ impl Sidebar {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(matches!(row.kind, Kind::Collection { .. }), |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(matches!(row.kind, Kind::Collection { .. }), |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                    })
                     .child(row.name.clone()),
             )
             .when_some(
@@ -434,11 +483,8 @@ impl Sidebar {
                     .on_click(|_, _, cx| go(Go::Globals, cx)),
             )
             .children(
-                s.environments
-                    .iter()
-                    .filter(|e| e.name.to_lowercase().contains(&find))
-                    .enumerate()
-                    .map(|(i, e)| {
+                s.environments.iter().filter(|e| e.name.to_lowercase().contains(&find)).enumerate().map(
+                    |(i, e)| {
                         let on = active.as_ref() == Some(&e.id);
                         let (open, pick, menu) = (e.id.clone(), e.id.clone(), e.clone());
                         line(i + 1, IconName::Layers, if on { k.accent } else { k.muted }, e.name.clone())
@@ -446,18 +492,22 @@ impl Sidebar {
                                 Button::new(("use", i))
                                     .ghost()
                                     .xsmall()
-                                    .icon(icon(if on { IconName::CircleCheck } else { IconName::Circle })
-                                        .text_color(if on { k.good } else { k.muted }))
+                                    .icon(
+                                        icon(if on { IconName::CircleCheck } else { IconName::Circle })
+                                            .text_color(if on { k.good } else { k.muted }),
+                                    )
                                     .tooltip(if on { "In use" } else { "Use this" })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         let id = (!on).then(|| pick.clone());
-                                        state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.active_env = id))
+                                        state(cx)
+                                            .update(cx, |s, cx| s.edit_settings(cx, |s| s.active_env = id))
                                     }),
                             )
                             .on_click(move |_, _, cx| go(Go::Environment(open.clone()), cx))
                             .context_menu(move |m, _, _| env_menu(m, &menu))
-                    }),
+                    },
+                ),
             )
             .into_any_element()
     }
@@ -495,13 +545,11 @@ impl Sidebar {
                             .text_sm()
                             .cursor_pointer()
                             .hover(|d| d.bg(k.raised))
-                            .child(
-                                div().flex_none().size(rems(0.45)).rounded_full().bg(if h.ok {
-                                    k.good
-                                } else {
-                                    k.bad
-                                }),
-                            )
+                            .child(div().flex_none().size(rems(0.45)).rounded_full().bg(if h.ok {
+                                k.good
+                            } else {
+                                k.bad
+                            }))
                             .child(badge(h.request.badge(), cx))
                             .child(div().flex_1().min_w_0().truncate().child(url))
                             .child(
@@ -563,9 +611,11 @@ fn env_menu(m: PopupMenu, e: &Environment) -> PopupMenu {
         let copy = Environment { id: new_id(), name: format!("{} copy", b.name), ..b.clone() };
         state(cx).update(cx, |s, cx| s.save_environment(copy, cx))
     }))
-    .item(PopupMenuItem::new("Export").icon(icon(IconName::Upload)).on_click(move |_, w, cx| {
-        crate::transfer::export_env(&c, w, cx)
-    }))
+    .item(
+        PopupMenuItem::new("Export")
+            .icon(icon(IconName::Upload))
+            .on_click(move |_, w, cx| crate::transfer::export_env(&c, w, cx)),
+    )
     .separator()
     .item(PopupMenuItem::new("Delete").icon(icon(IconName::Trash)).on_click(move |_, w, cx| {
         let id = d.id.clone();
@@ -601,7 +651,8 @@ impl Render for Sidebar {
                     )
                     .when(side == Side::Collections, |d| {
                         d.child(
-                            tool("import", IconName::Download, "Import").on_click(|_, _, cx| go(Go::Import, cx)),
+                            tool("import", IconName::Download, "Import")
+                                .on_click(|_, _, cx| go(Go::Import, cx)),
                         )
                     })
                     .when(side != Side::History, |d| {
@@ -614,9 +665,10 @@ impl Render for Sidebar {
                         }))
                     })
                     .when(side == Side::History, |d| {
-                        d.child(tool("clear", IconName::Trash, "Clear history").on_click(|_, _, cx| {
-                            state(cx).update(cx, |s, cx| s.clear_history(cx))
-                        }))
+                        d.child(
+                            tool("clear", IconName::Trash, "Clear history")
+                                .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.clear_history(cx))),
+                        )
                     }),
             )
             .child(div().flex_1().min_h_0().child(body))

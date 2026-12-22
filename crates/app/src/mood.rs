@@ -16,7 +16,7 @@ impl Mood {
     pub fn of(x: &api_er_core::Exchange) -> Self {
         if x.ok() {
             Mood::Happy
-        } else if x.error.is_none() && x.status() < 500 {
+        } else if x.error.is_none() && (1..500).contains(&x.status()) {
             Mood::Meh
         } else {
             Mood::Sad
@@ -39,9 +39,11 @@ fn dash(bend: f32, wave: Option<f32>, color: Hsla, width: Rems, thick: f32) -> i
             let w = f32::from(b.size.width) - thick;
             let mid = b.center().y;
             let left = b.left() + px(thick / 2.);
-            let mut p = PathBuilder::stroke(px(thick)).with_style(PathStyle::Stroke(
-                StrokeOptions { line_width: thick, line_cap: LineCap::Round, ..Default::default() },
-            ));
+            let mut p = PathBuilder::stroke(px(thick)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: thick,
+                line_cap: LineCap::Round,
+                ..Default::default()
+            }));
             const N: usize = 24;
             for i in 0..=N {
                 let t = i as f32 / N as f32;

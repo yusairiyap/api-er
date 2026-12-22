@@ -20,8 +20,25 @@ use gpui_kit::component::{TitleBar, h_resizable, resizable_panel, v_resizable};
 actions!(
     api_er,
     [
-        Send, Save, NewTab, NewTelnet, CloseTab, ReopenTab, NextTab, PreviousTab, SplitRight, SplitDown,
-        JumpTo, ToggleSidebar, ToggleConsole, OpenSettings, ImportFiles, ZoomIn, ZoomOut, ZoomReset, FlipLook,
+        Send,
+        Save,
+        NewTab,
+        NewTelnet,
+        CloseTab,
+        ReopenTab,
+        NextTab,
+        PreviousTab,
+        SplitRight,
+        SplitDown,
+        JumpTo,
+        ToggleSidebar,
+        ToggleConsole,
+        OpenSettings,
+        ImportFiles,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        FlipLook,
     ]
 );
 
@@ -76,6 +93,9 @@ struct Pane {
     column: usize,
     tabs: Vec<Tab>,
     active: usize,
+    scroll: ScrollHandle,
+    /// The tab last scrolled into view.
+    seen: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -188,8 +208,11 @@ impl Shell {
             this.focus.focus(window, cx);
             // Leave them looking at something they can send.
             if this.panes.iter().all(|p| p.tabs.is_empty()) {
-                let first =
-                    state(cx).read(cx).collections.first().and_then(|c| c.requests(None).first().map(|r| (*r).clone()));
+                let first = state(cx)
+                    .read(cx)
+                    .collections
+                    .first()
+                    .and_then(|c| c.requests(None).first().map(|r| (*r).clone()));
                 if let Some(r) = first {
                     this.open_request(r, window, cx);
                 }
@@ -210,7 +233,17 @@ impl Shell {
 
     fn add_pane(&mut self, at: usize, column: usize) {
         let id = self.fresh();
-        self.panes.insert(at, Pane { id, column, tabs: vec![], active: 0 });
+        self.panes.insert(
+            at,
+            Pane {
+                id,
+                column,
+                tabs: vec![],
+                active: 0,
+                scroll: ScrollHandle::new(),
+                seen: Default::default(),
+            },
+        );
     }
 
     fn request_tab(
@@ -264,7 +297,14 @@ impl Shell {
             |c, cx| matches!(c, Content::Request(v) if v.read(cx).req.id == id),
             |this, w, cx| {
                 let dirty = state(cx).read(cx).saved(&r.id).is_none() && !r.url.is_empty();
-                Some(this.request_tab(r, dirty, false, w, cx))
+                let blank = r.url.is_empty();
+                let tab = this.request_tab(r, dirty, false, w, cx);
+                if let (true, Content::Request(v)) = (blank, &tab.content) {
+                    // Once it is on screen, so typing goes straight into it.
+                    let v = v.clone();
+                    w.defer(cx, move |w, cx| v.read(cx).url_focus(cx).focus(w, cx));
+                }
+                Some(tab)
             },
             window,
             cx,
@@ -453,7 +493,9 @@ impl Shell {
         let Some((p, t)) = self.find_tab(id) else { return };
         let Some(target) = self.panes.iter().position(|x| x.id == pane) else { return };
         // Splitting a pane off its only tab would change nothing.
-        if zone != Zone::Middle && (self.panes.len() >= MAX_PANES || (p == target && self.panes[p].tabs.len() == 1)) {
+        if zone != Zone::Middle
+            && (self.panes.len() >= MAX_PANES || (p == target && self.panes[p].tabs.len() == 1))
+        {
             return;
         }
         let mut tab = self.panes[p].tabs.remove(t);
@@ -616,7 +658,11 @@ impl Shell {
                         Button::new("env")
                             .ghost()
                             .small()
-                            .icon(icon(IconName::Layers).text_color(if on.is_some() { k.good } else { k.muted }))
+                            .icon(icon(IconName::Layers).text_color(if on.is_some() {
+                                k.good
+                            } else {
+                                k.muted
+                            }))
                             .label(label)
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut m, _, _| {
@@ -637,13 +683,19 @@ impl Shell {
                                 }
                                 let edit_id = on.clone();
                                 m.separator().item(
-                                    PopupMenuItem::new(if none { "New environment" } else { "Edit variables" })
-                                        .on_click(move |_, w, cx| match edit_id.clone() {
+                                    PopupMenuItem::new(if none {
+                                        "New environment"
+                                    } else {
+                                        "Edit variables"
+                                    })
+                                    .on_click(move |_, w, cx| {
+                                        match edit_id.clone() {
                                             Some(id) => {
                                                 state(cx).update(cx, |s, cx| s.go(Go::Environment(id), cx))
                                             }
                                             None => crate::sidebar::new_environment(w, cx),
-                                        }),
+                                        }
+                                    }),
                                 )
                             }),
                     ),
@@ -694,8 +746,7 @@ impl Shell {
             }))
         };
         let go = |id: &'static str, i: IconName, on: bool, g: Go| {
-            button(id, i, on)
-                .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(g.clone(), cx)))
+            button(id, i, on).on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(g.clone(), cx)))
         };
         let here = self.active();
         v_flex()
@@ -714,7 +765,12 @@ impl Shell {
                 d.child(go("Logs", IconName::ScrollText, on, Go::Logs))
             })
             .child(div().flex_1())
-            .child(go("Settings", IconName::Settings, matches!(here, Some(Content::Settings(_))), Go::Settings))
+            .child(go(
+                "Settings",
+                IconName::Settings,
+                matches!(here, Some(Content::Settings(_))),
+                Go::Settings,
+            ))
     }
 
     fn tab(&self, pane: &Pane, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -748,14 +804,12 @@ impl Shell {
         let group = SharedString::from(format!("tab-{id}"));
         let this = cx.entity();
         let drag = DragTab { id, name: name.clone() };
-        let close = Button::new(("close", id))
-            .ghost()
-            .xsmall()
-            .icon(icon(IconName::X))
-            .on_click(cx.listener(move |this, _, w, cx| {
+        let close = Button::new(("close", id)).ghost().xsmall().icon(icon(IconName::X)).on_click(
+            cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
                 this.close(id, w, cx)
-            }));
+            }),
+        );
         let end = div()
             .relative()
             .flex_none()
@@ -815,22 +869,22 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |this, _, w, cx| this.close(id, w, cx)),
-            )
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, w, cx| this.close(id, w, cx)))
             .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
             .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.3)))
             .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
                 this.place(d.id, pane_id, Some(id), Some(pinned), Zone::Middle, cx)
             }))
             .context_menu(move |m, _, cx| {
-                let act = |label: &'static str, i: IconName, f: fn(&mut Self, usize, usize, &mut Window, &mut Context<Self>)| {
-                    let this = this.clone();
-                    PopupMenuItem::new(label)
-                        .icon(icon(i))
-                        .on_click(move |_, w, cx| this.update(cx, |this, cx| f(this, id, pane_id, w, cx)))
-                };
+                let act =
+                    |label: &'static str,
+                     i: IconName,
+                     f: fn(&mut Self, usize, usize, &mut Window, &mut Context<Self>)| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label)
+                            .icon(icon(i))
+                            .on_click(move |_, w, cx| this.update(cx, |this, cx| f(this, id, pane_id, w, cx)))
+                    };
                 let m = m.item(act(
                     if pinned { "Unpin" } else { "Pin" },
                     if pinned { IconName::PinOff } else { IconName::Pin },
@@ -854,9 +908,11 @@ impl Shell {
                     m.item(act("Split right", IconName::Columns2, |this, id, pane, _, cx| {
                         this.place(id, pane, None, None, Zone::Right, cx)
                     }))
-                    .item(act("Split down", IconName::Rows2, |this, id, pane, _, cx| {
-                        this.place(id, pane, None, None, Zone::Down, cx)
-                    }))
+                    .item(act(
+                        "Split down",
+                        IconName::Rows2,
+                        |this, id, pane, _, cx| this.place(id, pane, None, None, Zone::Down, cx),
+                    ))
                 } else {
                     m
                 };
@@ -864,8 +920,12 @@ impl Shell {
                     .item(act("Close", IconName::X, |this, id, _, w, cx| this.close(id, w, cx)))
                     .item(act("Close others", IconName::ListX, |this, id, _, w, cx| {
                         let Some((p, _)) = this.find_tab(id) else { return };
-                        let ids =
-                            this.panes[p].tabs.iter().filter(|t| t.id != id && !t.pinned).map(|t| t.id).collect();
+                        let ids = this.panes[p]
+                            .tabs
+                            .iter()
+                            .filter(|t| t.id != id && !t.pinned)
+                            .map(|t| t.id)
+                            .collect();
                         this.close_many(ids, w, cx)
                     }))
             })
@@ -875,15 +935,22 @@ impl Shell {
     fn strip(&self, pane: &Pane, pinned: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let k = skin(cx);
         let pane_id = pane.id;
-        let tabs: Vec<_> =
-            (0..pane.tabs.len()).filter(|i| pane.tabs[*i].pinned == pinned).map(|i| self.tab(pane, i, cx)).collect();
+        if let Some(t) = pane.tabs.get(pane.active).filter(|t| !pinned && !t.pinned)
+            && pane.seen.replace(t.id) != t.id
+        {
+            pane.scroll.scroll_to_item(pane.active - pane.tabs.iter().filter(|t| t.pinned).count());
+        }
+        let tabs: Vec<_> = (0..pane.tabs.len())
+            .filter(|i| pane.tabs[*i].pinned == pinned)
+            .map(|i| self.tab(pane, i, cx))
+            .collect();
         h_flex()
             .id(if pinned { "pinned" } else { "tabs" })
             .flex_1()
             .min_w_0()
             .gap_1()
             // Pinned tabs wrap, so all of them stay in sight.
-            .map(|d| if pinned { d.flex_wrap() } else { d.overflow_x_scroll() })
+            .map(|d| if pinned { d.flex_wrap() } else { d.overflow_x_scroll().track_scroll(&pane.scroll) })
             .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.08)))
             .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
                 this.place(d.id, pane_id, None, Some(pinned), Zone::Middle, cx)
@@ -932,7 +999,8 @@ impl Shell {
                         }
                     }))
             };
-            let (r, b) = if tools.panes { (relative(0.3), relative(0.3)) } else { (relative(0.), relative(0.)) };
+            let (r, b) =
+                if tools.panes { (relative(0.3), relative(0.3)) } else { (relative(0.), relative(0.)) };
             div()
                 .absolute()
                 .inset_0()
@@ -962,9 +1030,7 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .when(has_pins, |d| {
-                d.child(h_flex().px_2().pt_1p5().child(self.strip(pane, true, cx)))
-            })
+            .when(has_pins, |d| d.child(h_flex().px_2().pt_1p5().child(self.strip(pane, true, cx))))
             .child(
                 h_flex()
                     .flex_none()
@@ -981,28 +1047,36 @@ impl Shell {
                             .icon(icon(IconName::Plus))
                             .dropdown_menu(move |m, _, _| {
                                 let (a, b) = (this.clone(), this.clone());
-                                m.item(PopupMenuItem::new("HTTP request").icon(icon(IconName::Globe)).on_click(
-                                    move |_, w, cx| {
-                                        a.update(cx, |t, cx| t.open_request(Request::default(), w, cx))
-                                    },
-                                ))
-                                .item(PopupMenuItem::new("Telnet").icon(icon(IconName::Plug)).on_click(
-                                    move |_, w, cx| b.update(cx, |t, cx| t.open_request(Request::telnet(), w, cx)),
-                                ))
+                                m.item(
+                                    PopupMenuItem::new("HTTP request").icon(icon(IconName::Globe)).on_click(
+                                        move |_, w, cx| {
+                                            a.update(cx, |t, cx| t.open_request(Request::default(), w, cx))
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Telnet").icon(icon(IconName::Plug)).on_click(
+                                        move |_, w, cx| {
+                                            b.update(cx, |t, cx| t.open_request(Request::telnet(), w, cx))
+                                        },
+                                    ),
+                                )
                             })
                             .into_any_element()
                     } else {
                         tool("new", IconName::Plus, "New request, Ctrl+T")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx)))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx)),
+                            )
                             .into_any_element()
                     })
                     .when(tools.panes && self.panes.len() < MAX_PANES, |d| {
-                        d.child(tool("split", IconName::Columns2, "Split right, Ctrl+\\").on_click(cx.listener(
-                            move |this, _, w, cx| {
+                        d.child(tool("split", IconName::Columns2, "Split right, Ctrl+\\").on_click(
+                            cx.listener(move |this, _, w, cx| {
                                 this.at = this.panes.iter().position(|p| p.id == pane_id).unwrap_or(0);
                                 this.split(Zone::Right, w, cx)
-                            },
-                        )))
+                            }),
+                        ))
                     }),
             )
             .child(div().relative().flex_1().min_h_0().child(content).children(zones))
@@ -1033,7 +1107,9 @@ impl Shell {
                             .primary()
                             .icon(icon(IconName::Plus))
                             .label("New request")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx))),
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx)),
+                            ),
                     )
                     .child(
                         Button::new("import")
@@ -1121,7 +1197,9 @@ impl Shell {
     }
 
     fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
-        edit(cx, |s| s.scale = if by == 0. { 1. } else { ((s.scale + by) * 20.).round().clamp(16., 32.) / 20. });
+        edit(cx, |s| {
+            s.scale = if by == 0. { 1. } else { ((s.scale + by) * 20.).round().clamp(16., 32.) / 20. }
+        });
     }
 }
 
@@ -1143,7 +1221,10 @@ impl Render for Shell {
         }
         let base = v_flex().size_full().bg(k.bg).text_color(k.text).font_family(crate::theme::UI_FONT);
         if let Some(w) = &self.wizard {
-            return base.child(TitleBar::new().bg(k.bg)).child(div().flex_1().min_h_0().child(w.clone())).into_any_element();
+            return base
+                .child(TitleBar::new().bg(k.bg))
+                .child(div().flex_1().min_h_0().child(w.clone()))
+                .into_any_element();
         }
         let columns = self.panes.iter().map(|p| p.column).max().unwrap_or(0) + 1;
         // Ids carry the layout, so sizes start even whenever it changes.

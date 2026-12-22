@@ -103,8 +103,7 @@ pub async fn functional(
                 break 'all;
             }
             scope.data = data.clone();
-            let mut job =
-                Job::new(req.clone(), inh.clone(), scope.clone(), plan.defaults.clone());
+            let mut job = Job::new(req.clone(), inh.clone(), scope.clone(), plan.defaults.clone());
             job.info.iteration = iter;
             job.info.iterations = total;
             if spec.parallel > 1 {
@@ -284,14 +283,10 @@ impl LoadStats {
             t.errors += 1;
             self.errors += 1;
             r.2 += 1;
-            let why = x.error.clone().unwrap_or_else(|| {
-                match x.tests.iter().find(|t| !t.passed) {
-                    Some(t) if x.status() < 400 => format!("{}: {}", t.name, t.message),
-                    _ if x.steps.iter().any(|s| s.matched == Some(false)) => {
-                        "Expected reply not found".into()
-                    }
-                    _ => format!("HTTP {}", x.status()),
-                }
+            let why = x.error.clone().unwrap_or_else(|| match x.tests.iter().find(|t| !t.passed) {
+                Some(t) if x.status() < 400 => format!("{}: {}", t.name, t.message),
+                _ if x.steps.iter().any(|s| s.matched == Some(false)) => "Expected reply not found".into(),
+                _ => format!("HTTP {}", x.status()),
             });
             let room = self.failures.len() < 20;
             match self.failures.iter_mut().find(|f| f.0 == why) {
@@ -309,8 +304,7 @@ pub async fn load(plan: Plan, spec: LoadSpec, cancel: Cancel, stats: Arc<Mutex<L
     {
         let mut s = stats.lock().unwrap();
         *s = LoadStats::default();
-        s.per_request =
-            plan.items.iter().map(|(r, _)| (r.name.clone(), Default::default(), 0)).collect();
+        s.per_request = plan.items.iter().map(|(r, _)| (r.name.clone(), Default::default(), 0)).collect();
     }
     if plan.items.is_empty() {
         stats.lock().unwrap().done = true;
@@ -342,8 +336,7 @@ pub async fn load(plan: Plan, spec: LoadSpec, cancel: Cancel, stats: Arc<Mutex<L
                     if cancel.is_cancelled() || out_of_time || out_of_budget {
                         break 'user;
                     }
-                    let mut job =
-                        Job::new(req.clone(), inh.clone(), scope.clone(), plan.defaults.clone());
+                    let mut job = Job::new(req.clone(), inh.clone(), scope.clone(), plan.defaults.clone());
                     job.info.iteration = iter;
                     // Requests still running at the deadline are cut, not counted.
                     let end = async {

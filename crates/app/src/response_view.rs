@@ -206,9 +206,10 @@ impl ResponseView {
             .size_full()
             .relative()
             .child(
-                div().flex_1().min_h_0().child(
-                    Editor::new(&self.body).readonly(true).bordered(false).h(relative(1.)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.body).readonly(true).bordered(false).h(relative(1.))),
             )
             .child(
                 h_flex()
@@ -239,11 +240,16 @@ impl ResponseView {
                         tool("save", IconName::ArrowDownToLine, "Save to a file")
                             .on_click(cx.listener(|this, _, w, cx| this.save_body(w, cx))),
                     )
-                    .when(!self.example && x.protocol == Protocol::Http && settings(cx).tools.examples, |d| {
-                        d.child(tool("example", IconName::BookOpen, "Save as example").on_click(
-                            cx.listener(move |_, _, _, cx| cx.emit(SaveExample(x2.clone()))),
-                        ))
-                    }),
+                    .when(
+                        !self.example && x.protocol == Protocol::Http && settings(cx).tools.examples,
+                        |d| {
+                            d.child(
+                                tool("example", IconName::BookOpen, "Save as example").on_click(
+                                    cx.listener(move |_, _, _, cx| cx.emit(SaveExample(x2.clone()))),
+                                ),
+                            )
+                        },
+                    ),
             )
             .into_any_element()
     }
@@ -307,13 +313,15 @@ impl ResponseView {
                     .bg(c.opacity(0.1))
                     .text_sm()
                     .child(icon(i).small().text_color(c))
-                    .child(
-                        v_flex().child(t.name.clone()).when(!t.message.is_empty(), |d| {
-                            d.child(
-                                div().text_xs().font_family(CODE_FONT).text_color(k.muted).child(t.message.clone()),
-                            )
-                        }),
-                    )
+                    .child(v_flex().child(t.name.clone()).when(!t.message.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .font_family(CODE_FONT)
+                                .text_color(k.muted)
+                                .child(t.message.clone()),
+                        )
+                    }))
             }))
             .children(x.console.iter().map(|l| {
                 let c = match l.level.as_str() {
@@ -353,9 +361,15 @@ fn waterfall(x: &Exchange, cx: &App) -> Div {
     let total = t.total_ms.max(0.01);
     let phases: Vec<(String, f64, Hsla)> = if x.protocol == Protocol::Telnet {
         let mut v = vec![("Connect".to_owned(), t.connect_ms, k.hues[1])];
-        for (i, s) in x.steps.iter().enumerate() {
+        let mut n = 0;
+        for s in &x.steps {
             let sent = printable(&s.sent);
-            let name = if sent.is_empty() { "Greeting".into() } else { format!("{}. {}", i + 1, sent.trim()) };
+            let name = if sent.is_empty() {
+                "Greeting".into()
+            } else {
+                n += 1;
+                format!("{n}. {}", sent.trim())
+            };
             v.push((name, s.total_ms, k.hues[if s.matched == Some(false) { 4 } else { 0 }]));
         }
         v
@@ -377,14 +391,19 @@ fn waterfall(x: &Exchange, cx: &App) -> Div {
             .text_sm()
             .font_family(CODE_FONT)
             .when(!s.sent.is_empty(), |d| {
-                d.child(h_flex().gap_2().child(icon(IconName::ArrowUp).xsmall().text_color(k.accent)).child(printable(&s.sent)))
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .child(icon(IconName::ArrowUp).xsmall().text_color(k.accent))
+                        .child(printable(&s.sent).trim_end().to_owned()),
+                )
             })
             .child(
                 h_flex()
                     .items_start()
                     .gap_2()
                     .child(icon(IconName::ArrowDown).xsmall().text_color(k.good))
-                    .child(div().flex_1().child(printable(&s.received))),
+                    .child(div().flex_1().child(printable(&s.received).trim_end().to_owned())),
             )
             .when_some(s.matched, |d, m| {
                 let (i, c) = if m { (IconName::Check, k.good) } else { (IconName::X, k.bad) };
@@ -554,9 +573,7 @@ impl Render for ResponseView {
         v_flex()
             .size_full()
             .child(self.strip(&x, cx))
-            .child(
-                div().flex_1().min_h_0().child(reveal(key, v_flex().size_full().child(content), cx)),
-            )
+            .child(div().flex_1().min_h_0().child(reveal(key, v_flex().size_full().child(content), cx)))
             .into_any_element()
     }
 }

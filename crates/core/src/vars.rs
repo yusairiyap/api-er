@@ -6,10 +6,7 @@ use std::collections::BTreeMap;
 pub type VarMap = BTreeMap<String, String>;
 
 pub fn to_map(vars: &[Var]) -> VarMap {
-    vars.iter()
-        .filter(|v| v.enabled && !v.key.is_empty())
-        .map(|v| (v.key.clone(), v.value.clone()))
-        .collect()
+    vars.iter().filter(|v| v.enabled && !v.key.is_empty()).map(|v| (v.key.clone(), v.value.clone())).collect()
 }
 
 /// Write script changes back into an editable list, keeping order and flags.

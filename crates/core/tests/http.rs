@@ -31,7 +31,11 @@ async fn server() -> String {
                     let text = String::from_utf8_lossy(&buf[..head]).into_owned();
                     let len = text
                         .lines()
-                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
                         .unwrap_or(0);
                     while buf.len() < head + len {
                         let n = s.read(&mut b).await.unwrap();
@@ -49,7 +53,10 @@ async fn server() -> String {
                         _ => ("200 OK", "X-Demo: yes\r\n"),
                     };
                     let out = serde_json::json!({"head": text, "path": path, "body": body}).to_string();
-                    let msg = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{out}", out.len());
+                    let msg = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{out}",
+                        out.len()
+                    );
                     if s.write_all(msg.as_bytes()).await.is_err() {
                         return;
                     }
@@ -136,7 +143,10 @@ async fn functional_run_carries_variables_and_stops() {
 
     let n = Arc::new(Mutex::new(0));
     let c = n.clone();
-    functional(plan(vec![get("/bad"), get("/b")]), spec, Cancel::default(), move |_, _| *c.lock().unwrap() += 1).await;
+    functional(plan(vec![get("/bad"), get("/b")]), spec, Cancel::default(), move |_, _| {
+        *c.lock().unwrap() += 1
+    })
+    .await;
     assert_eq!(*n.lock().unwrap(), 1);
 }
 

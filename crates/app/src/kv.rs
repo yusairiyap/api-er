@@ -97,7 +97,11 @@ impl KvTable {
         if i.secret {
             value.update(cx, |v, cx| v.set_masked(true, window, cx));
         }
-        let on = |this: &mut Self, _: &Entity<InputState>, e: &InputEvent, w: &mut Window, cx: &mut Context<Self>| {
+        let on = |this: &mut Self,
+                  _: &Entity<InputState>,
+                  e: &InputEvent,
+                  w: &mut Window,
+                  cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
                 this.pad(w, cx);
                 cx.emit(Changed);
@@ -109,9 +113,8 @@ impl KvTable {
 
     /// Always leave one blank row to type into.
     fn pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let blank = |r: &Row, cx: &App| {
-            r.key.read(cx).text().len() == 0 && r.value.read(cx).text().len() == 0
-        };
+        let blank =
+            |r: &Row, cx: &App| r.key.read(cx).text().len() == 0 && r.value.read(cx).text().len() == 0;
         if self.rows.last().is_none_or(|r| !blank(r, cx)) {
             let r = self.row(Kv { enabled: true, ..Default::default() }, window, cx);
             self.rows.push(r);
@@ -267,13 +270,13 @@ impl Render for KvTable {
                     .border_color(k.border.opacity(0.5))
                     .when(!r.enabled, |d| d.opacity(0.5))
                     .child(div().w(rems(1.4)).flex_none().when(!spare, |d| {
-                        d.child(Checkbox::new(("on", ix)).checked(r.enabled).small().on_click(
-                            cx.listener(move |this, on: &bool, _, cx| {
+                        d.child(Checkbox::new(("on", ix)).checked(r.enabled).small().on_click(cx.listener(
+                            move |this, on: &bool, _, cx| {
                                 this.rows[ix].enabled = *on;
                                 cx.emit(Changed);
                                 cx.notify();
-                            }),
-                        ))
+                            },
+                        )))
                     }))
                     .child(
                         div()
@@ -290,20 +293,19 @@ impl Render for KvTable {
                             .child(Input::new(&r.value).small().appearance(false)),
                     )
                     .when(kind == KvKind::Form && r.file, |d| {
-                        d.child(tool(("pick", ix), IconName::FolderOpen, "Choose file").on_click(
-                            cx.listener(move |this, _, w, cx| this.pick_file(ix, w, cx)),
-                        ))
+                        d.child(
+                            tool(("pick", ix), IconName::FolderOpen, "Choose file")
+                                .on_click(cx.listener(move |this, _, w, cx| this.pick_file(ix, w, cx))),
+                        )
                     })
                     .when(kind == KvKind::Form, |d| {
-                        d.child(
-                            tool(("file", ix), IconName::File, "Send a file")
-                                .selected(r.file)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.rows[ix].file ^= true;
-                                    cx.emit(Changed);
-                                    cx.notify();
-                                })),
-                        )
+                        d.child(tool(("file", ix), IconName::File, "Send a file").selected(r.file).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.rows[ix].file ^= true;
+                                cx.emit(Changed);
+                                cx.notify();
+                            }),
+                        ))
                     })
                     .when(kind == KvKind::Vars, |d| {
                         let (i, tip) = if r.secret {
@@ -311,34 +313,27 @@ impl Render for KvTable {
                         } else {
                             (IconName::Eye, "Make this a secret")
                         };
-                        d.child(tool(("secret", ix), i, tip).on_click(cx.listener(
-                            move |this, _, w, cx| {
-                                let r = &mut this.rows[ix];
-                                r.secret ^= true;
-                                let s = r.secret;
-                                r.value.update(cx, |v, cx| v.set_masked(s, w, cx));
-                                cx.emit(Changed);
-                                cx.notify();
-                            },
-                        )))
+                        d.child(tool(("secret", ix), i, tip).on_click(cx.listener(move |this, _, w, cx| {
+                            let r = &mut this.rows[ix];
+                            r.secret ^= true;
+                            let s = r.secret;
+                            r.value.update(cx, |v, cx| v.set_masked(s, w, cx));
+                            cx.emit(Changed);
+                            cx.notify();
+                        })))
                     })
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(rems(1.8))
-                            .when(!spare, |d| {
-                                d.invisible().group_hover("kv", |d| d.visible()).child(
-                                    tool(("del", ix), IconName::X, "Remove").on_click(cx.listener(
-                                        move |this, _, w, cx| {
-                                            this.rows.remove(ix);
-                                            this.pad(w, cx);
-                                            cx.emit(Changed);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
+                    .child(div().flex_none().w(rems(1.8)).when(!spare, |d| {
+                        d.invisible().group_hover("kv", |d| d.visible()).child(
+                            tool(("del", ix), IconName::X, "Remove").on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    this.rows.remove(ix);
+                                    this.pad(w, cx);
+                                    cx.emit(Changed);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }))
             }))
             .into_any_element()
     }

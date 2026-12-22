@@ -143,12 +143,8 @@ impl RequestView {
         let post = editor(&req.scripts.post, "javascript", window, cx);
         let docs = editor(&req.docs, "markdown", window, cx);
         let file = input(&file, "Path to a file", window, cx);
-        let timeout = input(
-            &req.options.timeout_ms.map(|t| t.to_string()).unwrap_or_default(),
-            "Default",
-            window,
-            cx,
-        );
+        let timeout =
+            input(&req.options.timeout_ms.map(|t| t.to_string()).unwrap_or_default(), "Default", window, cx);
         let quiet = input(&req.telnet.quiet_ms.to_string(), "400", window, cx);
         let params = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.params), window, cx));
         let headers = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.headers), window, cx));
@@ -324,6 +320,10 @@ impl RequestView {
         self.touched(cx);
     }
 
+    pub fn url_focus(&self, cx: &App) -> FocusHandle {
+        self.url.focus_handle(cx)
+    }
+
     pub fn is_sending(&self) -> bool {
         self.sending.is_some()
     }
@@ -390,23 +390,30 @@ impl RequestView {
     fn save_example(&mut self, x: Rc<Exchange>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = x.response.clone() else { return };
         let this = cx.entity();
-        ask("Save as example", &format!("{} {}", r.status, r.status_text), "Save", window, cx, move |name, w, cx| {
-            this.update(cx, |this, cx| {
-                this.req.examples.push(Example {
-                    id: new_id(),
-                    name,
-                    status: r.status,
-                    status_text: r.status_text.clone(),
-                    headers: r.headers.iter().map(|(k, v)| Param::new(k, v)).collect(),
-                    body: r.text(),
-                    method: x.sent.method.clone(),
-                    url: x.sent.url.clone(),
-                    request_body: x.sent.body.clone(),
-                });
-                this.save(w, cx);
-                this.touched(cx);
-            })
-        });
+        ask(
+            "Save as example",
+            &format!("{} {}", r.status, r.status_text),
+            "Save",
+            window,
+            cx,
+            move |name, w, cx| {
+                this.update(cx, |this, cx| {
+                    this.req.examples.push(Example {
+                        id: new_id(),
+                        name,
+                        status: r.status,
+                        status_text: r.status_text.clone(),
+                        headers: r.headers.iter().map(|(k, v)| Param::new(k, v)).collect(),
+                        body: r.text(),
+                        method: x.sent.method.clone(),
+                        url: x.sent.url.clone(),
+                        request_body: x.sent.body.clone(),
+                    });
+                    this.save(w, cx);
+                    this.touched(cx);
+                })
+            },
+        );
     }
 
     pub fn show_example(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -503,10 +510,7 @@ impl RequestView {
                         let this = this.clone();
                         m = m.item(
                             PopupMenuItem::element(move |_, _| {
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(k.method(name))
-                                    .child(name)
+                                div().font_weight(FontWeight::BOLD).text_color(k.method(name)).child(name)
                             })
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |this, cx| {
@@ -576,9 +580,7 @@ impl RequestView {
         let missing = scope.missing(&self.req.url);
         let line = h_flex().px_2().gap_1p5().text_xs().overflow_hidden().whitespace_nowrap();
         Some(if missing.is_empty() {
-            line.text_color(k.muted)
-                .font_family(CODE_FONT)
-                .child(scope.resolve(&self.req.url))
+            line.text_color(k.muted).font_family(CODE_FONT).child(scope.resolve(&self.req.url))
         } else {
             line.text_color(k.warn)
                 .child(icon(IconName::TriangleAlert).xsmall())
@@ -589,12 +591,8 @@ impl RequestView {
     fn section_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
         let cur = self.section;
-        h_flex()
-            .id("sections")
-            .gap_4()
-            .px_1()
-            .overflow_x_scroll()
-            .children(self.sections(cx).into_iter().map(|(s, label, n)| {
+        h_flex().id("sections").gap_4().px_1().overflow_x_scroll().children(
+            self.sections(cx).into_iter().map(|(s, label, n)| {
                 let active = s == cur;
                 h_flex()
                     .id(label)
@@ -628,7 +626,8 @@ impl RequestView {
                         }
                         cx.notify();
                     }))
-            }))
+            }),
+        )
     }
 
     /// Watching starts only once someone looks at the logs.
@@ -665,11 +664,9 @@ impl RequestView {
         let code = |e: &Entity<EditorState>| Editor::new(e).h(relative(1.)).into_any_element();
         let base = v_flex().size_full().gap_2();
         match self.body_kind {
-            BodyKind::None => base.child(bar).child(empty(
-                IconName::PackageOpen,
-                "This request has no body",
-                cx,
-            )),
+            BodyKind::None => {
+                base.child(bar).child(empty(IconName::PackageOpen, "This request has no body", cx))
+            }
             BodyKind::Raw => {
                 let this = cx.entity();
                 let lang = Button::new("lang")
@@ -700,21 +697,19 @@ impl RequestView {
             }
             BodyKind::Form => base.child(bar).child(scroll("form", self.form.clone())),
             BodyKind::UrlEncoded => base.child(bar).child(scroll("url", self.urlencoded.clone())),
-            BodyKind::File => base.child(bar).child(
-                h_flex().gap_2().max_w(rems(36.)).child(Input::new(&self.file)).child(
-                    Button::new("choose").label("Choose file").on_click(cx.listener(
-                        |this, _, w, cx| {
-                            let f = this.file.clone();
-                            pick(PickWhat::Files, w, cx, move |p, w, cx| {
-                                if let Some(p) = p.first() {
-                                    let p = p.display().to_string();
-                                    f.update(cx, |f, cx| f.replace_all(p, w, cx));
-                                }
-                            })
-                        },
-                    )),
-                ),
-            ),
+            BodyKind::File => {
+                base.child(bar).child(h_flex().gap_2().max_w(rems(36.)).child(Input::new(&self.file)).child(
+                    Button::new("choose").label("Choose file").on_click(cx.listener(|this, _, w, cx| {
+                        let f = this.file.clone();
+                        pick(PickWhat::Files, w, cx, move |p, w, cx| {
+                            if let Some(p) = p.first() {
+                                let p = p.display().to_string();
+                                f.update(cx, |f, cx| f.replace_all(p, w, cx));
+                            }
+                        })
+                    })),
+                ))
+            }
             BodyKind::GraphQl => base.child(bar).child(
                 h_flex()
                     .flex_1()
@@ -739,17 +734,35 @@ impl RequestView {
         let ed = if self.show_post { &self.post } else { &self.pre };
         let snippets: &[(&str, &str)] = if self.show_post {
             &[
-                ("Status is 200", "pm.test(\"Status is 200\", () => {\n  pm.response.to.have.status(200);\n});\n"),
-                ("Fast enough", "pm.test(\"Under 500 ms\", () => {\n  pm.expect(pm.response.responseTime).to.be.below(500);\n});\n"),
-                ("Check a JSON value", "pm.test(\"Has the right value\", () => {\n  const body = pm.response.json();\n  pm.expect(body.status).to.eql(\"OK\");\n});\n"),
+                (
+                    "Status is 200",
+                    "pm.test(\"Status is 200\", () => {\n  pm.response.to.have.status(200);\n});\n",
+                ),
+                (
+                    "Fast enough",
+                    "pm.test(\"Under 500 ms\", () => {\n  pm.expect(pm.response.responseTime).to.be.below(500);\n});\n",
+                ),
+                (
+                    "Check a JSON value",
+                    "pm.test(\"Has the right value\", () => {\n  const body = pm.response.json();\n  pm.expect(body.status).to.eql(\"OK\");\n});\n",
+                ),
                 ("Save a value for later", "pm.environment.set(\"token\", pm.response.json().token);\n"),
             ]
         } else {
             &[
                 ("Set a variable", "pm.environment.set(\"requestId\", Date.now().toString());\n"),
-                ("Add a header", "pm.request.headers.upsert({ key: \"X-Request-Id\", value: \"{{$guid}}\" });\n"),
-                ("Sign the body (HMAC)", "const body = pm.request.body.raw;\nconst signature = CryptoJS.HmacSHA256(body, pm.environment.get(\"secret\")).toString();\npm.request.headers.upsert({ key: \"X-Signature\", value: signature });\n"),
-                ("Fetch a token first", "pm.sendRequest(pm.environment.get(\"url\") + \"/token\", (err, res) => {\n  pm.environment.set(\"token\", res.json().token);\n});\n"),
+                (
+                    "Add a header",
+                    "pm.request.headers.upsert({ key: \"X-Request-Id\", value: \"{{$guid}}\" });\n",
+                ),
+                (
+                    "Sign the body (HMAC)",
+                    "const body = pm.request.body.raw;\nconst signature = CryptoJS.HmacSHA256(body, pm.environment.get(\"secret\")).toString();\npm.request.headers.upsert({ key: \"X-Signature\", value: signature });\n",
+                ),
+                (
+                    "Fetch a token first",
+                    "pm.sendRequest(pm.environment.get(\"url\") + \"/token\", (err, res) => {\n  pm.environment.set(\"token\", res.json().token);\n});\n",
+                ),
             ]
         };
         let target = ed.clone();
@@ -784,7 +797,8 @@ impl RequestView {
                                     m = m.item(PopupMenuItem::new(name).on_click(move |_, w, cx| {
                                         t.update(cx, |e, cx| {
                                             let old = e.value().to_string();
-                                            let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+                                            let gap =
+                                                if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
                                             e.replace_all(format!("{old}{gap}{code}"), w, cx);
                                         })
                                     }));
@@ -801,28 +815,24 @@ impl RequestView {
         let k = skin(cx);
         let this = cx.entity();
         let n = self.steps.len();
-        let rows = self.steps.iter().enumerate().map(|(ix, s)| {
-            h_flex()
-                .gap_2()
-                .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
-                .child(
-                    div().flex_1().font_family(CODE_FONT).child(
+        let rows =
+            self.steps.iter().enumerate().map(|(ix, s)| {
+                h_flex()
+                    .gap_2()
+                    .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
+                    .child(div().flex_1().font_family(CODE_FONT).child(
                         Input::new(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
-                    ),
-                )
-                .child(
-                    div().w(relative(0.36)).font_family(CODE_FONT).child(
-                        Input::new(&s.expect)
-                            .prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
-                    ),
-                )
-                .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.steps.remove(ix);
-                        this.pull(cx);
-                    },
-                )))
-        });
+                    ))
+                    .child(div().w(relative(0.36)).font_family(CODE_FONT).child(
+                        Input::new(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
+                    ))
+                    .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.steps.remove(ix);
+                            this.pull(cx);
+                        },
+                    )))
+            });
         let (e1, e2) = (this.clone(), this.clone());
         let t = &self.req.telnet;
         v_flex()
@@ -831,18 +841,16 @@ impl RequestView {
             .overflow_y_scroll()
             .gap_2()
             .children(rows)
-            .child(
-                h_flex().child(
-                    Button::new("add").ghost().small().icon(icon(IconName::Plus)).label("Add message").on_click(
-                        cx.listener(|this, _, w, cx| {
-                            let s = this.step(&TelnetStep::default(), w, cx);
-                            s.send.focus_handle(cx).focus(w, cx);
-                            this.steps.push(s);
-                            this.pull(cx);
-                        }),
-                    ),
+            .child(h_flex().child(
+                Button::new("add").ghost().small().icon(icon(IconName::Plus)).label("Add message").on_click(
+                    cx.listener(|this, _, w, cx| {
+                        let s = this.step(&TelnetStep::default(), w, cx);
+                        s.send.focus_handle(cx).focus(w, cx);
+                        this.steps.push(s);
+                        this.pull(cx);
+                    }),
                 ),
-            )
+            ))
             .child(
                 h_flex()
                     .pt_3()
@@ -861,14 +869,16 @@ impl RequestView {
                             })
                         },
                     )))
-                    .child(Switch::new("banner").checked(t.wait_banner).label("Read greeting first").on_click(
-                        move |v, _, cx| {
-                            e1.update(cx, |this, cx| {
-                                this.req.telnet.wait_banner = *v;
-                                this.touched(cx);
-                            })
-                        },
-                    ))
+                    .child(
+                        Switch::new("banner").checked(t.wait_banner).label("Read greeting first").on_click(
+                            move |v, _, cx| {
+                                e1.update(cx, |this, cx| {
+                                    this.req.telnet.wait_banner = *v;
+                                    this.touched(cx);
+                                })
+                            },
+                        ),
+                    )
                     .child(Switch::new("iac").checked(t.negotiate).label("Telnet negotiation").on_click(
                         move |v, _, cx| {
                             e2.update(cx, |this, cx| {
@@ -897,10 +907,7 @@ impl RequestView {
     fn options_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let k = skin(cx);
         let row = |label: &'static str, el: AnyElement| {
-            h_flex()
-                .gap_4()
-                .child(div().w(rems(10.)).text_sm().text_color(k.muted).child(label))
-                .child(el)
+            h_flex().gap_4().child(div().w(rems(10.)).text_sm().text_color(k.muted).child(label)).child(el)
         };
         let choice = |id: &'static str, cur: Option<bool>, set: fn(&mut RequestOptions, Option<bool>)| {
             let this = cx.entity();
@@ -931,7 +938,10 @@ impl RequestView {
             return base.child(row("Timeout", timeout)).into_any_element();
         }
         base.child(row("Check certificates", choice("tls", o.verify_tls, |o, v| o.verify_tls = v)))
-            .child(row("Follow redirects", choice("redir", o.follow_redirects, |o, v| o.follow_redirects = v)))
+            .child(row(
+                "Follow redirects",
+                choice("redir", o.follow_redirects, |o, v| o.follow_redirects = v),
+            ))
             .child(row(
                 "HTTP version",
                 segmented(
@@ -1076,20 +1086,14 @@ impl Render for RequestView {
             .child(self.url_bar(cx))
             .children(self.url_hint(cx))
             .child(self.section_bar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(reveal(SharedString::from(key), v_flex().size_full().child(content), cx)),
-            );
+            .child(div().flex_1().min_h_0().child(reveal(
+                SharedString::from(key),
+                v_flex().size_full().child(content),
+                cx,
+            )));
         let (id, m) = self.mood.clone();
         let bottom = if m == Mood::Busy {
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(mood(id, m, 6., cx))
-                .into_any_element()
+            v_flex().size_full().items_center().justify_center().child(mood(id, m, 6., cx)).into_any_element()
         } else {
             self.response.clone().into_any_element()
         };

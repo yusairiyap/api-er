@@ -124,33 +124,31 @@ impl Render for FolderView {
         let this = cx.entity();
         let t = this.clone();
         let id = self.id.clone();
-        let content = match self.section {
-            Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
-            Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
-            Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
-            Section::Scripts => v_flex()
-                .size_full()
-                .gap_2()
-                .child(h_flex().child(segmented(
-                    "when",
-                    [(false, "Before request".into()), (true, "After response".into())],
-                    self.show_post,
-                    cx,
-                    move |v, _, cx| {
-                        t.update(cx, |t, cx| {
-                            t.show_post = v;
-                            cx.notify();
-                        })
-                    },
-                )))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(Editor::new(if self.show_post { &self.post } else { &self.pre }).h(relative(1.))),
-                )
-                .into_any_element(),
-        };
+        let content =
+            match self.section {
+                Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
+                Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
+                Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
+                Section::Scripts => v_flex()
+                    .size_full()
+                    .gap_2()
+                    .child(h_flex().child(segmented(
+                        "when",
+                        [(false, "Before request".into()), (true, "After response".into())],
+                        self.show_post,
+                        cx,
+                        move |v, _, cx| {
+                            t.update(cx, |t, cx| {
+                                t.show_post = v;
+                                cx.notify();
+                            })
+                        },
+                    )))
+                    .child(div().flex_1().min_h_0().child(
+                        Editor::new(if self.show_post { &self.post } else { &self.pre }).h(relative(1.)),
+                    ))
+                    .into_any_element(),
+            };
         v_flex()
             .size_full()
             .p_4()
@@ -165,12 +163,16 @@ impl Render for FolderView {
                     )
                     .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child(self.title(cx)))
                     .when(tools.runner, |d| {
-                        d.child(Button::new("run").primary().icon(icon(IconName::Play)).label("Run all").on_click(
-                            move |_, _, cx| {
-                                let id = id.clone();
-                                state(cx).update(cx, |s, cx| s.go(Go::Runner(Some(id)), cx))
-                            },
-                        ))
+                        d.child(
+                            Button::new("run")
+                                .primary()
+                                .icon(icon(IconName::Play))
+                                .label("Run all")
+                                .on_click(move |_, _, cx| {
+                                    let id = id.clone();
+                                    state(cx).update(cx, |s, cx| s.go(Go::Runner(Some(id)), cx))
+                                }),
+                        )
                     }),
             )
             .child(h_flex().child(segmented("section", sections, self.section, cx, move |v, _, cx| {

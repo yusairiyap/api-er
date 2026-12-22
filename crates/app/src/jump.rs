@@ -190,9 +190,7 @@ impl Render for Jump {
                 cx.stop_propagation();
             }))
             .child(
-                Input::new(&self.text)
-                    .appearance(false)
-                    .prefix(icon(IconName::Search).text_color(k.muted)),
+                Input::new(&self.text).appearance(false).prefix(icon(IconName::Search).text_color(k.muted)),
             )
             .when(n == 0, |d| {
                 d.child(div().p_4().text_sm().text_color(k.muted).child("Nothing by that name"))
@@ -249,7 +247,7 @@ impl Render for Jump {
 mod tests {
     use super::score;
 
-    #[gpui_kit::test]
+    #[test]
     fn ranks_exact_over_scattered() {
         assert!(score("order", "Create order") > score("order", "Other odd renderer"));
         assert!(score("co", "Create order").is_some());

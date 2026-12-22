@@ -157,10 +157,9 @@ pub fn wants_dark(look: Look, cx: &App) -> bool {
     match look {
         Look::Light => false,
         Look::Dark => true,
-        Look::System => matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        ),
+        Look::System => {
+            matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
+        }
     }
 }
 
@@ -325,9 +324,9 @@ fn install(k: Skin, s: &Settings, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Skin, syntax};
 
-    #[gpui_kit::test]
+    #[test]
     fn code_colours_are_accepted() {
         for dark in [true, false] {
             assert!(syntax(&Skin::new(dark, "Lagoon")).is_some());

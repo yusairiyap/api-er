@@ -79,8 +79,14 @@ pub fn parse(cmd: &str) -> Result<Request> {
         // `--opt=value` and `-XPOST` forms.
         let (flag, mut inline) = match a.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
-            _ if a.len() > 2 && a.starts_with('-') && !a.starts_with("--") && a.is_char_boundary(2)
-                && "XHdFuAbe".contains(&a[1..2]) => (a[..2].to_owned(), Some(a[2..].to_owned())),
+            _ if a.len() > 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.is_char_boundary(2)
+                && "XHdFuAbe".contains(&a[1..2]) =>
+            {
+                (a[..2].to_owned(), Some(a[2..].to_owned()))
+            }
             _ => (a.clone(), None),
         };
         let mut val = || inline.take().or_else(|| it.next()).unwrap_or_default();
@@ -124,8 +130,8 @@ pub fn parse(cmd: &str) -> Result<Request> {
             "-m" | "--max-time" => {
                 r.options.timeout_ms = val().parse::<f64>().ok().map(|s| (s * 1000.0) as u64);
             }
-            "-o" | "--output" | "-x" | "--proxy" | "--connect-timeout" | "--cert" | "--key"
-            | "--cacert" | "-w" | "--write-out" => drop(val()),
+            "-o" | "--output" | "-x" | "--proxy" | "--connect-timeout" | "--cert" | "--key" | "--cacert"
+            | "-w" | "--write-out" => drop(val()),
             f if f.starts_with('-') => {}
             _ => r.url = a,
         }

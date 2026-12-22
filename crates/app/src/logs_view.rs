@@ -40,6 +40,11 @@ pub struct LogsView {
     _sub: Subscription,
 }
 
+/// The line brings its own timestamp, so ours would only repeat it.
+fn has_time(text: &str) -> bool {
+    text.chars().take(12).filter(char::is_ascii_digit).count() >= 6
+}
+
 impl EventEmitter<SourcesChanged> for LogsView {}
 
 impl LogsView {
@@ -259,7 +264,11 @@ impl LogsView {
                                         .overflow_hidden()
                                         .cursor_pointer()
                                         .map(|d| {
-                                            if on { d.bg(k.accent.opacity(0.2)) } else { d.hover(|d| d.bg(k.raised)) }
+                                            if on {
+                                                d.bg(k.accent.opacity(0.2))
+                                            } else {
+                                                d.hover(|d| d.bg(k.raised))
+                                            }
                                         })
                                         .child(
                                             div()
@@ -269,13 +278,22 @@ impl LogsView {
                                                 .rounded_full()
                                                 .bg(this.color(&l.source, cx)),
                                         )
+                                        .when(!has_time(&l.text), |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(k.muted)
+                                                    .child(l.at.format("%H:%M:%S").to_string()),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .flex_none()
-                                                .text_color(k.muted)
-                                                .child(l.at.format("%H:%M:%S").to_string()),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(color)
+                                                .child(l.text.clone()),
                                         )
-                                        .child(div().flex_1().min_w_0().truncate().text_color(color).child(l.text.clone()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected = (this.selected != Some(at)).then_some(at);
                                             cx.notify();
@@ -342,12 +360,16 @@ impl LogsView {
                     }))
                     .context_menu(move |m, _, _| {
                         let (a, b, s1, id) = (this.clone(), this.clone(), src.clone(), src.id.clone());
-                        m.item(PopupMenuItem::new("Edit").icon(icon(IconName::Pencil)).on_click(
-                            move |_, w, cx| open_editor(a.clone(), Some(s1.clone()), w, cx),
-                        ))
-                        .item(PopupMenuItem::new("Remove").icon(icon(IconName::X)).on_click(
-                            move |_, _, cx| b.update(cx, |b, cx| b.remove(&id, cx)),
-                        ))
+                        m.item(
+                            PopupMenuItem::new("Edit")
+                                .icon(icon(IconName::Pencil))
+                                .on_click(move |_, w, cx| open_editor(a.clone(), Some(s1.clone()), w, cx)),
+                        )
+                        .item(
+                            PopupMenuItem::new("Remove")
+                                .icon(icon(IconName::X))
+                                .on_click(move |_, _, cx| b.update(cx, |b, cx| b.remove(&id, cx))),
+                        )
                     })
                     .into_any_element()
             })
@@ -384,13 +406,7 @@ impl Render for LogsView {
         v_flex()
             .size_full()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(self.chips(cx))
-                    .child(add("more").ghost().small()),
-            )
+            .child(h_flex().gap_2().flex_wrap().children(self.chips(cx)).child(add("more").ghost().small()))
             .child(
                 h_flex()
                     .gap_2()
@@ -405,7 +421,11 @@ impl Render for LogsView {
                     )
                     .child(segmented(
                         "level",
-                        [level(None, "All"), level(Some(Level::Warn), "Warnings"), level(Some(Level::Error), "Errors")],
+                        [
+                            level(None, "All"),
+                            level(Some(Level::Warn), "Warnings"),
+                            level(Some(Level::Error), "Errors"),
+                        ],
                         self.min,
                         cx,
                         move |v, _, cx| {
@@ -449,9 +469,10 @@ impl Render for LogsView {
                             cx.notify();
                         })),
                     )
-                    .child(tool("copy", IconName::Copy, "Copy shown lines").on_click(cx.listener(
-                        |this, _, w, cx| copy(this.visible_text(), "Log", w, cx),
-                    )))
+                    .child(
+                        tool("copy", IconName::Copy, "Copy shown lines")
+                            .on_click(cx.listener(|this, _, w, cx| copy(this.visible_text(), "Log", w, cx))),
+                    )
                     .child(tool("clear", IconName::Trash, "Clear the view").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.lines.clear();
@@ -531,7 +552,8 @@ struct SourceForm {
     error: Option<String>,
 }
 
-const DEFAULT_QUERY: &str = "fields @timestamp, @message\n| filter @message like /ERROR/\n| sort @timestamp desc\n| limit 200";
+const DEFAULT_QUERY: &str =
+    "fields @timestamp, @message\n| filter @message like /ERROR/\n| sort @timestamp desc\n| limit 200";
 
 fn open_editor(view: Entity<LogsView>, s: Option<LogSource>, window: &mut Window, cx: &mut App) {
     let title = if s.is_some() { "Edit log" } else { "Add log" };
@@ -644,9 +666,8 @@ impl SourceForm {
             self.region.read(cx).value().to_string(),
             self.find.read(cx).value().to_string(),
         );
-        let task = RT.spawn(async move {
-            cloudwatch::Client::new(&profile, &region).await?.groups(&find).await
-        });
+        let task =
+            RT.spawn(async move { cloudwatch::Client::new(&profile, &region).await?.groups(&find).await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -718,7 +739,11 @@ impl Render for SourceForm {
             let (t, profiles) = (this.clone(), self.profiles.clone());
             let profile = Button::new("profile")
                 .outline()
-                .label(if self.profile.is_empty() { "No AWS profile found".to_owned() } else { self.profile.clone() })
+                .label(if self.profile.is_empty() {
+                    "No AWS profile found".to_owned()
+                } else {
+                    self.profile.clone()
+                })
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut m, _, _| {
                     m = m.max_h(px(320.)).scrollable(true);

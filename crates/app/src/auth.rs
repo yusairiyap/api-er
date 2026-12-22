@@ -93,9 +93,7 @@ impl Render for AuthEditor {
                 })
             })))
             .map(|d| match self.kind {
-                0 => d.child(
-                    div().text_sm().text_color(k.muted).child("Uses the auth of the folder above."),
-                ),
+                0 => d.child(div().text_sm().text_color(k.muted).child("Uses the auth of the folder above.")),
                 1 => d.child(div().text_sm().text_color(k.muted).child("Nothing is sent.")),
                 2 => d.child(field("Username", &self.a)).child(field("Password", &self.b)),
                 3 => d.child(field("Token", &self.a)),

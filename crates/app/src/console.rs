@@ -45,17 +45,20 @@ impl Render for Console {
                     let t: Vec<_> = all.iter().map(|x| Self::text(x, cx)).collect();
                     copy(t.join("\n\n"), "Every log", w, cx)
                 }))
-                .child(tool("clear", IconName::Trash, "Clear").on_click(cx.listener(|this, _, w, cx| {
-                    this.picked = None;
-                    this.log.update(cx, |l, cx| l.set_value("", w, cx));
-                    state(cx).update(cx, |s, cx| {
-                        s.console.clear();
-                        cx.notify();
-                    })
-                })))
+                .child(tool("clear", IconName::Trash, "Clear").on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.picked = None;
+                        this.log.update(cx, |l, cx| l.set_value("", w, cx));
+                        state(cx).update(cx, |s, cx| {
+                            s.console.clear();
+                            cx.notify();
+                        })
+                    },
+                )))
             });
         let body = if n == 0 {
-            empty(IconName::SquareTerminal, "Every request and its answer is logged here", cx).into_any_element()
+            empty(IconName::SquareTerminal, "Every request and its answer is logged here", cx)
+                .into_any_element()
         } else {
             let picked = self.picked.as_ref().map(|x| x.id.clone());
             let list = uniform_list(
@@ -110,21 +113,23 @@ impl Render for Console {
                                                 .child(x.status().to_string()),
                                         )
                                     })
+                                    .child(div().flex_none().text_color(k.muted).child(ms(x.timing.total_ms)))
                                     .child(
-                                        div().flex_none().text_color(k.muted).child(ms(x.timing.total_ms)),
+                                        div().invisible().group_hover(group, |d| d.visible()).child(
+                                            Button::new(("copy", i))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(icon(IconName::Copy))
+                                                .tooltip("Copy full log")
+                                                .on_click(move |_, w, cx| {
+                                                    cx.stop_propagation();
+                                                    copy(Self::text(&x1, cx), "Full log", w, cx)
+                                                }),
+                                        ),
                                     )
-                                    .child(div().invisible().group_hover(group, |d| d.visible()).child(
-                                        Button::new(("copy", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(icon(IconName::Copy))
-                                            .tooltip("Copy full log")
-                                            .on_click(move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                copy(Self::text(&x1, cx), "Full log", w, cx)
-                                            }),
-                                    ))
-                                    .on_click(cx.listener(move |this, _, w, cx| this.pick(x2.clone(), w, cx))),
+                                    .on_click(
+                                        cx.listener(move |this, _, w, cx| this.pick(x2.clone(), w, cx)),
+                                    ),
                             )
                         })
                         .collect()
@@ -132,7 +137,9 @@ impl Render for Console {
             )
             .size_full();
             let detail = match &self.picked {
-                None => empty(IconName::ScrollText, "Pick a line to read its full log", cx).into_any_element(),
+                None => {
+                    empty(IconName::ScrollText, "Pick a line to read its full log", cx).into_any_element()
+                }
                 Some(x) => {
                     let x = x.clone();
                     div()

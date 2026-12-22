@@ -35,11 +35,7 @@ impl Render for Wizard {
         let (title, body) = match self.step {
             0 => (
                 "Make it yours",
-                v_flex()
-                    .gap_5()
-                    .items_center()
-                    .child(look_picker(cx))
-                    .child(accent_picker(cx)),
+                v_flex().gap_5().items_center().child(look_picker(cx)).child(accent_picker(cx)),
             ),
             1 => ("How much do you want to see?", v_flex().w_full().child(mode_picker(cx))),
             _ => {

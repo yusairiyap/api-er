@@ -103,8 +103,7 @@ impl RunnerView {
             .filter(|e| e.on)
             .map(|e| {
                 let r = s.saved(&e.req.id).unwrap_or(&e.req).clone();
-                let inh: Inherited =
-                    s.collection_of(&r.id).map(|c| c.inherited(&r.id)).unwrap_or_default();
+                let inh: Inherited = s.collection_of(&r.id).map(|c| c.inherited(&r.id)).unwrap_or_default();
                 (r, inh)
             })
             .collect();
@@ -189,7 +188,8 @@ impl RunnerView {
             let after = run.await.ok();
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
-                if let (true, true, Some(after), Some(f)) = (this.keep_vars, sequential, after, &this.folder) {
+                if let (true, true, Some(after), Some(f)) = (this.keep_vars, sequential, after, &this.folder)
+                {
                     let f = f.clone();
                     state(cx).update(cx, |s, cx| s.apply_scope(&f, &before, &after, cx));
                 }
@@ -271,8 +271,10 @@ impl RunnerView {
             let t = this.clone();
             v_flex()
                 .gap_3()
-                .child(pair().child(field("Users at once", &self.users)).child(field("Ramp-up (s)", &self.ramp)))
-                .child(segmented(
+                .child(
+                    pair().child(field("Users at once", &self.users)).child(field("Ramp-up (s)", &self.ramp)),
+                )
+                .child(h_flex().child(segmented(
                     "until",
                     [(true, "Seconds".into()), (false, "Requests".into())],
                     self.by_time,
@@ -283,30 +285,43 @@ impl RunnerView {
                             cx.notify();
                         })
                     },
-                ))
+                )))
                 .child(
                     pair()
-                        .child(field(if self.by_time { "Run for (s)" } else { "Total requests" }, &self.amount))
+                        .child(field(
+                            if self.by_time { "Run for (s)" } else { "Total requests" },
+                            &self.amount,
+                        ))
                         .child(field("Pause between (ms)", &self.think)),
                 )
                 .child(div().text_xs().text_color(k.muted).child("1 user sends one after another."))
         } else {
             v_flex()
                 .gap_3()
-                .child(pair().child(field("Rounds", &self.iterations)).child(field("Delay (ms)", &self.delay)))
-                .child(pair().child(field("At the same time", &self.parallel)).child(
-                    v_flex().flex_1().gap_1().child(div().text_xs().text_color(k.muted).child("Data file")).child(
-                        Button::new("data")
-                            .outline()
-                            .small()
-                            .label(match &self.data_name {
-                                Some(n) => format!("{n} ({})", self.data.len()),
-                                None => "CSV or JSON".into(),
-                            })
-                            .on_click(cx.listener(|this, _, w, cx| this.pick_data(w, cx))),
+                .child(
+                    pair().child(field("Rounds", &self.iterations)).child(field("Delay (ms)", &self.delay)),
+                )
+                .child(
+                    pair().child(field("At the same time", &self.parallel)).child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(div().text_xs().text_color(k.muted).child("Data file"))
+                            .child(
+                                Button::new("data")
+                                    .outline()
+                                    .small()
+                                    .label(match &self.data_name {
+                                        Some(n) => format!("{n} ({})", self.data.len()),
+                                        None => "CSV or JSON".into(),
+                                    })
+                                    .on_click(cx.listener(|this, _, w, cx| this.pick_data(w, cx))),
+                            ),
                     ),
-                ))
-                .child(toggle("stop", "Stop at the first failure", self.stop_on_error, |t, v| t.stop_on_error = v))
+                )
+                .child(toggle("stop", "Stop at the first failure", self.stop_on_error, |t, v| {
+                    t.stop_on_error = v
+                }))
                 .child(toggle("keep", "Keep changed variables", self.keep_vars, |t, v| t.keep_vars = v))
         };
         let t = this.clone();
@@ -342,25 +357,23 @@ impl RunnerView {
                     .label(if self.running { "Stop" } else { "Start" })
                     .on_click(cx.listener(|this, _, w, cx| this.start(w, cx))),
             )
-            .child(
-                v_flex().id("list").flex_1().min_h_0().overflow_y_scroll().children(
-                    self.items.iter().enumerate().map(|(i, e)| {
-                        h_flex()
-                            .gap_2()
-                            .py_1()
-                            .text_sm()
-                            .when(!e.on, |d| d.opacity(0.5))
-                            .child(Checkbox::new(i).small().checked(e.on).on_click(cx.listener(
-                                move |this, v: &bool, _, cx| {
-                                    this.items[i].on = *v;
-                                    cx.notify();
-                                },
-                            )))
-                            .child(badge(e.req.badge(), cx))
-                            .child(div().flex_1().min_w_0().truncate().child(e.req.name.clone()))
-                    }),
-                ),
-            )
+            .child(v_flex().id("list").flex_1().min_h_0().overflow_y_scroll().children(
+                self.items.iter().enumerate().map(|(i, e)| {
+                    h_flex()
+                        .gap_2()
+                        .py_1()
+                        .text_sm()
+                        .when(!e.on, |d| d.opacity(0.5))
+                        .child(Checkbox::new(i).small().checked(e.on).on_click(cx.listener(
+                            move |this, v: &bool, _, cx| {
+                                this.items[i].on = *v;
+                                cx.notify();
+                            },
+                        )))
+                        .child(badge(e.req.badge(), cx))
+                        .child(div().flex_1().min_w_0().truncate().child(e.req.name.clone()))
+                }),
+            ))
             .into_any_element()
     }
 
@@ -392,9 +405,10 @@ impl RunnerView {
                     .child(tile(ms(avg), "average", k.text, cx))
                     .child(div().flex_1())
                     .when(!self.running, |d| {
-                        d.child(tool("report", IconName::ArrowDownToLine, "Save report (CSV)").on_click(
-                            cx.listener(|this, _, w, cx| this.save_csv(w, cx)),
-                        ))
+                        d.child(
+                            tool("report", IconName::ArrowDownToLine, "Save report (CSV)")
+                                .on_click(cx.listener(|this, _, w, cx| this.save_csv(w, cx))),
+                        )
                     })
                     .child(segmented(
                         "show",
@@ -410,18 +424,16 @@ impl RunnerView {
                     )),
             )
             // One dot per request, filling up as the run goes.
-            .child(
-                h_flex().id("dots").flex_wrap().gap_1().max_h(rems(6.)).overflow_y_scroll().children(
-                    (0..self.planned.min(1500)).map(|i| {
-                        let c = match self.results.get(i) {
-                            Some(r) if r.1.ok() => k.good,
-                            Some(_) => k.bad,
-                            None => k.raised,
-                        };
-                        div().size(rems(0.62)).rounded(px(3.)).bg(c)
-                    }),
-                ),
-            )
+            .child(h_flex().id("dots").flex_wrap().gap_1().max_h(rems(6.)).overflow_y_scroll().children(
+                (0..self.planned.min(1500)).map(|i| {
+                    let c = match self.results.get(i) {
+                        Some(r) if r.1.ok() => k.good,
+                        Some(_) => k.bad,
+                        None => k.raised,
+                    };
+                    div().size(rems(0.62)).rounded(px(3.)).bg(c)
+                }),
+            ))
             .child(
                 uniform_list("results", rows.len(), move |range, _, cx| {
                     let k = skin(cx);
@@ -433,6 +445,10 @@ impl RunnerView {
                                 .error
                                 .clone()
                                 .or_else(|| x.tests.iter().find(|t| !t.passed).map(|t| t.name.clone()))
+                                .or_else(|| {
+                                    let s = x.steps.iter().find(|s| s.matched == Some(false))?;
+                                    Some(format!("{} was not in the reply", s.expect))
+                                })
                                 .unwrap_or_default();
                             let x2 = x.clone();
                             Some(
@@ -446,10 +462,18 @@ impl RunnerView {
                                     .text_sm()
                                     .cursor_pointer()
                                     .hover(|d| d.bg(k.raised))
-                                    .child(icon(if x.ok() { IconName::Check } else { IconName::X }).small().text_color(c))
-                                    .child(div().w(rems(1.8)).text_color(k.muted).child((iter + 1).to_string()))
+                                    .child(
+                                        icon(if x.ok() { IconName::Check } else { IconName::X })
+                                            .small()
+                                            .text_color(c),
+                                    )
+                                    .child(
+                                        div().w(rems(1.8)).text_color(k.muted).child((iter + 1).to_string()),
+                                    )
                                     .child(badge(&x.sent.method, cx))
-                                    .child(div().flex_none().max_w(rems(18.)).truncate().child(x.name.clone()))
+                                    .child(
+                                        div().flex_none().max_w(rems(18.)).truncate().child(x.name.clone()),
+                                    )
                                     .child(div().flex_1().min_w_0().truncate().text_color(k.bad).child(why))
                                     .child(div().text_color(k.muted).child(if x.status() > 0 {
                                         x.status().to_string()
@@ -489,7 +513,8 @@ impl RunnerView {
     fn load_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let k = skin(cx);
         let Some(stats) = &self.stats else {
-            return empty(IconName::Gauge, "Start to see speed, errors and spread live", cx).into_any_element();
+            return empty(IconName::Gauge, "Start to see speed, errors and spread live", cx)
+                .into_any_element();
         };
         let s = stats.lock().unwrap().clone();
         let muted = |t: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t);
@@ -517,6 +542,7 @@ impl RunnerView {
             .y_axis(true)
             .appear(false)
             .tick_margin(gap)
+            .y_tick_format(|v| format!("{v:.0}"))
             .tooltip_value(|_, _, v| format!("{v:.0}/s").into());
         let latency = AreaChart::new(ticks.clone())
             .id("latency")
@@ -572,9 +598,12 @@ impl RunnerView {
                     .gap_6()
                     .items_start()
                     .child(
-                        v_flex().flex_1().min_w_0().gap_2().child(muted("Requests per second")).child(chart(
-                            throughput.into_any_element(),
-                        )),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(muted("Requests per second"))
+                            .child(chart(throughput.into_any_element())),
                     )
                     .child(
                         v_flex()
@@ -609,9 +638,16 @@ impl RunnerView {
                             .min_w_0()
                             .gap_3()
                             .child(muted("Answers"))
-                            .child(h_flex().h(rems(0.9)).gap(px(2.)).children(s.statuses.iter().map(|(c, n)| {
-                                div().h_full().w(relative(*n as f32 / total)).min_w(px(3.)).rounded(px(3.)).bg(k.status(*c))
-                            })))
+                            .child(h_flex().h(rems(0.9)).gap(px(2.)).children(s.statuses.iter().map(
+                                |(c, n)| {
+                                    div()
+                                        .h_full()
+                                        .w(relative(*n as f32 / total))
+                                        .min_w(px(3.))
+                                        .rounded(px(3.))
+                                        .bg(k.status(*c))
+                                },
+                            )))
                             .child(h_flex().gap_4().flex_wrap().children(s.statuses.iter().map(|(c, n)| {
                                 h_flex()
                                     .gap_1p5()
@@ -716,13 +752,11 @@ impl Render for RunnerView {
             .size_full()
             .items_stretch()
             .child(self.setup(cx))
-            .child(
-                div().flex_1().min_w_0().h_full().child(if self.load {
-                    self.load_results(cx)
-                } else {
-                    self.functional_results(cx)
-                }),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(if self.load {
+                self.load_results(cx)
+            } else {
+                self.functional_results(cx)
+            }))
             .into_any_element()
     }
 }

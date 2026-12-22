@@ -98,9 +98,8 @@ impl AppState {
         if (s.verify_tls, &s.proxy) != (before.verify_tls, &before.proxy) {
             api_er_core::http::reset_clients();
         }
-        let looks = |s: &Settings| {
-            (s.look, s.accent.clone(), s.scale.to_bits(), s.code_size.to_bits(), s.animations)
-        };
+        let looks =
+            |s: &Settings| (s.look, s.accent.clone(), s.scale.to_bits(), s.code_size.to_bits(), s.animations);
         if looks(&s) != looks(&before) {
             cx.defer(move |cx| crate::theme::apply(&s, cx));
         }
@@ -156,10 +155,8 @@ impl AppState {
     }
 
     pub fn save_request(&mut self, r: &Request, cx: &mut Context<Self>) -> bool {
-        self.edit_collection(&r.id, cx, |c| {
-            c.find_mut(&r.id).map(|slot| *slot = r.clone()).is_some()
-        })
-        .unwrap_or(false)
+        self.edit_collection(&r.id, cx, |c| c.find_mut(&r.id).map(|slot| *slot = r.clone()).is_some())
+            .unwrap_or(false)
     }
 
     pub fn rename(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
@@ -207,9 +204,7 @@ impl AppState {
         let Some(from) = self.index_of(id) else { return };
         let Some(to) = self.index_of(target) else { return };
         // Not into itself.
-        let inside = self.collections[to]
-            .path_to(target)
-            .is_some_and(|p| p.iter().any(|f| f.id == id));
+        let inside = self.collections[to].path_to(target).is_some_and(|p| p.iter().any(|f| f.id == id));
         if inside {
             return;
         }
@@ -293,9 +288,7 @@ impl AppState {
             self.save_environment(e, cx);
         }
         if before.collection != after.collection {
-            self.edit_collection(id, cx, |c| {
-                merge_back(&mut c.vars, &before.collection, &after.collection)
-            });
+            self.edit_collection(id, cx, |c| merge_back(&mut c.vars, &before.collection, &after.collection));
         }
     }
 
@@ -303,13 +296,16 @@ impl AppState {
 
     pub fn record(&mut self, x: Rc<Exchange>, request: Option<&Request>, cx: &mut Context<Self>) {
         if let Some(r) = request {
-            self.history.insert(0, HistoryEntry {
-                at: x.at,
-                status: x.status(),
-                ok: x.ok(),
-                ms: x.timing.total_ms,
-                request: Request { examples: vec![], ..r.clone() },
-            });
+            self.history.insert(
+                0,
+                HistoryEntry {
+                    at: x.at,
+                    status: x.status(),
+                    ok: x.ok(),
+                    ms: x.timing.total_ms,
+                    request: Request { examples: vec![], ..r.clone() },
+                },
+            );
             self.history.truncate(self.settings.history_limit);
             let r = self.store.save("history", &self.history);
             self.check(r, cx);

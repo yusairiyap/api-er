@@ -37,7 +37,11 @@ pub struct LogLine {
 pub enum LogEvent {
     Lines(Vec<LogLine>),
     /// Short state for the source: what it watches, or what is wrong.
-    Status { source: Id, ok: bool, text: String },
+    Status {
+        source: Id,
+        ok: bool,
+        text: String,
+    },
 }
 
 pub fn level_of(text: &str) -> Level {
@@ -162,7 +166,7 @@ impl Tailer {
         let mut found = vec![];
         if meta.is_dir() {
             scan(&self.path, &self.globs, 3, &mut found);
-            found.sort_by(|a, b| b.0.cmp(&a.0));
+            found.sort_by_key(|f| std::cmp::Reverse(f.0));
             found.truncate(MAX_FILES);
         } else {
             found.push((SystemTime::now(), self.path.clone()));
@@ -170,7 +174,13 @@ impl Tailer {
         let mut out = vec![];
         for (rank, (_, path)) in found.into_iter().enumerate() {
             // Backlog only from the newest file, otherwise a folder of old logs floods the view.
-            let backlog = if !self.first { u64::MAX } else if rank == 0 { BACKLOG } else { 0 };
+            let backlog = if !self.first {
+                u64::MAX
+            } else if rank == 0 {
+                BACKLOG
+            } else {
+                0
+            };
             let _ = self.read(&path, backlog, &mut out);
         }
         self.first = false;
@@ -181,10 +191,10 @@ impl Tailer {
         let mut file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         let is_new = !self.files.contains_key(path);
-        let f = self.files.entry(path.to_owned()).or_insert_with(|| Follow {
-            pos: len.saturating_sub(backlog),
-            tail: vec![],
-        });
+        let f = self
+            .files
+            .entry(path.to_owned())
+            .or_insert_with(|| Follow { pos: len.saturating_sub(backlog), tail: vec![] });
         if len < f.pos {
             // Truncated or replaced: start over.
             f.pos = 0;
@@ -203,8 +213,7 @@ impl Tailer {
             f.tail.clear();
         }
         let text = String::from_utf8_lossy(&buf);
-        let origin =
-            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let origin = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let at = Local::now();
         // Skip the first partial line when we joined mid-file.
         for line in text.lines().skip(cut as usize).filter(|l| !l.trim().is_empty()) {
@@ -252,11 +261,7 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                     Err(e) => (false, format!("Cannot read {path}: {e}")),
                 };
                 if last.as_ref() != Some(&state) {
-                    on(LogEvent::Status {
-                        source: source.id.clone(),
-                        ok: state.0,
-                        text: state.1.clone(),
-                    });
+                    on(LogEvent::Status { source: source.id.clone(), ok: state.0, text: state.1.clone() });
                     last = Some(state);
                 }
                 tokio::time::sleep(POLL).await;
@@ -302,7 +307,11 @@ mod tests {
         assert_eq!(level_of("[WRN] warning: z"), Level::Warn);
         assert_eq!(level_of("terror"), Level::Info);
         let l = |t: &str| LogLine {
-            source: "s".into(), origin: "o".into(), at: Local::now(), level: level_of(t), text: t.into(),
+            source: "s".into(),
+            origin: "o".into(),
+            at: Local::now(),
+            level: level_of(t),
+            text: t.into(),
         };
         let f = Filter::new("pay -health", None);
         assert!(f.matches(&l("GET /Pay")) && !f.matches(&l("GET /pay health")));

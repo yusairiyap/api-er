@@ -33,9 +33,36 @@ use std::borrow::Cow;
 icon_assets!(
     ExtraIcons,
     [
-        ArrowDownToLine, Braces, Circle, Clock, Code, Columns2, Download, FolderPlus, Gauge, Layers, Library,
-        ListChecks, ListFilter, ListX, PackageOpen, Pencil, Pin, PinOff, Plug, Rows2, Save, ScrollText, Send,
-        Sparkles, SunMoon, Timer, Trash, Upload, WandSparkles, X
+        ArrowDownToLine,
+        Braces,
+        Circle,
+        Clock,
+        Code,
+        Columns2,
+        Download,
+        FolderPlus,
+        Gauge,
+        Layers,
+        Library,
+        ListChecks,
+        ListFilter,
+        ListX,
+        PackageOpen,
+        Pencil,
+        Pin,
+        PinOff,
+        Plug,
+        Rows2,
+        Save,
+        ScrollText,
+        Send,
+        Sparkles,
+        SunMoon,
+        Timer,
+        Trash,
+        Upload,
+        WandSparkles,
+        X
     ]
 );
 
@@ -103,10 +130,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Assets;
+    use gpui_kit::AssetSource as _;
 
     /// Every icon named in the sources must be embedded.
-    #[gpui_kit::test]
+    #[test]
     fn icons_are_embedded() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missing = std::collections::BTreeSet::new();

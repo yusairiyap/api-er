@@ -152,11 +152,8 @@ fn eval(
         g.set("__hash", Function::new(ctx.clone(), hash).map_err(js)?).map_err(js)?;
         g.set("__b64", Function::new(ctx.clone(), b64).map_err(js)?).map_err(js)?;
         g.set("__unb64", Function::new(ctx.clone(), unb64).map_err(js)?).map_err(js)?;
-        g.set(
-            "__dynamic",
-            Function::new(ctx.clone(), |n: String| crate::vars::dynamic(&n)).map_err(js)?,
-        )
-        .map_err(js)?;
+        g.set("__dynamic", Function::new(ctx.clone(), |n: String| crate::vars::dynamic(&n)).map_err(js)?)
+            .map_err(js)?;
         g.set(
             "__send",
             Function::new(ctx.clone(), move |spec: String| send_sync(&spec, &defaults, rt.as_ref()))
@@ -213,10 +210,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .chunks(2)
-        .filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
-        .collect()
+    s.as_bytes().chunks(2).filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
 }
 
 /// `key` is empty for a plain hash. Data and key arrive as hex.
@@ -296,7 +290,15 @@ mod tests {
             body: body.as_bytes().to_vec(),
             ..Default::default()
         };
-        run(code, scope, None, Some((&r, &Timing::default())), &Info::default(), &HttpDefaults::default(), None)
+        run(
+            code,
+            scope,
+            None,
+            Some((&r, &Timing::default())),
+            &Info::default(),
+            &HttpDefaults::default(),
+            None,
+        )
     }
 
     #[test]
@@ -355,7 +357,12 @@ mod tests {
         };
         let o = run(
             r#"pm.request.headers.upsert({key:"a", value:"2"}); pm.request.headers.add({key:"X-Sig", value: pm.request.body.raw.length + ""});"#,
-            &mut s, Some(&mut p), None, &Info::default(), &HttpDefaults::default(), None,
+            &mut s,
+            Some(&mut p),
+            None,
+            &Info::default(),
+            &HttpDefaults::default(),
+            None,
         );
         assert_eq!(o.error, None);
         assert_eq!(p.headers, vec![("A".into(), "2".into()), ("X-Sig".into(), "2".into())]);
@@ -370,11 +377,8 @@ mod tests {
     #[test]
     fn timers_and_promises_finish() {
         let mut s = Scope::default();
-        let o = go(
-            "Promise.resolve(1).then(v => setTimeout(() => pm.globals.set('p', v + 1), 5));",
-            &mut s,
-            "",
-        );
+        let o =
+            go("Promise.resolve(1).then(v => setTimeout(() => pm.globals.set('p', v + 1), 5));", &mut s, "");
         assert_eq!(o.error, None);
         assert_eq!(s.globals["p"], "2");
     }

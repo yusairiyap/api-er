@@ -208,11 +208,8 @@ impl Session {
             // After the first bytes, silence ends the reply. An expected text gets
             // more patience, since a slow server may still be on its way to it.
             let quiet = if expect.is_empty() { self.quiet } else { self.quiet.max(PATIENCE) };
-            let wait = if r.received.is_empty() {
-                left
-            } else {
-                left.min(quiet.saturating_sub(last.elapsed()))
-            };
+            let wait =
+                if r.received.is_empty() { left } else { left.min(quiet.saturating_sub(last.elapsed())) };
             let n = match tokio::time::timeout(wait, self.stream.read(&mut buf)).await {
                 Err(_) => break,
                 Ok(n) => n.context("The connection was reset")?,
@@ -323,7 +320,9 @@ mod tests {
             let mut b = [0u8; 256];
             let mut got = vec![];
             while let Ok(n) = s.read(&mut b).await {
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 got.extend_from_slice(&b[..n]);
                 if got.ends_with(b"PING 7\r\n") {
                     s.write_all(b"PO").await.unwrap();

@@ -194,8 +194,7 @@ pub enum LineEnding {
 }
 
 impl LineEnding {
-    pub const ALL: [LineEnding; 4] =
-        [LineEnding::CrLf, LineEnding::Lf, LineEnding::Cr, LineEnding::None];
+    pub const ALL: [LineEnding; 4] = [LineEnding::CrLf, LineEnding::Lf, LineEnding::Cr, LineEnding::None];
 
     pub fn bytes(self) -> &'static [u8] {
         match self {
@@ -525,8 +524,10 @@ impl Collection {
         walk(&mut self.root, id)
     }
 
-    /// Put `item` right after the sibling `after`; false if `after` is not here.
+    /// Put `item` right after the sibling `after`, or hand it back if `after` is not here.
+    #[allow(clippy::result_large_err)] // The item comes back so nothing is lost.
     pub fn insert_after(&mut self, after: &str, item: Item) -> Result<(), Item> {
+        #[allow(clippy::result_large_err)]
         fn walk(f: &mut Folder, after: &str, item: Item) -> Result<(), Item> {
             if let Some(ix) = f.items.iter().position(|i| i.id() == after) {
                 f.items.insert(ix + 1, item);
