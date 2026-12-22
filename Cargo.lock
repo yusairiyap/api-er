@@ -290,6 +290,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "api-er-core",
+ "chrono",
  "gpui-kit",
  "serde_json",
  "tokio",

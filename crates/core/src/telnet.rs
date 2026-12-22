@@ -147,6 +147,9 @@ impl Negotiator {
     }
 }
 
+/// Silence after a reply that has not matched yet, before calling it a miss.
+const PATIENCE: Duration = Duration::from_millis(1500);
+
 pub struct Session {
     stream: TcpStream,
     negotiator: Option<Negotiator>,
@@ -202,11 +205,13 @@ impl Session {
         let mut last = Instant::now();
         loop {
             let left = self.limit.saturating_sub(start.elapsed());
-            // After the first bytes, silence ends the reply unless we expect something.
-            let wait = if expect.is_empty() && !r.received.is_empty() {
-                left.min(self.quiet.saturating_sub(last.elapsed()))
-            } else {
+            // After the first bytes, silence ends the reply. An expected text gets
+            // more patience, since a slow server may still be on its way to it.
+            let quiet = if expect.is_empty() { self.quiet } else { self.quiet.max(PATIENCE) };
+            let wait = if r.received.is_empty() {
                 left
+            } else {
+                left.min(quiet.saturating_sub(last.elapsed()))
             };
             let n = match tokio::time::timeout(wait, self.stream.read(&mut buf)).await {
                 Err(_) => break,

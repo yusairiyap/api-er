@@ -1,0 +1,173 @@
+//! Import and export: Postman files, zips, cURL text and api-er's own backups.
+
+use crate::kv::{PickWhat, pick};
+use crate::response_view::save_file;
+use crate::state::{settings, state};
+use crate::ui::*;
+use api_er_core::postman;
+use api_er_core::{Collection, Environment, Id};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::switch::Switch;
+use std::path::PathBuf;
+
+pub fn import(window: &mut Window, cx: &mut App) {
+    pick(PickWhat::Files, window, cx, |paths, w, cx| import_files(paths, w, cx));
+}
+
+pub fn import_files(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    // Big exports take a moment to parse, so keep the window moving.
+    let task = cx.background_executor().spawn(async move {
+        paths
+            .into_iter()
+            .map(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let r = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| postman::import(&name, &b));
+                (name, r)
+            })
+            .collect::<Vec<_>>()
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let done = task.await;
+            let _ = cx.update(|w, cx| {
+                for (name, r) in done {
+                    match r {
+                        Ok(i) if i.is_empty() => {
+                            toast_err(format!("{name}: no collection or environment found"), w, cx)
+                        }
+                        Ok(i) => {
+                            toast_ok(i.summary(), w, cx);
+                            state(cx).update(cx, |s, cx| s.absorb(i, cx));
+                        }
+                        Err(e) => toast_err(format!("{name}: {e:#}"), w, cx),
+                    }
+                }
+            });
+        })
+        .detach();
+}
+
+/// A name every file system accepts.
+fn file_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c })
+        .collect();
+    s.trim_matches([' ', '.']).to_owned()
+}
+
+pub fn export_one(c: &Collection, window: &mut Window, cx: &mut App) {
+    let out = postman::export_collection(c, false).into_bytes();
+    save_file(&format!("{}.postman_collection.json", file_name(&c.root.name)), out, window, cx);
+}
+
+pub fn export_env(e: &Environment, window: &mut Window, cx: &mut App) {
+    let out = postman::export_environment(e, false).into_bytes();
+    save_file(&format!("{}.postman_environment.json", file_name(&e.name)), out, window, cx);
+}
+
+struct ExportForm {
+    off: Vec<Id>,
+    globals: bool,
+    secrets: bool,
+}
+
+pub fn export(window: &mut Window, cx: &mut App) {
+    let form = cx.new(|_| ExportForm { off: vec![], globals: true, secrets: false });
+    window.open_dialog(cx, move |d, _, _| {
+        let f = form.clone();
+        d.title("Export")
+            .w(px(460.))
+            .child(form.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(DialogAction::new().child(Button::new("ok").primary().label("Save zip"))),
+            )
+            .on_ok(move |_, w, cx| {
+                let f = f.read(cx);
+                let st = state(cx);
+                let s = st.read(cx);
+                let c: Vec<_> = s.collections.iter().filter(|c| !f.off.contains(&c.root.id)).cloned().collect();
+                let e: Vec<_> = s.environments.iter().filter(|e| !f.off.contains(&e.id)).cloned().collect();
+                let g = if f.globals { s.globals.clone() } else { vec![] };
+                match postman::export_zip(&c, &e, &g, f.secrets) {
+                    Ok(zip) => save_file("api-er-export.zip", zip, w, cx),
+                    Err(e) => toast_err(format!("{e:#}"), w, cx),
+                }
+                true
+            })
+    });
+}
+
+impl Render for ExportForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let st = state(cx);
+        let s = st.read(cx);
+        let rows = s
+            .collections
+            .iter()
+            .map(|c| (c.root.id.clone(), c.root.name.clone(), IconName::Library))
+            .chain(s.environments.iter().map(|e| (e.id.clone(), e.name.clone(), IconName::Layers)))
+            .collect::<Vec<_>>();
+        let row = |i: IconName, name: String, check: Checkbox| {
+            h_flex()
+                .gap_2()
+                .py_1()
+                .text_sm()
+                .child(check)
+                .child(icon(i).small().text_color(k.muted))
+                .child(div().truncate().child(name))
+        };
+        v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .id("what")
+                    .max_h(rems(18.))
+                    .overflow_y_scroll()
+                    .children(rows.into_iter().enumerate().map(|(ix, (id, name, i))| {
+                        let on = !self.off.contains(&id);
+                        row(i, name, Checkbox::new(ix).checked(on).on_click(cx.listener(
+                            move |this, v: &bool, _, cx| {
+                                this.off.retain(|x| *x != id);
+                                if !v {
+                                    this.off.push(id.clone());
+                                }
+                                cx.notify();
+                            },
+                        )))
+                    }))
+                    .child(row(
+                        IconName::Globe,
+                        "Globals".into(),
+                        Checkbox::new("globals").checked(self.globals).on_click(cx.listener(
+                            |this, v: &bool, _, cx| {
+                                this.globals = *v;
+                                cx.notify();
+                            },
+                        )),
+                    )),
+            )
+            .child(
+                Switch::new("secrets")
+                    .checked(self.secrets)
+                    .label("Include hidden values such as passwords and tokens")
+                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                        this.secrets = *v;
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_xs().text_color(k.muted).child("The files inside also open in Postman."))
+    }
+}
+
+/// Something harmless to press Send on.
+pub fn add_samples(cx: &mut App) {
+    let json = include_str!("../assets/samples.json");
+    match postman::import("samples.json", json.as_bytes()) {
+        Ok(i) => state(cx).update(cx, |s, cx| s.absorb(i, cx)),
+        Err(e) => debug_assert!(false, "samples: {e:#} {}", settings(cx).scale),
+    }
+}

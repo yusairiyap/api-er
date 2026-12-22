@@ -1,0 +1,1105 @@
+//! One open request: what to send on top (or left), what came back below.
+
+use crate::auth::AuthEditor;
+use crate::kv::{Changed, Kv, KvKind, KvTable, PickWhat, pick};
+use crate::logs_view::LogsView;
+use crate::mood::{Mood, mood};
+use crate::response_view::ResponseView;
+use crate::state::{settings, state};
+use crate::ui::*;
+use api_er_core::send::{Job, send};
+use api_er_core::vars::{sync_params_from_url, url_with_params};
+use api_er_core::*;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{h_resizable, resizable_panel, v_resizable};
+
+const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    Params,
+    Auth,
+    Headers,
+    Body,
+    Scripts,
+    Docs,
+    Options,
+    Steps,
+    Logs,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BodyKind {
+    None,
+    Raw,
+    Form,
+    UrlEncoded,
+    File,
+    GraphQl,
+}
+
+const BODY_KINDS: [(BodyKind, &str); 6] = [
+    (BodyKind::None, "None"),
+    (BodyKind::Raw, "Raw"),
+    (BodyKind::Form, "Form"),
+    (BodyKind::UrlEncoded, "URL encoded"),
+    (BodyKind::File, "File"),
+    (BodyKind::GraphQl, "GraphQL"),
+];
+
+struct Step {
+    send: Entity<InputState>,
+    expect: Entity<InputState>,
+    _subs: [Subscription; 2],
+}
+
+/// The draft or its saved state changed: tab titles and the session care.
+pub struct DraftChanged;
+
+pub struct RequestView {
+    pub req: Request,
+    pub dirty: bool,
+    section: Section,
+    url: Entity<InputState>,
+    params: Entity<KvTable>,
+    headers: Entity<KvTable>,
+    auth: Entity<AuthEditor>,
+    body_kind: BodyKind,
+    raw_lang: RawLang,
+    raw: Entity<EditorState>,
+    gql_vars: Entity<EditorState>,
+    form: Entity<KvTable>,
+    urlencoded: Entity<KvTable>,
+    file: Entity<InputState>,
+    pre: Entity<EditorState>,
+    post: Entity<EditorState>,
+    show_post: bool,
+    docs: Entity<EditorState>,
+    timeout: Entity<InputState>,
+    steps: Vec<Step>,
+    quiet: Entity<InputState>,
+    logs: Option<Entity<LogsView>>,
+    response: Entity<ResponseView>,
+    sending: Option<tokio::task::AbortHandle>,
+    pub mood: (SharedString, Mood),
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<DraftChanged> for RequestView {}
+
+fn lang_id(l: RawLang) -> &'static str {
+    match l {
+        RawLang::Json => "json",
+        RawLang::Text => "text",
+        RawLang::Xml | RawLang::Html => "html",
+        RawLang::JavaScript => "javascript",
+    }
+}
+
+fn kvs(p: &[Param]) -> Vec<Kv> {
+    p.iter().map(Kv::from).collect()
+}
+
+impl RequestView {
+    pub fn new(req: Request, dirty: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut raw_lang = RawLang::Json;
+        let (mut raw, mut vars, mut form, mut urlenc, mut file) =
+            (String::new(), String::new(), vec![], vec![], String::new());
+        let body_kind = match &req.body {
+            Body::None => BodyKind::None,
+            Body::Raw { text, lang } => {
+                raw = text.clone();
+                raw_lang = *lang;
+                BodyKind::Raw
+            }
+            Body::GraphQl { query, variables } => {
+                (raw, vars) = (query.clone(), variables.clone());
+                BodyKind::GraphQl
+            }
+            Body::Form { fields } => {
+                form = kvs(fields);
+                BodyKind::Form
+            }
+            Body::UrlEncoded { fields } => {
+                urlenc = kvs(fields);
+                BodyKind::UrlEncoded
+            }
+            Body::File { path } => {
+                file = path.clone();
+                BodyKind::File
+            }
+        };
+        let telnet = req.protocol == Protocol::Telnet;
+        let url = input(
+            &req.url,
+            if telnet { "host:port" } else { "https://api.example.com/users, or paste cURL" },
+            window,
+            cx,
+        );
+        let raw_id = if body_kind == BodyKind::GraphQl { "graphql" } else { lang_id(raw_lang) };
+        let raw = editor(&raw, raw_id, window, cx);
+        let gql_vars = editor(&vars, "json", window, cx);
+        let pre = editor(&req.scripts.pre, "javascript", window, cx);
+        let post = editor(&req.scripts.post, "javascript", window, cx);
+        let docs = editor(&req.docs, "markdown", window, cx);
+        let file = input(&file, "Path to a file", window, cx);
+        let timeout = input(
+            &req.options.timeout_ms.map(|t| t.to_string()).unwrap_or_default(),
+            "Default",
+            window,
+            cx,
+        );
+        let quiet = input(&req.telnet.quiet_ms.to_string(), "400", window, cx);
+        let params = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.params), window, cx));
+        let headers = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.headers), window, cx));
+        let form = cx.new(|cx| KvTable::new(KvKind::Form, form, window, cx));
+        let urlencoded = cx.new(|cx| KvTable::new(KvKind::Plain, urlenc, window, cx));
+        let auth = cx.new(|cx| AuthEditor::new(&req.auth, true, window, cx));
+        let response = cx.new(|cx| ResponseView::new(window, cx));
+
+        let mut subs = vec![
+            cx.subscribe_in(&url, window, Self::on_url),
+            cx.subscribe_in(&params, window, |this, t, _: &Changed, w, cx| {
+                this.req.params = t.read(cx).params(cx);
+                let u = url_with_params(&this.req.url, &this.req.params);
+                if u != this.req.url {
+                    this.req.url = u.clone();
+                    this.url.update(cx, |i, cx| i.set_value(u, w, cx));
+                }
+                this.touched(cx);
+            }),
+            cx.subscribe(&auth, |this, _, _: &Changed, cx| this.pull(cx)),
+        ];
+        for t in [&headers, &form, &urlencoded] {
+            subs.push(cx.subscribe(t, |this, _, _: &Changed, cx| this.pull(cx)));
+        }
+        for e in [&raw, &gql_vars, &pre, &post, &docs] {
+            subs.push(cx.subscribe(e, |this, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    this.pull(cx);
+                }
+            }));
+        }
+        for e in [&file, &timeout, &quiet] {
+            subs.push(cx.subscribe(e, |this, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    this.pull(cx);
+                }
+            }));
+        }
+        subs.push(cx.subscribe_in(
+            &response,
+            window,
+            |this, _, e: &crate::response_view::SaveExample, w, cx| this.save_example(e.0.clone(), w, cx),
+        ));
+
+        let section = match () {
+            _ if telnet => Section::Steps,
+            _ if body_kind != BodyKind::None => Section::Body,
+            _ => Section::Params,
+        };
+        let steps = req.telnet.steps.clone();
+        let mut this = Self {
+            section,
+            dirty,
+            url,
+            params,
+            headers,
+            auth,
+            body_kind,
+            raw_lang,
+            raw,
+            gql_vars,
+            form,
+            urlencoded,
+            file,
+            show_post: !req.scripts.post.trim().is_empty() || req.scripts.pre.trim().is_empty(),
+            pre,
+            post,
+            docs,
+            timeout,
+            quiet,
+            steps: vec![],
+            logs: None,
+            response,
+            sending: None,
+            mood: ("idle".into(), Mood::Idle),
+            _subs: subs,
+            req,
+        };
+        this.steps = steps.iter().map(|s| this.step(s, window, cx)).collect();
+        this
+    }
+
+    fn step(&self, s: &TelnetStep, window: &mut Window, cx: &mut Context<Self>) -> Step {
+        let send = input(&s.send, "Text to send", window, cx);
+        let expect = input(&s.expect, "Reply contains, or /regex/", window, cx);
+        let on = |this: &mut Self, _, e: &InputEvent, cx: &mut Context<Self>| {
+            if matches!(e, InputEvent::Change) {
+                this.pull(cx);
+            }
+        };
+        let _subs = [cx.subscribe(&send, on), cx.subscribe(&expect, on)];
+        Step { send, expect, _subs }
+    }
+
+    fn on_url(
+        &mut self,
+        url: &Entity<InputState>,
+        e: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match e {
+            InputEvent::PressEnter { .. } => self.send(window, cx),
+            InputEvent::Change => {
+                let v = url.read(cx).value().to_string();
+                if self.req.protocol == Protocol::Http && v.trim_start().starts_with("curl ") {
+                    match curl::parse(&v) {
+                        Ok(mut r) => {
+                            r.id = self.req.id.clone();
+                            if self.req.name != "New request" {
+                                r.name = self.req.name.clone();
+                            }
+                            r.logs = self.req.logs.clone();
+                            *self = Self::new(r, true, window, cx);
+                            toast_ok("Filled in from cURL", window, cx);
+                            self.touched(cx);
+                        }
+                        Err(e) => toast_err(e.to_string(), window, cx),
+                    }
+                    return;
+                }
+                self.req.params = sync_params_from_url(&v, &self.req.params);
+                self.req.url = v;
+                let rows = kvs(&self.req.params);
+                self.params.update(cx, |t, cx| t.set(rows, window, cx));
+                self.touched(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy every editor into the draft.
+    fn pull(&mut self, cx: &mut Context<Self>) {
+        let text = |e: &Entity<EditorState>, cx: &App| e.read(cx).value().to_string();
+        let line = |e: &Entity<InputState>, cx: &App| e.read(cx).value().to_string();
+        self.req.headers = self.headers.read(cx).params(cx);
+        self.req.auth = self.auth.read(cx).value(cx);
+        self.req.scripts = Scripts { pre: text(&self.pre, cx), post: text(&self.post, cx) };
+        self.req.docs = text(&self.docs, cx);
+        self.req.options.timeout_ms = line(&self.timeout, cx).trim().parse().ok();
+        self.req.body = match self.body_kind {
+            BodyKind::None => Body::None,
+            BodyKind::Raw => Body::Raw { text: text(&self.raw, cx), lang: self.raw_lang },
+            BodyKind::Form => Body::Form { fields: self.form.read(cx).params(cx) },
+            BodyKind::UrlEncoded => Body::UrlEncoded { fields: self.urlencoded.read(cx).params(cx) },
+            BodyKind::File => Body::File { path: line(&self.file, cx) },
+            BodyKind::GraphQl => {
+                Body::GraphQl { query: text(&self.raw, cx), variables: text(&self.gql_vars, cx) }
+            }
+        };
+        self.req.telnet.quiet_ms = line(&self.quiet, cx).trim().parse().unwrap_or(400);
+        self.req.telnet.steps = self
+            .steps
+            .iter()
+            .map(|s| TelnetStep { send: line(&s.send, cx), expect: line(&s.expect, cx) })
+            .collect();
+        self.touched(cx);
+    }
+
+    fn touched(&mut self, cx: &mut Context<Self>) {
+        let st = state(cx);
+        self.dirty = st.read(cx).saved(&self.req.id).is_none_or(|s| *s != self.req);
+        cx.emit(DraftChanged);
+        cx.notify();
+    }
+
+    /// Something outside (rename, delete) may have changed the saved copy.
+    pub fn refresh_saved(&mut self, cx: &mut Context<Self>) {
+        let st = state(cx);
+        if let Some(s) = st.read(cx).saved(&self.req.id) {
+            self.req.name = s.name.clone();
+        }
+        self.touched(cx);
+    }
+
+    pub fn is_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
+    fn job(&self, cx: &App) -> Job {
+        let st = state(cx);
+        let s = st.read(cx);
+        let inh = s.collection_of(&self.req.id).map(|c| c.inherited(&self.req.id));
+        Job::new(self.req.clone(), inh.unwrap_or_default(), s.scope(&self.req.id), s.settings.http())
+    }
+
+    pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.sending.take() {
+            h.abort();
+            self.mood = ("stopped".into(), Mood::Idle);
+            cx.emit(DraftChanged);
+            cx.notify();
+            return;
+        }
+        self.pull(cx);
+        let job = self.job(cx);
+        let (before, req) = (job.scope.clone(), self.req.clone());
+        let task = RT.spawn(send(job));
+        self.sending = Some(task.abort_handle());
+        self.mood = (new_id().into(), Mood::Busy);
+        cx.emit(DraftChanged);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // An aborted task lands in Err and was already handled above.
+            let Ok((x, after)) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let x = Rc::new(x);
+                this.sending = None;
+                this.mood = (x.id.clone().into(), Mood::of(&x));
+                state(cx).update(cx, |s, cx| {
+                    s.apply_scope(&req.id, &before, &after, cx);
+                    s.record(x.clone(), Some(&req), cx);
+                });
+                this.response.update(cx, |r, cx| r.show(x, cx));
+                cx.emit(DraftChanged);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let req = self.req.clone();
+        if state(cx).update(cx, |s, cx| s.save_request(&req, cx)) {
+            self.touched(cx);
+            return;
+        }
+        crate::save_dialog::open(cx.entity(), window, cx);
+    }
+
+    /// Store as a new item in `parent`.
+    pub fn save_to(&mut self, parent: &str, name: String, cx: &mut Context<Self>) {
+        self.req.name = name;
+        let item = Item::Request(Box::new(self.req.clone()));
+        state(cx).update(cx, |s, cx| s.add_item(parent, item, cx));
+        self.touched(cx);
+    }
+
+    fn save_example(&mut self, x: Rc<Exchange>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = x.response.clone() else { return };
+        let this = cx.entity();
+        ask("Save as example", &format!("{} {}", r.status, r.status_text), "Save", window, cx, move |name, w, cx| {
+            this.update(cx, |this, cx| {
+                this.req.examples.push(Example {
+                    id: new_id(),
+                    name,
+                    status: r.status,
+                    status_text: r.status_text.clone(),
+                    headers: r.headers.iter().map(|(k, v)| Param::new(k, v)).collect(),
+                    body: r.text(),
+                    method: x.sent.method.clone(),
+                    url: x.sent.url.clone(),
+                    request_body: x.sent.body.clone(),
+                });
+                this.save(w, cx);
+                this.touched(cx);
+            })
+        });
+    }
+
+    pub fn show_example(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(e) = self.req.examples.iter().find(|e| e.id == id).cloned() else { return };
+        let x = Exchange {
+            id: e.id.clone(),
+            request_id: self.req.id.clone(),
+            name: e.name.clone(),
+            protocol: Protocol::Http,
+            at: chrono::Local::now(),
+            sent: Sent { method: e.method, url: e.url, headers: vec![], body: e.request_body },
+            response: Some(Response {
+                status: e.status,
+                status_text: e.status_text,
+                headers: e.headers.into_iter().map(|p| (p.key, p.value)).collect(),
+                body: e.body.into_bytes(),
+                ..Default::default()
+            }),
+            timing: Timing::default(),
+            error: None,
+            tests: vec![],
+            console: vec![],
+            steps: vec![],
+        };
+        self.mood = (e.id.into(), Mood::of(&x));
+        self.response.update(cx, |r, cx| r.show_example(Rc::new(x), cx));
+        cx.notify();
+    }
+
+    fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = self.raw.read(cx).value().to_string();
+        let p = transcript::pretty(&t);
+        if p != t {
+            self.raw.update(cx, |e, cx| e.replace_all(p, window, cx));
+            self.pull(cx);
+        } else if serde_json::from_str::<serde_json::Value>(&t).is_err() {
+            toast_err("This is not valid JSON, so it was left alone", window, cx);
+        }
+    }
+
+    // ---- drawing ------------------------------------------------------------
+
+    fn sections(&self, cx: &App) -> Vec<(Section, &'static str, Option<usize>)> {
+        let t = settings(cx).tools;
+        let r = &self.req;
+        let on = |p: &[Param]| Some(p.iter().filter(|p| p.enabled).count()).filter(|n| *n > 0);
+        let flag = |b: bool| b.then_some(0);
+        let mut v = if r.protocol == Protocol::Telnet {
+            vec![(Section::Steps, "Messages", Some(r.telnet.steps.len()).filter(|n| *n > 1))]
+        } else {
+            vec![
+                (Section::Params, "Params", on(&r.params)),
+                (Section::Auth, "Auth", flag(!matches!(r.auth, Auth::Inherit | Auth::None))),
+                (Section::Headers, "Headers", on(&r.headers)),
+                (Section::Body, "Body", flag(r.body != Body::None)),
+            ]
+        };
+        if r.protocol == Protocol::Http && (t.scripts || !r.scripts.is_empty()) {
+            v.push((Section::Scripts, "Scripts", flag(!r.scripts.is_empty())));
+        }
+        if t.logs || !r.logs.is_empty() {
+            v.push((Section::Logs, "Logs", Some(r.logs.len()).filter(|n| *n > 0)));
+        }
+        v.push((Section::Docs, "Notes", flag(!r.docs.trim().is_empty())));
+        if t.request_options || r.options != RequestOptions::default() {
+            v.push((Section::Options, "Options", flag(r.options != RequestOptions::default())));
+        }
+        v
+    }
+
+    fn url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let telnet = self.req.protocol == Protocol::Telnet;
+        let this = cx.entity();
+        let method = Button::new("method")
+            .ghost()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(k.method(self.req.badge()))
+                    .child(self.req.badge().to_owned())
+                    .when(!telnet, |d| d.child(icon(IconName::ChevronDown).xsmall())),
+            )
+            .disabled(telnet);
+        let method = if telnet {
+            method.into_any_element()
+        } else {
+            method
+                .dropdown_menu(move |m, _, cx| {
+                    let k = skin(cx);
+                    let mut m = m.min_w(px(130.));
+                    for name in METHODS {
+                        let this = this.clone();
+                        m = m.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(k.method(name))
+                                    .child(name)
+                            })
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.req.method = name.into();
+                                    this.touched(cx);
+                                })
+                            }),
+                        );
+                    }
+                    let this = this.clone();
+                    m.separator().item(PopupMenuItem::new("Custom…").on_click(move |_, w, cx| {
+                        let this = this.clone();
+                        ask("Custom method", "", "Use", w, cx, move |v, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.req.method = v.to_uppercase();
+                                this.touched(cx);
+                            })
+                        })
+                    }))
+                })
+                .into_any_element()
+        };
+        let busy = self.is_sending();
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(rems(2.6))
+                    .px_1()
+                    .rounded(px(10.))
+                    .bg(k.raised)
+                    .border_1()
+                    .border_color(k.border)
+                    .child(method)
+                    .child(div().w(px(1.)).h(rems(1.2)).mx_1().bg(k.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(CODE_FONT)
+                            .child(Input::new(&self.url).appearance(false)),
+                    ),
+            )
+            .child(
+                Button::new("send")
+                    .map(|b| if busy { b.outline() } else { b.primary() })
+                    .h(rems(2.6))
+                    .px_4()
+                    .rounded(px(10.))
+                    .icon(icon(if busy { IconName::Square } else { IconName::Send }))
+                    .label(if busy { "Stop" } else { "Send" })
+                    .tooltip("Ctrl+Enter")
+                    .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
+            )
+    }
+
+    /// Under the URL: what it becomes, or which variables are missing.
+    fn url_hint(&self, cx: &App) -> Option<Div> {
+        if !self.req.url.contains("{{") {
+            return None;
+        }
+        let k = skin(cx);
+        let scope = state(cx).read(cx).scope(&self.req.id);
+        let missing = scope.missing(&self.req.url);
+        let line = h_flex().px_2().gap_1p5().text_xs().overflow_hidden().whitespace_nowrap();
+        Some(if missing.is_empty() {
+            line.text_color(k.muted)
+                .font_family(CODE_FONT)
+                .child(scope.resolve(&self.req.url))
+        } else {
+            line.text_color(k.warn)
+                .child(icon(IconName::TriangleAlert).xsmall())
+                .child(format!("No value for {}", missing.join(", ")))
+        })
+    }
+
+    fn section_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let cur = self.section;
+        h_flex()
+            .id("sections")
+            .gap_4()
+            .px_1()
+            .overflow_x_scroll()
+            .children(self.sections(cx).into_iter().map(|(s, label, n)| {
+                let active = s == cur;
+                h_flex()
+                    .id(label)
+                    .flex_none()
+                    .gap_1()
+                    .py_1p5()
+                    .border_b_2()
+                    .cursor_pointer()
+                    .text_sm()
+                    .map(|d| {
+                        if active {
+                            d.border_color(k.accent).font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            d.border_color(k.accent.opacity(0.))
+                                .text_color(k.muted)
+                                .hover(|d| d.text_color(k.text))
+                        }
+                    })
+                    .child(label)
+                    .when_some(n, |d, n| {
+                        if n == 0 {
+                            d.child(div().size(rems(0.38)).rounded_full().bg(k.accent))
+                        } else {
+                            d.child(div().text_xs().text_color(k.accent).child(n.to_string()))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.section = s;
+                        if s == Section::Logs {
+                            this.ensure_logs(w, cx);
+                        }
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    /// Watching starts only once someone looks at the logs.
+    fn ensure_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logs.is_some() {
+            return;
+        }
+        let v = cx.new(|cx| LogsView::new(self.req.logs.clone(), window, cx));
+        self._subs.push(cx.subscribe(&v, |this, _, e: &crate::logs_view::SourcesChanged, cx| {
+            this.req.logs = e.0.clone();
+            this.touched(cx);
+        }));
+        self.logs = Some(v);
+    }
+
+    fn body_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let this = cx.entity();
+        let bar = h_flex().gap_2().flex_wrap().child(segmented(
+            "body-kind",
+            BODY_KINDS.map(|(b, n)| (b, n.into())),
+            self.body_kind,
+            cx,
+            move |b, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.body_kind = b;
+                    let id = if b == BodyKind::GraphQl { "graphql" } else { lang_id(this.raw_lang) };
+                    this.raw.update(cx, |e, cx| e.set_highlighter(id, cx));
+                    this.pull(cx);
+                })
+            },
+        ));
+        let fill = |e: AnyElement| div().flex_1().min_h_0().w_full().child(e);
+        let code = |e: &Entity<EditorState>| Editor::new(e).h(relative(1.)).into_any_element();
+        let base = v_flex().size_full().gap_2();
+        match self.body_kind {
+            BodyKind::None => base.child(bar).child(empty(
+                IconName::PackageOpen,
+                "This request has no body",
+                cx,
+            )),
+            BodyKind::Raw => {
+                let this = cx.entity();
+                let lang = Button::new("lang")
+                    .ghost()
+                    .small()
+                    .label(self.raw_lang.label())
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut m, _, _| {
+                        for l in RawLang::ALL {
+                            let this = this.clone();
+                            m = m.item(PopupMenuItem::new(l.label()).on_click(move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.raw_lang = l;
+                                    this.raw.update(cx, |e, cx| e.set_highlighter(lang_id(l), cx));
+                                    this.pull(cx);
+                                })
+                            }));
+                        }
+                        m
+                    });
+                base.child(bar.child(lang).when(self.raw_lang == RawLang::Json, |d| {
+                    d.child(
+                        tool("format", IconName::WandSparkles, "Format JSON")
+                            .on_click(cx.listener(|this, _, w, cx| this.format_body(w, cx))),
+                    )
+                }))
+                .child(fill(code(&self.raw)))
+            }
+            BodyKind::Form => base.child(bar).child(scroll("form", self.form.clone())),
+            BodyKind::UrlEncoded => base.child(bar).child(scroll("url", self.urlencoded.clone())),
+            BodyKind::File => base.child(bar).child(
+                h_flex().gap_2().max_w(rems(36.)).child(Input::new(&self.file)).child(
+                    Button::new("choose").label("Choose file").on_click(cx.listener(
+                        |this, _, w, cx| {
+                            let f = this.file.clone();
+                            pick(PickWhat::Files, w, cx, move |p, w, cx| {
+                                if let Some(p) = p.first() {
+                                    let p = p.display().to_string();
+                                    f.update(cx, |f, cx| f.replace_all(p, w, cx));
+                                }
+                            })
+                        },
+                    )),
+                ),
+            ),
+            BodyKind::GraphQl => base.child(bar).child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .gap_2()
+                    .child(div().flex_1().h_full().child(code(&self.raw)))
+                    .child(
+                        v_flex()
+                            .w(relative(0.35))
+                            .h_full()
+                            .child(div().text_xs().text_color(k.muted).child("Variables"))
+                            .child(fill(code(&self.gql_vars))),
+                    ),
+            ),
+        }
+        .into_any_element()
+    }
+
+    fn scripts_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity();
+        let ed = if self.show_post { &self.post } else { &self.pre };
+        let snippets: &[(&str, &str)] = if self.show_post {
+            &[
+                ("Status is 200", "pm.test(\"Status is 200\", () => {\n  pm.response.to.have.status(200);\n});\n"),
+                ("Fast enough", "pm.test(\"Under 500 ms\", () => {\n  pm.expect(pm.response.responseTime).to.be.below(500);\n});\n"),
+                ("Check a JSON value", "pm.test(\"Has the right value\", () => {\n  const body = pm.response.json();\n  pm.expect(body.status).to.eql(\"OK\");\n});\n"),
+                ("Save a value for later", "pm.environment.set(\"token\", pm.response.json().token);\n"),
+            ]
+        } else {
+            &[
+                ("Set a variable", "pm.environment.set(\"requestId\", Date.now().toString());\n"),
+                ("Add a header", "pm.request.headers.upsert({ key: \"X-Request-Id\", value: \"{{$guid}}\" });\n"),
+                ("Sign the body (HMAC)", "const body = pm.request.body.raw;\nconst signature = CryptoJS.HmacSHA256(body, pm.environment.get(\"secret\")).toString();\npm.request.headers.upsert({ key: \"X-Signature\", value: signature });\n"),
+                ("Fetch a token first", "pm.sendRequest(pm.environment.get(\"url\") + \"/token\", (err, res) => {\n  pm.environment.set(\"token\", res.json().token);\n});\n"),
+            ]
+        };
+        let target = ed.clone();
+        let snippets = snippets.to_vec();
+        v_flex()
+            .size_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(segmented(
+                        "when",
+                        [(false, "Before sending".into()), (true, "After response".into())],
+                        self.show_post,
+                        cx,
+                        move |v, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.show_post = v;
+                                cx.notify();
+                            })
+                        },
+                    ))
+                    .child(
+                        Button::new("snippets")
+                            .ghost()
+                            .small()
+                            .icon(icon(IconName::Sparkles))
+                            .label("Snippets")
+                            .dropdown_menu(move |mut m, _, _| {
+                                for (name, code) in snippets.clone() {
+                                    let t = target.clone();
+                                    m = m.item(PopupMenuItem::new(name).on_click(move |_, w, cx| {
+                                        t.update(cx, |e, cx| {
+                                            let old = e.value().to_string();
+                                            let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+                                            e.replace_all(format!("{old}{gap}{code}"), w, cx);
+                                        })
+                                    }));
+                                }
+                                m
+                            }),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(Editor::new(ed).h(relative(1.))))
+            .into_any_element()
+    }
+
+    fn steps_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let this = cx.entity();
+        let n = self.steps.len();
+        let rows = self.steps.iter().enumerate().map(|(ix, s)| {
+            h_flex()
+                .gap_2()
+                .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
+                .child(
+                    div().flex_1().font_family(CODE_FONT).child(
+                        Input::new(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
+                    ),
+                )
+                .child(
+                    div().w(relative(0.36)).font_family(CODE_FONT).child(
+                        Input::new(&s.expect)
+                            .prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
+                    ),
+                )
+                .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.steps.remove(ix);
+                        this.pull(cx);
+                    },
+                )))
+        });
+        let (e1, e2) = (this.clone(), this.clone());
+        let t = &self.req.telnet;
+        v_flex()
+            .id("steps")
+            .size_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .children(rows)
+            .child(
+                h_flex().child(
+                    Button::new("add").ghost().small().icon(icon(IconName::Plus)).label("Add message").on_click(
+                        cx.listener(|this, _, w, cx| {
+                            let s = this.step(&TelnetStep::default(), w, cx);
+                            s.send.focus_handle(cx).focus(w, cx);
+                            this.steps.push(s);
+                            this.pull(cx);
+                        }),
+                    ),
+                ),
+            )
+            .child(
+                h_flex()
+                    .pt_3()
+                    .gap_6()
+                    .flex_wrap()
+                    .text_sm()
+                    .child(h_flex().gap_2().child("Line ending").child(segmented(
+                        "ending",
+                        LineEnding::ALL.map(|l| (l, l.label().into())),
+                        t.ending,
+                        cx,
+                        move |v, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.req.telnet.ending = v;
+                                this.touched(cx);
+                            })
+                        },
+                    )))
+                    .child(Switch::new("banner").checked(t.wait_banner).label("Read greeting first").on_click(
+                        move |v, _, cx| {
+                            e1.update(cx, |this, cx| {
+                                this.req.telnet.wait_banner = *v;
+                                this.touched(cx);
+                            })
+                        },
+                    ))
+                    .child(Switch::new("iac").checked(t.negotiate).label("Telnet negotiation").on_click(
+                        move |v, _, cx| {
+                            e2.update(cx, |this, cx| {
+                                this.req.telnet.negotiate = *v;
+                                this.touched(cx);
+                            })
+                        },
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child("Reply ends after")
+                            .child(div().w(rems(5.)).child(Input::new(&self.quiet).small()))
+                            .child("ms of silence"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(k.muted)
+                    .child("Use \\x02 or \\r\\n for control bytes. {{variables}} work here too."),
+            )
+            .into_any_element()
+    }
+
+    fn options_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let row = |label: &'static str, el: AnyElement| {
+            h_flex()
+                .gap_4()
+                .child(div().w(rems(10.)).text_sm().text_color(k.muted).child(label))
+                .child(el)
+        };
+        let choice = |id: &'static str, cur: Option<bool>, set: fn(&mut RequestOptions, Option<bool>)| {
+            let this = cx.entity();
+            segmented(
+                id,
+                [(None, "Default".into()), (Some(true), "On".into()), (Some(false), "Off".into())],
+                cur,
+                cx,
+                move |v, _, cx| {
+                    this.update(cx, |this, cx| {
+                        set(&mut this.req.options, v);
+                        this.touched(cx);
+                    })
+                },
+            )
+            .into_any_element()
+        };
+        let o = &self.req.options;
+        let this = cx.entity();
+        let timeout = h_flex()
+            .gap_2()
+            .text_sm()
+            .child(div().w(rems(6.)).child(Input::new(&self.timeout).small()))
+            .child("ms")
+            .into_any_element();
+        let base = v_flex().id("options").size_full().overflow_y_scroll().gap_3();
+        if self.req.protocol == Protocol::Telnet {
+            return base.child(row("Timeout", timeout)).into_any_element();
+        }
+        base.child(row("Check certificates", choice("tls", o.verify_tls, |o, v| o.verify_tls = v)))
+            .child(row("Follow redirects", choice("redir", o.follow_redirects, |o, v| o.follow_redirects = v)))
+            .child(row(
+                "HTTP version",
+                segmented(
+                    "http",
+                    [
+                        (HttpVersion::Auto, "Auto".into()),
+                        (HttpVersion::Http1, "1.1".into()),
+                        (HttpVersion::Http2, "2".into()),
+                    ],
+                    o.http_version,
+                    cx,
+                    move |v, _, cx| {
+                        this.update(cx, |this, cx| {
+                            this.req.options.http_version = v;
+                            this.touched(cx);
+                        })
+                    },
+                )
+                .into_any_element(),
+            ))
+            .child(row("Timeout", timeout))
+            .into_any_element()
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let st = state(cx);
+        let s = st.read(cx);
+        let path: Vec<String> = s
+            .collection_of(&self.req.id)
+            .and_then(|c| c.path_to(&self.req.id))
+            .map(|p| p.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default();
+        let saved = !path.is_empty();
+        let this = cx.entity();
+        h_flex()
+            .w_full()
+            .gap_1()
+            .text_sm()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(k.muted)
+                    .children(path.into_iter().flat_map(|p| {
+                        [
+                            div().flex_none().max_w(rems(11.)).truncate().child(p).into_any_element(),
+                            icon(IconName::ChevronRight).xsmall().into_any_element(),
+                        ]
+                    }))
+                    .child(
+                        div()
+                            .id("name")
+                            .cursor_pointer()
+                            .text_color(k.text)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(self.req.name.clone())
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let me = cx.entity();
+                                ask("Rename", &this.req.name.clone(), "Rename", w, cx, move |v, _, cx| {
+                                    me.update(cx, |this, cx| this.rename(v, cx))
+                                })
+                            })),
+                    ),
+            )
+            .when(self.req.protocol == Protocol::Http, |d| {
+                d.child(tool("code", IconName::Code, "Copy as code").dropdown_menu(move |m, _, _| {
+                    let item = |name: &'static str, f: fn(&http::Prepared) -> String| {
+                        let this = this.clone();
+                        PopupMenuItem::new(name).on_click(move |_, w, cx| {
+                            let j = this.read(cx).job(cx);
+                            let p = http::prepare(&j.request, j.inherited.auth.as_ref(), &j.scope);
+                            copy(f(&p), "Code", w, cx);
+                        })
+                    };
+                    m.item(item("Copy as cURL", codegen::curl))
+                        .item(item("Copy as C# HttpClient", codegen::csharp))
+                }))
+            })
+            .child(
+                Button::new("save")
+                    .ghost()
+                    .small()
+                    .icon(icon(IconName::Save))
+                    .label("Save")
+                    .tooltip("Ctrl+S")
+                    .disabled(saved && !self.dirty)
+                    .on_click(cx.listener(|this, _, w, cx| this.save(w, cx))),
+            )
+    }
+
+    pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        self.req.name = name.clone();
+        let id = self.req.id.clone();
+        // Deferred: the shell answers by refreshing every tab, this one included.
+        cx.defer(move |cx| {
+            let st = state(cx);
+            if st.read(cx).saved(&id).is_some() {
+                st.update(cx, |s, cx| s.rename(&id, name, cx));
+            }
+        });
+        self.touched(cx);
+    }
+}
+
+/// A table that scrolls inside the space it gets.
+pub fn scroll(id: &'static str, v: impl IntoElement) -> Stateful<Div> {
+    div().id(id).flex_1().min_h_0().w_full().overflow_y_scroll().child(v)
+}
+
+impl Render for RequestView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.sections(cx).iter().any(|s| s.0 == self.section) {
+            self.section = self.sections(cx)[0].0;
+        }
+        let content = match self.section {
+            Section::Params => scroll("params", self.params.clone()).into_any_element(),
+            Section::Headers => scroll("headers", self.headers.clone()).into_any_element(),
+            Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
+            Section::Body => self.body_section(cx),
+            Section::Scripts => self.scripts_section(cx),
+            Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Options => self.options_section(cx),
+            Section::Steps => self.steps_section(cx),
+            Section::Logs => match &self.logs {
+                Some(l) => l.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
+        };
+        let key = format!("{:?}", self.section);
+        let top = v_flex()
+            .size_full()
+            .px_4()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(self.header(cx))
+            .child(self.url_bar(cx))
+            .children(self.url_hint(cx))
+            .child(self.section_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(reveal(SharedString::from(key), v_flex().size_full().child(content), cx)),
+            );
+        let (id, m) = self.mood.clone();
+        let bottom = if m == Mood::Busy {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(mood(id, m, 6., cx))
+                .into_any_element()
+        } else {
+            self.response.clone().into_any_element()
+        };
+        let side = settings(cx).side_by_side;
+        let id = SharedString::from(format!("split-{}-{side}", self.req.id));
+        let group = if side { h_resizable(id) } else { v_resizable(id) };
+        div().size_full().child(
+            group
+                .child(resizable_panel().size_range(px(220.)..Pixels::MAX).child(top))
+                .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(bottom)),
+        )
+    }
+}

@@ -1,0 +1,728 @@
+//! Run a folder of requests in order, or put it under load and watch it live.
+
+use crate::kv::{PickWhat, pick};
+use crate::response_view::save_file;
+use crate::state::{Go, settings, state};
+use crate::ui::*;
+use api_er_core::runner::*;
+use api_er_core::vars::VarMap;
+use api_er_core::{Exchange, Id, Inherited, Request, transcript};
+use gpui_kit::component::chart::{AreaChart, BarChart};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::switch::Switch;
+use std::sync::{Arc, Mutex};
+
+struct Entry {
+    req: Request,
+    on: bool,
+}
+
+pub struct RunnerView {
+    folder: Option<Id>,
+    pub title: String,
+    items: Vec<Entry>,
+    load: bool,
+    // Functional
+    iterations: Entity<InputState>,
+    delay: Entity<InputState>,
+    parallel: Entity<InputState>,
+    stop_on_error: bool,
+    keep_vars: bool,
+    data: Vec<VarMap>,
+    data_name: Option<String>,
+    // Load
+    users: Entity<InputState>,
+    amount: Entity<InputState>,
+    by_time: bool,
+    ramp: Entity<InputState>,
+    think: Entity<InputState>,
+
+    cancel: Cancel,
+    running: bool,
+    results: Vec<(usize, Rc<Exchange>)>,
+    planned: usize,
+    failures_only: bool,
+    stats: Option<Arc<Mutex<LoadStats>>>,
+    _task: Option<Task<()>>,
+}
+
+fn num(e: &Entity<InputState>, cx: &App) -> u64 {
+    e.read(cx).value().trim().parse().unwrap_or(0)
+}
+
+impl RunnerView {
+    pub fn new(folder: Option<Id>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let st = state(cx);
+        let s = st.read(cx);
+        let folder = folder.or_else(|| s.collections.first().map(|c| c.root.id.clone()));
+        let (title, reqs) = match folder.as_ref().and_then(|f| s.collection_of(f).map(|c| (f, c))) {
+            Some((f, c)) if c.find(f).is_some() => {
+                let r = c.find(f).unwrap();
+                (r.name.clone(), vec![r.clone()])
+            }
+            Some((f, c)) => {
+                let name = c.clone().folder_mut(f).map(|f| f.name.clone()).unwrap_or_default();
+                (name, c.requests(Some(f)).into_iter().cloned().collect())
+            }
+            None => ("Runner".into(), vec![]),
+        };
+        Self {
+            folder,
+            title,
+            items: reqs.into_iter().map(|req| Entry { req, on: true }).collect(),
+            load: false,
+            iterations: input("1", "1", window, cx),
+            delay: input("0", "0", window, cx),
+            parallel: input("1", "1", window, cx),
+            stop_on_error: false,
+            keep_vars: true,
+            data: vec![],
+            data_name: None,
+            users: input("10", "10", window, cx),
+            amount: input("30", "30", window, cx),
+            by_time: true,
+            ramp: input("0", "0", window, cx),
+            think: input("0", "0", window, cx),
+            cancel: Cancel::default(),
+            running: false,
+            results: vec![],
+            planned: 0,
+            failures_only: false,
+            stats: None,
+            _task: None,
+        }
+    }
+
+    fn plan(&self, cx: &App) -> Plan {
+        let st = state(cx);
+        let s = st.read(cx);
+        // Take the saved version, so edits made since the tab opened are used.
+        let items = self
+            .items
+            .iter()
+            .filter(|e| e.on)
+            .map(|e| {
+                let r = s.saved(&e.req.id).unwrap_or(&e.req).clone();
+                let inh: Inherited =
+                    s.collection_of(&r.id).map(|c| c.inherited(&r.id)).unwrap_or_default();
+                (r, inh)
+            })
+            .collect();
+        let id = self.folder.clone().unwrap_or_default();
+        Plan { items, scope: s.scope(&id), defaults: s.settings.http() }
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            self.cancel.cancel();
+            return;
+        }
+        let plan = self.plan(cx);
+        if plan.items.is_empty() {
+            return toast_err("Tick at least one request to run", window, cx);
+        }
+        if self.load {
+            // Load on someone's live server is worth one extra click.
+            let hosts = plan
+                .items
+                .iter()
+                .map(|(r, _)| plan.scope.resolve(&r.url))
+                .filter_map(|u| u.split("://").last()?.split(['/', '?']).next().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>();
+            let local = |h: &String| ["localhost", "127.0.0.1", "[::1]"].iter().any(|l| h.starts_with(l));
+            if !hosts.iter().all(local) {
+                let this = cx.entity();
+                let users = num(&self.users, cx).max(1);
+                let list = hosts.into_iter().collect::<Vec<_>>().join(", ");
+                return confirm(
+                    format!("Send load to {list}?"),
+                    "Real traffic goes out. Only test servers you are allowed to.",
+                    "Start",
+                    window,
+                    cx,
+                    move |_, cx| {
+                        let plan = plan.clone();
+                        this.update(cx, |this, cx| this.start_load(plan, users as usize, cx))
+                    },
+                );
+            }
+            let users = num(&self.users, cx).max(1) as usize;
+            self.start_load(plan, users, cx);
+        } else {
+            self.start_functional(plan, cx);
+        }
+    }
+
+    fn start_functional(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        let spec = FunctionalSpec {
+            iterations: num(&self.iterations, cx).max(1) as usize,
+            delay_ms: num(&self.delay, cx),
+            stop_on_error: self.stop_on_error,
+            parallel: num(&self.parallel, cx).max(1) as usize,
+            data: self.data.clone(),
+        };
+        self.results.clear();
+        self.planned = plan.items.len() * spec.iterations;
+        self.running = true;
+        self.cancel = Cancel::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let before = plan.scope.clone();
+        let sequential = spec.parallel == 1;
+        let run = RT.spawn(functional(plan, spec, self.cancel.clone(), move |i, x| {
+            let _ = tx.send((i, x));
+        }));
+        self._task = Some(cx.spawn(async move |this, cx| {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(x) = rx.try_recv() {
+                    batch.push(x);
+                }
+                let _ = this.update(cx, |this, cx| {
+                    for (i, x) in batch {
+                        let x = Rc::new(x);
+                        state(cx).update(cx, |s, cx| s.record(x.clone(), None, cx));
+                        this.results.push((i, x));
+                    }
+                    cx.notify();
+                });
+            }
+            let after = run.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.running = false;
+                if let (true, true, Some(after), Some(f)) = (this.keep_vars, sequential, after, &this.folder) {
+                    let f = f.clone();
+                    state(cx).update(cx, |s, cx| s.apply_scope(&f, &before, &after, cx));
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn start_load(&mut self, plan: Plan, users: usize, cx: &mut Context<Self>) {
+        let n = num(&self.amount, cx).max(1);
+        let spec = LoadSpec {
+            users: users.min(5000),
+            load: if self.by_time { Load::Seconds(n) } else { Load::Requests(n as usize) },
+            ramp_s: num(&self.ramp, cx),
+            think_ms: num(&self.think, cx),
+        };
+        let stats = Arc::new(Mutex::new(LoadStats::default()));
+        self.stats = Some(stats.clone());
+        self.running = true;
+        self.cancel = Cancel::default();
+        let run = RT.spawn(api_er_core::runner::load(plan, spec, self.cancel.clone(), stats));
+        self._task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let done = run.is_finished();
+                let alive = this.update(cx, |this, cx| {
+                    this.running = !done;
+                    cx.notify();
+                });
+                if done || alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn pick_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        pick(PickWhat::Files, window, cx, move |p, w, cx| {
+            let Some(p) = p.first() else { return };
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let rows = std::fs::read(p).map_err(Into::into).and_then(|b| read_data(&name, &b));
+            match rows {
+                Ok(rows) => this.update(cx, |this, cx| {
+                    let n = rows.len().max(1).to_string();
+                    this.iterations.update(cx, |i, cx| i.set_value(n, w, cx));
+                    this.data = rows;
+                    this.data_name = Some(name);
+                    cx.notify();
+                }),
+                Err(e) => toast_err(format!("{name}: {e:#}"), w, cx),
+            }
+        });
+    }
+
+    fn setup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let this = cx.entity();
+        let field = |label: &'static str, e: &Entity<InputState>| {
+            v_flex()
+                .gap_1()
+                .flex_1()
+                .child(div().text_xs().text_color(k.muted).child(label))
+                .child(Input::new(e).small())
+        };
+        let toggle = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Self, bool)| {
+            let this = cx.entity();
+            Switch::new(id).small().checked(on).label(label).on_click(move |v, _, cx| {
+                this.update(cx, |this, cx| {
+                    set(this, *v);
+                    cx.notify();
+                })
+            })
+        };
+        let pair = || h_flex().gap_2();
+        let form = if self.load {
+            let t = this.clone();
+            v_flex()
+                .gap_3()
+                .child(pair().child(field("Users at once", &self.users)).child(field("Ramp-up (s)", &self.ramp)))
+                .child(segmented(
+                    "until",
+                    [(true, "Seconds".into()), (false, "Requests".into())],
+                    self.by_time,
+                    cx,
+                    move |v, _, cx| {
+                        t.update(cx, |t, cx| {
+                            t.by_time = v;
+                            cx.notify();
+                        })
+                    },
+                ))
+                .child(
+                    pair()
+                        .child(field(if self.by_time { "Run for (s)" } else { "Total requests" }, &self.amount))
+                        .child(field("Pause between (ms)", &self.think)),
+                )
+                .child(div().text_xs().text_color(k.muted).child("1 user sends one after another."))
+        } else {
+            v_flex()
+                .gap_3()
+                .child(pair().child(field("Rounds", &self.iterations)).child(field("Delay (ms)", &self.delay)))
+                .child(pair().child(field("At the same time", &self.parallel)).child(
+                    v_flex().flex_1().gap_1().child(div().text_xs().text_color(k.muted).child("Data file")).child(
+                        Button::new("data")
+                            .outline()
+                            .small()
+                            .label(match &self.data_name {
+                                Some(n) => format!("{n} ({})", self.data.len()),
+                                None => "CSV or JSON".into(),
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| this.pick_data(w, cx))),
+                    ),
+                ))
+                .child(toggle("stop", "Stop at the first failure", self.stop_on_error, |t, v| t.stop_on_error = v))
+                .child(toggle("keep", "Keep changed variables", self.keep_vars, |t, v| t.keep_vars = v))
+        };
+        let t = this.clone();
+        v_flex()
+            .w(rems(19.))
+            .flex_none()
+            .h_full()
+            .gap_4()
+            .p_4()
+            .border_r_1()
+            .border_color(k.border)
+            .when(settings(cx).tools.load || self.load, |d| {
+                d.child(h_flex().child(segmented(
+                    "mode",
+                    [(false, "Check".into()), (true, "Load test".into())],
+                    self.load,
+                    cx,
+                    move |v, _, cx| {
+                        t.update(cx, |t, cx| {
+                            if !t.running {
+                                t.load = v;
+                                cx.notify();
+                            }
+                        })
+                    },
+                )))
+            })
+            .child(form)
+            .child(
+                Button::new("go")
+                    .map(|b| if self.running { b.danger() } else { b.primary() })
+                    .icon(icon(if self.running { IconName::Square } else { IconName::Play }))
+                    .label(if self.running { "Stop" } else { "Start" })
+                    .on_click(cx.listener(|this, _, w, cx| this.start(w, cx))),
+            )
+            .child(
+                v_flex().id("list").flex_1().min_h_0().overflow_y_scroll().children(
+                    self.items.iter().enumerate().map(|(i, e)| {
+                        h_flex()
+                            .gap_2()
+                            .py_1()
+                            .text_sm()
+                            .when(!e.on, |d| d.opacity(0.5))
+                            .child(Checkbox::new(i).small().checked(e.on).on_click(cx.listener(
+                                move |this, v: &bool, _, cx| {
+                                    this.items[i].on = *v;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(badge(e.req.badge(), cx))
+                            .child(div().flex_1().min_w_0().truncate().child(e.req.name.clone()))
+                    }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn functional_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        if self.results.is_empty() && !self.running {
+            return empty(IconName::ListChecks, "Each request shows up here as a dot", cx).into_any_element();
+        }
+        let good = self.results.iter().filter(|r| r.1.ok()).count();
+        let bad = self.results.len() - good;
+        let total: f64 = self.results.iter().map(|r| r.1.timing.total_ms).sum();
+        let avg = total / self.results.len().max(1) as f64;
+        let tests = self.results.iter().flat_map(|r| &r.1.tests);
+        let (tp, tn) = tests.fold((0, 0), |(p, n), t| (p + t.passed as usize, n + 1));
+        let this = cx.entity();
+        let rows: Rc<Vec<(usize, Rc<Exchange>)>> =
+            Rc::new(self.results.iter().filter(|r| !self.failures_only || !r.1.ok()).cloned().collect());
+        v_flex()
+            .size_full()
+            .gap_4()
+            .p_4()
+            .child(
+                h_flex()
+                    .gap_8()
+                    .flex_wrap()
+                    .child(tile(good.to_string(), "passed", k.good, cx))
+                    .child(tile(bad.to_string(), "failed", if bad > 0 { k.bad } else { k.text }, cx))
+                    .when(tn > 0, |d| d.child(tile(format!("{tp}/{tn}"), "tests", k.text, cx)))
+                    .child(tile(ms(avg), "average", k.text, cx))
+                    .child(div().flex_1())
+                    .when(!self.running, |d| {
+                        d.child(tool("report", IconName::ArrowDownToLine, "Save report (CSV)").on_click(
+                            cx.listener(|this, _, w, cx| this.save_csv(w, cx)),
+                        ))
+                    })
+                    .child(segmented(
+                        "show",
+                        [(false, "All".into()), (true, "Failed".into())],
+                        self.failures_only,
+                        cx,
+                        move |v, _, cx| {
+                            this.update(cx, |t, cx| {
+                                t.failures_only = v;
+                                cx.notify();
+                            })
+                        },
+                    )),
+            )
+            // One dot per request, filling up as the run goes.
+            .child(
+                h_flex().id("dots").flex_wrap().gap_1().max_h(rems(6.)).overflow_y_scroll().children(
+                    (0..self.planned.min(1500)).map(|i| {
+                        let c = match self.results.get(i) {
+                            Some(r) if r.1.ok() => k.good,
+                            Some(_) => k.bad,
+                            None => k.raised,
+                        };
+                        div().size(rems(0.62)).rounded(px(3.)).bg(c)
+                    }),
+                ),
+            )
+            .child(
+                uniform_list("results", rows.len(), move |range, _, cx| {
+                    let k = skin(cx);
+                    range
+                        .filter_map(|i| {
+                            let (iter, x) = rows.get(i)?.clone();
+                            let c = if x.ok() { k.good } else { k.bad };
+                            let why = x
+                                .error
+                                .clone()
+                                .or_else(|| x.tests.iter().find(|t| !t.passed).map(|t| t.name.clone()))
+                                .unwrap_or_default();
+                            let x2 = x.clone();
+                            Some(
+                                h_flex()
+                                    .id(i)
+                                    .w_full()
+                                    .h(rems(2.1))
+                                    .gap_3()
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(k.raised))
+                                    .child(icon(if x.ok() { IconName::Check } else { IconName::X }).small().text_color(c))
+                                    .child(div().w(rems(1.8)).text_color(k.muted).child((iter + 1).to_string()))
+                                    .child(badge(&x.sent.method, cx))
+                                    .child(div().flex_none().max_w(rems(18.)).truncate().child(x.name.clone()))
+                                    .child(div().flex_1().min_w_0().truncate().text_color(k.bad).child(why))
+                                    .child(div().text_color(k.muted).child(if x.status() > 0 {
+                                        x.status().to_string()
+                                    } else {
+                                        String::new()
+                                    }))
+                                    .child(div().w(rems(5.)).text_right().child(ms(x.timing.total_ms)))
+                                    .on_click(move |_, w, cx| show_log(x2.clone(), w, cx)),
+                            )
+                        })
+                        .collect()
+                })
+                .flex_1(),
+            )
+            .into_any_element()
+    }
+
+    fn save_csv(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let mut out = String::from("round,name,method,url,status,ms,ok,error\r\n");
+        for (i, x) in &self.results {
+            out += &format!(
+                "{},{},{},{},{},{:.1},{},{}\r\n",
+                i + 1,
+                q(&x.name),
+                x.sent.method,
+                q(&x.sent.url),
+                x.status(),
+                x.timing.total_ms,
+                x.ok(),
+                q(x.error.as_deref().unwrap_or(""))
+            );
+        }
+        save_file("run.csv", out.into_bytes(), window, cx);
+    }
+
+    fn load_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let Some(stats) = &self.stats else {
+            return empty(IconName::Gauge, "Start to see speed, errors and spread live", cx).into_any_element();
+        };
+        let s = stats.lock().unwrap().clone();
+        let muted = |t: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t);
+        // The second in progress is incomplete, so leave it out until the end.
+        let full = if s.done || s.ticks.len() < 2 { s.ticks.len() } else { s.ticks.len() - 1 };
+        let ticks: Vec<Tick> = s.ticks[..full].to_vec();
+        let gap = (ticks.len() / 8).max(1);
+        let chart = |d: AnyElement| div().h(rems(11.)).w_full().child(d);
+        let (blue, orange) = (k.hues[0], k.hues[1]);
+        let legend = |c: Hsla, t: &'static str| {
+            h_flex()
+                .gap_1p5()
+                .text_xs()
+                .text_color(k.muted)
+                .child(div().w(rems(0.8)).h(px(3.)).rounded_full().bg(c))
+                .child(t)
+        };
+        let throughput = AreaChart::new(ticks.clone())
+            .id("rps")
+            .x(|t: &Tick| SharedString::from(format!("{}s", t.second + 1)))
+            .y(|t: &Tick| t.latency.count() as f64)
+            .name("Requests")
+            .stroke(blue)
+            .fill(blue.opacity(0.18))
+            .y_axis(true)
+            .appear(false)
+            .tick_margin(gap)
+            .tooltip_value(|_, _, v| format!("{v:.0}/s").into());
+        let latency = AreaChart::new(ticks.clone())
+            .id("latency")
+            .x(|t: &Tick| SharedString::from(format!("{}s", t.second + 1)))
+            .y(|t: &Tick| t.latency.percentile(50.))
+            .name("Median")
+            .stroke(blue)
+            .fill(blue.opacity(0.))
+            .y(|t: &Tick| t.latency.percentile(95.))
+            .name("Slowest 5%")
+            .stroke(orange)
+            .fill(orange.opacity(0.))
+            .y_axis(true)
+            .appear(false)
+            .tick_margin(gap)
+            .y_tick_format(|v| format!("{v:.0}"))
+            .tooltip_value(|_, _, v| ms(v).into());
+        let spread = BarChart::new(s.total.bars(24))
+            .id("spread")
+            .band(|b: &(f64, u64)| SharedString::from(format!("{:.0}", b.0)))
+            .value(|b: &(f64, u64)| b.1 as f64)
+            .name("Requests")
+            .fill(move |_, _, _, _| blue)
+            .appear(false)
+            .tick_margin(4)
+            .tooltip_title(|b| format!("from {}", ms(b.0)).into());
+        let total = s.total.count().max(1) as f32;
+        v_flex()
+            .id("load")
+            .size_full()
+            .overflow_y_scroll()
+            .gap_6()
+            .p_4()
+            .child(
+                h_flex()
+                    .gap_8()
+                    .flex_wrap()
+                    .child(tile(format!("{:.0}", s.rps()), "requests / s", k.accent, cx))
+                    .child(tile(ms(s.total.percentile(50.)), "median", k.text, cx))
+                    .child(tile(ms(s.total.percentile(95.)), "p95", k.text, cx))
+                    .child(tile(ms(s.total.percentile(99.)), "p99", k.text, cx))
+                    .child(tile(
+                        format!("{:.1}%", s.error_rate() * 100.),
+                        "errors",
+                        if s.errors > 0 { k.bad } else { k.good },
+                        cx,
+                    ))
+                    .child(tile(s.total.count().to_string(), "sent", k.text, cx))
+                    .child(tile(format!("{:.0} s", s.elapsed_s), "elapsed", k.text, cx)),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_start()
+                    .child(
+                        v_flex().flex_1().min_w_0().gap_2().child(muted("Requests per second")).child(chart(
+                            throughput.into_any_element(),
+                        )),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .child(muted("Response time, ms"))
+                                    .child(legend(blue, "Median"))
+                                    .child(legend(orange, "Slowest 5%")),
+                            )
+                            .child(chart(latency.into_any_element())),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(muted("How response times spread, ms"))
+                            .child(chart(spread.into_any_element())),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_3()
+                            .child(muted("Answers"))
+                            .child(h_flex().h(rems(0.9)).gap(px(2.)).children(s.statuses.iter().map(|(c, n)| {
+                                div().h_full().w(relative(*n as f32 / total)).min_w(px(3.)).rounded(px(3.)).bg(k.status(*c))
+                            })))
+                            .child(h_flex().gap_4().flex_wrap().children(s.statuses.iter().map(|(c, n)| {
+                                h_flex()
+                                    .gap_1p5()
+                                    .text_sm()
+                                    .child(div().size(rems(0.55)).rounded_full().bg(k.status(*c)))
+                                    .child(if *c == 0 { "No answer".into() } else { c.to_string() })
+                                    .child(div().text_color(k.muted).child(n.to_string()))
+                            })))
+                            .children(s.failures.iter().take(5).map(|(why, n)| {
+                                h_flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(div().text_color(k.bad).child(format!("{n}×")))
+                                    .child(div().flex_1().min_w_0().child(why.clone()))
+                            })),
+                    ),
+            )
+            .child(per_request(&s, cx))
+            .into_any_element()
+    }
+}
+
+fn per_request(s: &LoadStats, cx: &App) -> Div {
+    let k = skin(cx);
+    let cell = |t: String| div().w(rems(5.5)).flex_none().text_right().child(t);
+    let row = || h_flex().gap_2().px_2().py_1p5().text_sm().border_b_1().border_color(k.border.opacity(0.5));
+    v_flex()
+        .child(
+            row()
+                .text_color(k.muted)
+                .child(div().flex_1().child("Request"))
+                .children(["Sent", "Average", "Median", "p95", "Max", "Errors"].map(|h| cell(h.into()))),
+        )
+        .children(s.per_request.iter().map(|(name, h, errors)| {
+            row()
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                .child(cell(h.count().to_string()))
+                .child(cell(ms(h.mean())))
+                .child(cell(ms(h.percentile(50.))))
+                .child(cell(ms(h.percentile(95.))))
+                .child(cell(ms(h.max)))
+                .child(cell(errors.to_string()).when(*errors > 0, |d| d.text_color(k.bad)))
+        }))
+}
+
+/// A number worth reading from across the room.
+fn tile(value: String, label: &'static str, color: Hsla, cx: &App) -> Div {
+    v_flex()
+        .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(color).child(value))
+        .child(div().text_xs().text_color(skin(cx).muted).child(label))
+}
+
+/// The full log of one exchange in a dialog, ready to copy.
+pub fn show_log(x: Rc<Exchange>, window: &mut Window, cx: &mut App) {
+    let text = transcript::full(&x, settings(cx).redact_logs);
+    let ed = editor(&text, "text", window, cx);
+    let st = state(cx);
+    window.open_dialog(cx, move |d, _, cx| {
+        let (text, id, st) = (text.clone(), x.request_id.clone(), st.clone());
+        let saved = st.read(cx).saved(&id).cloned();
+        d.title(x.name.clone()).w(px(820.)).child(
+            v_flex()
+                .gap_3()
+                .child(div().h(rems(28.)).child(Editor::new(&ed).readonly(true).h(relative(1.))))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .when_some(saved, |d, r| {
+                            let st = st.clone();
+                            d.child(Button::new("open").label("Open request").on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let r = Box::new(r.clone());
+                                st.update(cx, |s, cx| s.go(Go::Request(r), cx));
+                            }))
+                        })
+                        .child(
+                            Button::new("copy")
+                                .primary()
+                                .icon(icon(IconName::Copy))
+                                .label("Copy log")
+                                .on_click(move |_, w, cx| copy(text.clone(), "Full log", w, cx)),
+                        ),
+                ),
+        )
+    });
+}
+
+impl Drop for RunnerView {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Render for RunnerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.items.is_empty() {
+            return empty(IconName::ListChecks, "This folder has no requests to run", cx).into_any_element();
+        }
+        h_flex()
+            .size_full()
+            .items_stretch()
+            .child(self.setup(cx))
+            .child(
+                div().flex_1().min_w_0().h_full().child(if self.load {
+                    self.load_results(cx)
+                } else {
+                    self.functional_results(cx)
+                }),
+            )
+            .into_any_element()
+    }
+}

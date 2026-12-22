@@ -1,0 +1,56 @@
+{
+  "info": {
+    "name": "Hello, api-er",
+    "description": "A few friendly requests to try. They go to httpbin.org, a public service that answers with what it was sent.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [{ "key": "host", "value": "https://httpbin.org" }],
+  "item": [
+    {
+      "name": "Say hello",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status is 200\", () => {",
+              "    pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"It heard us\", () => {",
+              "    pm.expect(pm.response.json().args.greeting).to.eql(\"hello\");",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": { "method": "GET", "url": "{{host}}/get?greeting=hello" }
+    },
+    {
+      "name": "Create an order",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": { "type": "text/javascript", "exec": ["pm.variables.set(\"orderId\", pm.variables.replaceIn(\"{{$guid}}\"));"] }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "url": "{{host}}/post",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"id\": \"{{orderId}}\",\n  \"item\": \"Kopi\",\n  \"quantity\": 2\n}",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "When things go wrong",
+      "item": [
+        { "name": "Not found", "request": { "method": "GET", "url": "{{host}}/status/404" } },
+        { "name": "Slow answer", "request": { "method": "GET", "url": "{{host}}/delay/2" } }
+      ]
+    }
+  ]
+}

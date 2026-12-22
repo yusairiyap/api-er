@@ -1,0 +1,1261 @@
+//! The window: title bar, rail, sidebar, panes of tabs, console and status bar.
+
+use crate::console::Console;
+use crate::details::{EnvView, FolderView};
+use crate::jump::{Closed, Jump, flip_look};
+use crate::logs_view::{LogsView, SourcesChanged};
+use crate::mood::{Mood, mood, wordmark};
+use crate::request_view::{DraftChanged, RequestView};
+use crate::runner_view::RunnerView;
+use crate::settings_view::{SettingsView, edit, set_mode};
+use crate::sidebar::{DragItem, Side, Sidebar};
+use crate::state::{Go, settings, state};
+use crate::transfer;
+use crate::ui::*;
+use crate::wizard::{Finished, Wizard};
+use api_er_core::store::{Mode, PaneState, Session, TabState};
+use api_er_core::{Id, Request};
+use gpui_kit::component::{TitleBar, h_resizable, resizable_panel, v_resizable};
+
+actions!(
+    api_er,
+    [
+        Send, Save, NewTab, NewTelnet, CloseTab, ReopenTab, NextTab, PreviousTab, SplitRight, SplitDown,
+        JumpTo, ToggleSidebar, ToggleConsole, OpenSettings, ImportFiles, ZoomIn, ZoomOut, ZoomReset, FlipLook,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    // Bound a second time inside inputs, which claim some of these for text editing.
+    for ctx in ["Shell", "Shell > Input"] {
+        let c = Some(ctx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-enter", Send, c),
+            KeyBinding::new("ctrl-s", Save, c),
+            KeyBinding::new("ctrl-t", NewTab, c),
+            KeyBinding::new("ctrl-w", CloseTab, c),
+            KeyBinding::new("ctrl-shift-t", ReopenTab, c),
+            KeyBinding::new("ctrl-tab", NextTab, c),
+            KeyBinding::new("ctrl-shift-tab", PreviousTab, c),
+            KeyBinding::new("ctrl-\\", SplitRight, c),
+            KeyBinding::new("ctrl-k", JumpTo, c),
+            KeyBinding::new("ctrl-b", ToggleSidebar, c),
+            KeyBinding::new("ctrl-`", ToggleConsole, c),
+            KeyBinding::new("ctrl-,", OpenSettings, c),
+            KeyBinding::new("ctrl-o", ImportFiles, c),
+            KeyBinding::new("ctrl-=", ZoomIn, c),
+            KeyBinding::new("ctrl-+", ZoomIn, c),
+            KeyBinding::new("ctrl--", ZoomOut, c),
+            KeyBinding::new("ctrl-0", ZoomReset, c),
+            KeyBinding::new("ctrl-shift-l", FlipLook, c),
+        ]);
+    }
+}
+
+const MAX_PANES: usize = 4;
+
+#[derive(Clone)]
+enum Content {
+    Request(Entity<RequestView>),
+    Folder(Entity<FolderView>),
+    Env(Entity<EnvView>),
+    Runner(Entity<RunnerView>),
+    Logs(Entity<LogsView>),
+    Settings(Entity<SettingsView>),
+}
+
+struct Tab {
+    id: usize,
+    content: Content,
+    pinned: bool,
+    _subs: Vec<Subscription>,
+}
+
+struct Pane {
+    id: usize,
+    column: usize,
+    tabs: Vec<Tab>,
+    active: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Zone {
+    Middle,
+    Right,
+    Down,
+}
+
+/// A tab in the air.
+#[derive(Clone)]
+struct DragTab {
+    id: usize,
+    name: SharedString,
+}
+
+impl Render for DragTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.))
+            .bg(k.accent)
+            .text_color(k.on_accent)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
+
+pub struct Shell {
+    focus: FocusHandle,
+    sidebar: Entity<Sidebar>,
+    console: Option<Entity<Console>>,
+    wizard: Option<Entity<Wizard>>,
+    jump: Option<(Entity<Jump>, Subscription)>,
+    panes: Vec<Pane>,
+    /// Index of the pane that last had attention.
+    at: usize,
+    next_id: usize,
+    closed: Vec<TabState>,
+    autosave: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let st = state(cx);
+        let session: Session = st.read(cx).store.load("session");
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let _subs = vec![
+            cx.subscribe_in(&st, window, |this, _, g: &Go, w, cx| this.handle(g.clone(), w, cx)),
+            cx.observe(&st, |this, _, cx| {
+                this.changed(cx);
+                cx.notify();
+            }),
+            // Closing the focused tab must not switch the shortcuts off.
+            cx.on_focus_lost(window, |this, w, cx| this.focus.focus(w, cx)),
+            cx.observe_window_appearance(window, |_, _, cx| {
+                let s = settings(cx).clone();
+                crate::theme::apply(&s, cx);
+            }),
+            cx.on_app_quit(|this, cx| {
+                this.save_session(cx);
+                async {}
+            }),
+        ];
+        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let mut s = Self {
+            focus,
+            sidebar,
+            console: None,
+            wizard: None,
+            jump: None,
+            panes: vec![],
+            at: 0,
+            next_id: 0,
+            closed: vec![],
+            autosave: None,
+            _subs,
+        };
+        if !settings(cx).onboarded {
+            s.open_wizard(window, cx);
+        }
+        for p in session.panes {
+            s.add_pane(s.panes.len(), p.column);
+            let ix = s.panes.len() - 1;
+            for t in p.tabs {
+                // A clean tab shows the saved request, even if it changed on disk.
+                let saved = state(cx).read(cx).saved(&t.request.id).cloned();
+                let r = saved.filter(|_| !t.dirty).unwrap_or(t.request);
+                let tab = s.request_tab(r, t.dirty, t.pinned, window, cx);
+                s.panes[ix].tabs.push(tab);
+            }
+            let n = s.panes[ix].tabs.len();
+            s.panes[ix].active = p.active.min(n.saturating_sub(1));
+        }
+        if s.panes.is_empty() {
+            s.add_pane(0, 0);
+        }
+        s.tidy(cx);
+        s
+    }
+
+    fn open_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let w = cx.new(Wizard::new);
+        cx.subscribe_in(&w, window, |this, _, _: &Finished, window, cx| {
+            this.wizard = None;
+            this.focus.focus(window, cx);
+            // Leave them looking at something they can send.
+            if this.panes.iter().all(|p| p.tabs.is_empty()) {
+                let first =
+                    state(cx).read(cx).collections.first().and_then(|c| c.requests(None).first().map(|r| (*r).clone()));
+                if let Some(r) = first {
+                    this.open_request(r, window, cx);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.wizard = Some(w);
+        cx.notify();
+    }
+
+    // ---- tabs and panes -------------------------------------------------------
+
+    fn fresh(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn add_pane(&mut self, at: usize, column: usize) {
+        let id = self.fresh();
+        self.panes.insert(at, Pane { id, column, tabs: vec![], active: 0 });
+    }
+
+    fn request_tab(
+        &mut self,
+        r: Request,
+        dirty: bool,
+        pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
+        let v = cx.new(|cx| RequestView::new(r, dirty, window, cx));
+        let _subs = vec![cx.subscribe(&v, |this, _, _: &DraftChanged, cx| {
+            this.changed(cx);
+            cx.notify();
+        })];
+        Tab { id: self.fresh(), content: Content::Request(v), pinned, _subs }
+    }
+
+    /// Show a tab that already exists, else build it.
+    fn show(
+        &mut self,
+        same: impl Fn(&Content, &App) -> bool,
+        make: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Option<Tab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Prefer the pane in use, then any other.
+        let mut order: Vec<usize> = (0..self.panes.len()).collect();
+        order.sort_by_key(|i| *i != self.at);
+        let found = order
+            .into_iter()
+            .find_map(|p| self.panes[p].tabs.iter().position(|t| same(&t.content, cx)).map(|t| (p, t)));
+        if let Some((p, t)) = found {
+            self.at = p;
+            self.panes[p].active = t;
+        } else if let Some(tab) = make(self, window, cx) {
+            let p = &mut self.panes[self.at];
+            let ix = if p.tabs.is_empty() { 0 } else { (p.active + 1).min(p.tabs.len()) };
+            p.tabs.insert(ix, tab);
+            p.active = ix;
+            // Pinned tabs live in front.
+            p.tidy();
+        }
+        self.changed(cx);
+        cx.notify();
+    }
+
+    fn open_request(&mut self, r: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let id = r.id.clone();
+        self.show(
+            |c, cx| matches!(c, Content::Request(v) if v.read(cx).req.id == id),
+            |this, w, cx| {
+                let dirty = state(cx).read(cx).saved(&r.id).is_none() && !r.url.is_empty();
+                Some(this.request_tab(r, dirty, false, w, cx))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn plain(&mut self, content: Content, subs: Vec<Subscription>) -> Option<Tab> {
+        Some(Tab { id: self.fresh(), content, pinned: false, _subs: subs })
+    }
+
+    fn handle(&mut self, g: Go, window: &mut Window, cx: &mut Context<Self>) {
+        match g {
+            Go::Request(r) => self.open_request(*r, window, cx),
+            Go::Example(request, example) => {
+                let Some(r) = state(cx).read(cx).saved(&request).cloned() else { return };
+                self.open_request(r, window, cx);
+                if let Some(Content::Request(v)) = self.active() {
+                    v.update(cx, |v, cx| v.show_example(&example, cx));
+                }
+            }
+            Go::Folder(id) => self.show(
+                |c, cx| matches!(c, Content::Folder(v) if v.read(cx).id == id),
+                |this, w, cx| {
+                    // `new` can fail, so test on a scratch clone of the id first.
+                    state(cx).read(cx).collection_of(&id)?;
+                    let v = cx.new(|cx| FolderView::new(id.clone(), w, cx).expect("folder exists"));
+                    this.plain(Content::Folder(v), vec![])
+                },
+                window,
+                cx,
+            ),
+            Go::Environment(id) => self.open_env(Some(id), window, cx),
+            Go::Globals => self.open_env(None, window, cx),
+            Go::Runner(folder) => self.show(
+                // Each folder run is its own tab, so results can be compared.
+                |_, _| false,
+                |this, w, cx| {
+                    let v = cx.new(|cx| RunnerView::new(folder, w, cx));
+                    this.plain(Content::Runner(v), vec![])
+                },
+                window,
+                cx,
+            ),
+            Go::Logs => self.show(
+                |c, _| matches!(c, Content::Logs(_)),
+                |this, w, cx| {
+                    let sources = state(cx).read(cx).logs.clone();
+                    let v = cx.new(|cx| LogsView::new(sources, w, cx));
+                    let sub = cx.subscribe(&v, |_, _, e: &SourcesChanged, cx| {
+                        let list = e.0.clone();
+                        state(cx).update(cx, |s, cx| s.save_logs(list, cx));
+                    });
+                    this.plain(Content::Logs(v), vec![sub])
+                },
+                window,
+                cx,
+            ),
+            Go::Settings => self.show(
+                |c, _| matches!(c, Content::Settings(_)),
+                |this, w, cx| {
+                    let v = cx.new(|cx| SettingsView::new(w, cx));
+                    this.plain(Content::Settings(v), vec![])
+                },
+                window,
+                cx,
+            ),
+            Go::Import => transfer::import(window, cx),
+            Go::Export => transfer::export(window, cx),
+            Go::Wizard => self.open_wizard(window, cx),
+            Go::Refresh => {
+                for t in self.panes.iter().flat_map(|p| &p.tabs) {
+                    if let Content::Request(v) = &t.content {
+                        // The request that sent this may still be mid-update.
+                        let v = v.clone();
+                        cx.defer(move |cx| v.update(cx, |v, cx| v.refresh_saved(cx)));
+                    }
+                }
+                cx.notify();
+            }
+            Go::Error(m) => toast_err(m, window, cx),
+        }
+    }
+
+    fn open_env(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(
+            |c, cx| matches!(c, Content::Env(v) if v.read(cx).id == id),
+            |this, w, cx| {
+                let v = cx.new(|cx| EnvView::new(id.clone(), w, cx));
+                this.plain(Content::Env(v), vec![])
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn active(&self) -> Option<&Content> {
+        let p = self.panes.get(self.at)?;
+        p.tabs.get(p.active).map(|t| &t.content)
+    }
+
+    fn find_tab(&self, id: usize) -> Option<(usize, usize)> {
+        self.panes
+            .iter()
+            .enumerate()
+            .find_map(|(p, pane)| pane.tabs.iter().position(|t| t.id == id).map(|t| (p, t)))
+    }
+
+    fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, t)) = self.find_tab(id) else { return };
+        if let Content::Request(v) = &self.panes[p].tabs[t].content {
+            let v = v.read(cx);
+            if v.dirty && !v.req.url.is_empty() {
+                let this = cx.entity();
+                return confirm(
+                    format!("Close {} without saving?", v.req.name),
+                    "Ctrl+Shift+T brings it back while the app is open.",
+                    "Close",
+                    window,
+                    cx,
+                    move |_, cx| this.update(cx, |this, cx| this.drop_tab(id, cx)),
+                );
+            }
+        }
+        self.drop_tab(id, cx);
+    }
+
+    fn drop_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some((p, t)) = self.find_tab(id) else { return };
+        let tab = self.panes[p].tabs.remove(t);
+        match &tab.content {
+            Content::Request(v) => {
+                let v = v.read(cx);
+                self.closed.push(TabState { request: v.req.clone(), pinned: tab.pinned, dirty: v.dirty });
+            }
+            // These save a moment after typing; do it now instead.
+            Content::Folder(v) => v.update(cx, |v, cx| v.flush(cx)),
+            Content::Env(v) => v.update(cx, |v, cx| v.flush(cx)),
+            _ => {}
+        }
+        let pane = &mut self.panes[p];
+        if t < pane.active || pane.active >= pane.tabs.len() {
+            pane.active = pane.active.saturating_sub(1);
+        }
+        self.tidy(cx);
+        self.changed(cx);
+        cx.notify();
+    }
+
+    fn close_many(&mut self, ids: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        for id in ids {
+            self.close(id, window, cx);
+        }
+    }
+
+    /// Remove empty panes, keep one, renumber columns.
+    fn tidy(&mut self, _: &mut Context<Self>) {
+        let here = self.panes.get(self.at).map(|p| p.id);
+        if self.panes.iter().any(|p| !p.tabs.is_empty()) {
+            self.panes.retain(|p| !p.tabs.is_empty());
+        } else {
+            self.panes.truncate(1);
+        }
+        self.panes.sort_by_key(|p| p.column);
+        let mut columns: Vec<usize> = self.panes.iter().map(|p| p.column).collect();
+        columns.dedup();
+        for p in &mut self.panes {
+            p.column = columns.iter().position(|c| *c == p.column).unwrap_or(0);
+            p.tidy();
+        }
+        self.at = self.panes.iter().position(|p| Some(p.id) == here).unwrap_or(0);
+    }
+
+    /// Drop a tab on `pane`, before the tab `before`, or into a new split.
+    fn place(
+        &mut self,
+        id: usize,
+        pane: usize,
+        before: Option<usize>,
+        pin: Option<bool>,
+        zone: Zone,
+        cx: &mut Context<Self>,
+    ) {
+        if before == Some(id) {
+            return;
+        }
+        let Some((p, t)) = self.find_tab(id) else { return };
+        let Some(target) = self.panes.iter().position(|x| x.id == pane) else { return };
+        // Splitting a pane off its only tab would change nothing.
+        if zone != Zone::Middle && (self.panes.len() >= MAX_PANES || (p == target && self.panes[p].tabs.len() == 1)) {
+            return;
+        }
+        let mut tab = self.panes[p].tabs.remove(t);
+        if let Some(v) = pin {
+            tab.pinned = v;
+        }
+        let from = &mut self.panes[p];
+        if t < from.active || from.active >= from.tabs.len() {
+            from.active = from.active.saturating_sub(1);
+        }
+        let target = match zone {
+            Zone::Middle => target,
+            Zone::Down => {
+                let c = self.panes[target].column;
+                self.add_pane(target + 1, c);
+                target + 1
+            }
+            Zone::Right => {
+                let c = self.panes[target].column;
+                self.panes.iter_mut().filter(|p| p.column > c).for_each(|p| p.column += 1);
+                let at = self.panes.iter().rposition(|p| p.column == c).unwrap_or(target) + 1;
+                self.add_pane(at, c + 1);
+                at
+            }
+        };
+        let to = &mut self.panes[target];
+        let ix = before.and_then(|b| to.tabs.iter().position(|t| t.id == b)).unwrap_or(to.tabs.len());
+        to.tabs.insert(ix, tab);
+        to.active = ix;
+        self.at = target;
+        self.tidy(cx);
+        self.changed(cx);
+        cx.notify();
+    }
+
+    /// Put a second copy of the current request beside it.
+    fn split(&mut self, zone: Zone, window: &mut Window, cx: &mut Context<Self>) {
+        if !settings(cx).tools.panes || self.panes.len() >= MAX_PANES {
+            return;
+        }
+        let pane = &self.panes[self.at];
+        let Some(tab) = pane.tabs.get(pane.active) else { return };
+        let (pane_id, mut id) = (pane.id, tab.id);
+        if pane.tabs.len() == 1 {
+            // Nothing else to move over, so start a blank one there.
+            let t = self.request_tab(Request::default(), false, false, window, cx);
+            id = t.id;
+            self.panes[self.at].tabs.push(t);
+        }
+        self.place(id, pane_id, None, Some(false), zone, cx);
+    }
+
+    fn cycle(&mut self, by: isize, cx: &mut Context<Self>) {
+        let p = &mut self.panes[self.at];
+        if !p.tabs.is_empty() {
+            p.active = (p.active as isize + by).rem_euclid(p.tabs.len() as isize) as usize;
+            self.changed(cx);
+            cx.notify();
+        }
+    }
+
+    // ---- session ---------------------------------------------------------------
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let current = match self.active() {
+            Some(Content::Request(v)) => Some(v.read(cx).req.id.clone()),
+            Some(Content::Folder(v)) => Some(v.read(cx).id.clone()),
+            _ => None,
+        };
+        self.sidebar.update(cx, |s, cx| {
+            if s.current != current {
+                s.current = current;
+                cx.notify();
+            }
+        });
+        if self.autosave.is_none() {
+            self.autosave = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.autosave = None;
+                    this.save_session(cx);
+                });
+            }));
+        }
+    }
+
+    fn save_session(&self, cx: &App) {
+        let panes = self
+            .panes
+            .iter()
+            .map(|p| {
+                let mut active = 0;
+                let mut tabs = vec![];
+                for (i, t) in p.tabs.iter().enumerate() {
+                    if let Content::Request(v) = &t.content {
+                        if i == p.active {
+                            active = tabs.len();
+                        }
+                        let v = v.read(cx);
+                        tabs.push(TabState { request: v.req.clone(), pinned: t.pinned, dirty: v.dirty });
+                    }
+                }
+                PaneState { tabs, active, column: p.column }
+            })
+            .filter(|p| !p.tabs.is_empty())
+            .collect();
+        let st = state(cx);
+        let s = st.read(cx);
+        let session = Session { panes, expanded: s.expanded.iter().cloned().collect() };
+        if let Err(e) = s.store.save("session", &session) {
+            eprintln!("api-er: cannot save the session: {e:#}");
+        }
+    }
+
+    // ---- drawing ---------------------------------------------------------------
+
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let k = skin(cx);
+        let st = state(cx);
+        let s = st.read(cx);
+        // The wordmark reacts to whatever the focused tab is doing.
+        let (key, m) = match self.active() {
+            Some(Content::Request(v)) => v.read(cx).mood.clone(),
+            _ => ("idle".into(), Mood::Idle),
+        };
+        let envs: Vec<(Id, String)> = s.environments.iter().map(|e| (e.id.clone(), e.name.clone())).collect();
+        let active = s.active_env().map(|e| (e.id.clone(), e.name.clone()));
+        let label = active.as_ref().map_or("No environment".to_owned(), |e| e.1.clone());
+        let on = active.map(|e| e.0);
+        TitleBar::new().bg(k.bg).child(
+            h_flex()
+                .w_full()
+                .pl_1()
+                .pr_2()
+                .gap_3()
+                .child(wordmark(1.25, m, key, cx))
+                .child(div().flex_1())
+                .child(
+                    h_flex()
+                        .id("jump")
+                        .occlude()
+                        .w(rems(22.))
+                        .h(rems(1.8))
+                        .px_3()
+                        .gap_2()
+                        .rounded(px(9.))
+                        .bg(k.surface)
+                        .text_sm()
+                        .text_color(k.muted)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(k.raised))
+                        .child(icon(IconName::Search).xsmall())
+                        .child(div().flex_1().child("Jump to anything"))
+                        .child(div().text_xs().child("Ctrl K"))
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_jump(w, cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    div().occlude().child(
+                        Button::new("env")
+                            .ghost()
+                            .small()
+                            .icon(icon(IconName::Layers).text_color(if on.is_some() { k.good } else { k.muted }))
+                            .label(label)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut m, _, _| {
+                                let none = on.is_none();
+                                m = m.item(
+                                    PopupMenuItem::new("No environment")
+                                        .checked(none)
+                                        .on_click(|_, _, cx| edit(cx, |s| s.active_env = None)),
+                                );
+                                for (id, name) in envs.clone() {
+                                    let checked = on.as_ref() == Some(&id);
+                                    m = m.item(PopupMenuItem::new(name).checked(checked).on_click(
+                                        move |_, _, cx| {
+                                            let id = Some(id.clone());
+                                            edit(cx, |s| s.active_env = id)
+                                        },
+                                    ));
+                                }
+                                let edit_id = on.clone();
+                                m.separator().item(
+                                    PopupMenuItem::new(if none { "New environment" } else { "Edit variables" })
+                                        .on_click(move |_, w, cx| match edit_id.clone() {
+                                            Some(id) => {
+                                                state(cx).update(cx, |s, cx| s.go(Go::Environment(id), cx))
+                                            }
+                                            None => crate::sidebar::new_environment(w, cx),
+                                        }),
+                                )
+                            }),
+                    ),
+                )
+                .child(
+                    div().occlude().child(
+                        tool("look", if k.dark { IconName::Sun } else { IconName::Moon }, "Light or dark")
+                            .on_click(|_, _, cx| flip_look(cx)),
+                    ),
+                ),
+        )
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> Div {
+        let k = skin(cx);
+        let s = settings(cx).clone();
+        let side = self.sidebar.read(cx).side;
+        let button = |id: &'static str, i: IconName, on: bool| {
+            v_flex()
+                .id(id)
+                .w(rems(3.9))
+                .py_1p5()
+                .gap_1()
+                .items_center()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .text_size(rems(0.66))
+                .map(|d| {
+                    if on {
+                        d.bg(k.accent.opacity(0.16)).text_color(k.text)
+                    } else {
+                        d.text_color(k.muted).hover(|d| d.bg(k.surface).text_color(k.text))
+                    }
+                })
+                .child(icon(i).size(rems(1.15)).text_color(if on { k.accent } else { k.muted }))
+                .child(id)
+        };
+        let pick = |id: &'static str, i: IconName, to: Side| {
+            button(id, i, s.sidebar_open && side == to).on_click(cx.listener(move |this, _, _, cx| {
+                let open = settings(cx).sidebar_open;
+                let same = this.sidebar.read(cx).side == to;
+                this.sidebar.update(cx, |s, cx| {
+                    s.side = to;
+                    cx.notify();
+                });
+                edit(cx, |s| s.sidebar_open = !(open && same));
+                cx.notify();
+            }))
+        };
+        let go = |id: &'static str, i: IconName, on: bool, g: Go| {
+            button(id, i, on)
+                .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(g.clone(), cx)))
+        };
+        let here = self.active();
+        v_flex()
+            .h_full()
+            .pt(px(3.))
+            .gap_1()
+            .child(pick("Requests", IconName::Library, Side::Collections))
+            .child(pick("Variables", IconName::Layers, Side::Environments))
+            .when(s.tools.history, |d| d.child(pick("History", IconName::Clock, Side::History)))
+            .when(s.tools.runner, |d| {
+                let on = matches!(here, Some(Content::Runner(_)));
+                d.child(go("Runner", IconName::ListChecks, on, Go::Runner(None)))
+            })
+            .when(s.tools.logs, |d| {
+                let on = matches!(here, Some(Content::Logs(_)));
+                d.child(go("Logs", IconName::ScrollText, on, Go::Logs))
+            })
+            .child(div().flex_1())
+            .child(go("Settings", IconName::Settings, matches!(here, Some(Content::Settings(_))), Go::Settings))
+    }
+
+    fn tab(&self, pane: &Pane, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let t = &pane.tabs[ix];
+        let (id, pane_id, pinned) = (t.id, pane.id, t.pinned);
+        let active = ix == pane.active;
+        let (name, dirty, lead): (String, bool, AnyElement) = match &t.content {
+            Content::Request(v) => {
+                let v = v.read(cx);
+                let lead = if v.is_sending() {
+                    div().w(rems(2.3)).child(mood(v.mood.0.clone(), v.mood.1, 1.2, cx)).into_any_element()
+                } else {
+                    badge(v.req.badge(), cx).into_any_element()
+                };
+                (v.req.name.clone(), v.dirty, lead)
+            }
+            other => {
+                let (name, i) = match other {
+                    Content::Folder(v) => (v.read(cx).title(cx), IconName::Folder),
+                    Content::Env(v) => (v.read(cx).title(cx), IconName::Layers),
+                    Content::Runner(v) => (v.read(cx).title.clone(), IconName::ListChecks),
+                    Content::Logs(_) => ("Logs".into(), IconName::ScrollText),
+                    _ => ("Settings".into(), IconName::Settings),
+                };
+                let tint = if active { k.accent } else { k.muted };
+                (name, false, icon(i).small().text_color(tint).into_any_element())
+            }
+        };
+        let name = SharedString::from(name);
+        let group = SharedString::from(format!("tab-{id}"));
+        let this = cx.entity();
+        let drag = DragTab { id, name: name.clone() };
+        let close = Button::new(("close", id))
+            .ghost()
+            .xsmall()
+            .icon(icon(IconName::X))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.close(id, w, cx)
+            }));
+        let end = div()
+            .relative()
+            .flex_none()
+            .size(rems(1.25))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group_hover(group.clone(), |d| d.invisible())
+                    .map(|d| match (dirty, pinned) {
+                        (true, _) => d.child(div().size(rems(0.5)).rounded_full().bg(k.accent)),
+                        (_, true) => d.child(icon(IconName::Pin).xsmall().text_color(k.muted)),
+                        _ => d,
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .invisible()
+                    .group_hover(group.clone(), |d| d.visible())
+                    .child(close),
+            );
+        h_flex()
+            .id(("tab", id))
+            .group(group)
+            .flex_none()
+            .max_w(rems(15.))
+            .h(rems(2.))
+            .pl_2p5()
+            .pr_1()
+            .gap_1p5()
+            .rounded(px(9.))
+            .text_sm()
+            .cursor_pointer()
+            .map(|d| {
+                if active {
+                    d.bg(k.raised).text_color(k.text).font_weight(FontWeight::MEDIUM)
+                } else {
+                    d.text_color(k.muted).hover(|d| d.bg(k.raised.opacity(0.6)).text_color(k.text))
+                }
+            })
+            .child(lead)
+            .child(div().min_w_0().truncate().child(name))
+            .child(end)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some((p, t)) = this.find_tab(id) {
+                    this.at = p;
+                    this.panes[p].active = t;
+                    this.changed(cx);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, w, cx| this.close(id, w, cx)),
+            )
+            .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+            .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.3)))
+            .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
+                this.place(d.id, pane_id, Some(id), Some(pinned), Zone::Middle, cx)
+            }))
+            .context_menu(move |m, _, cx| {
+                let act = |label: &'static str, i: IconName, f: fn(&mut Self, usize, usize, &mut Window, &mut Context<Self>)| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label)
+                        .icon(icon(i))
+                        .on_click(move |_, w, cx| this.update(cx, |this, cx| f(this, id, pane_id, w, cx)))
+                };
+                let m = m.item(act(
+                    if pinned { "Unpin" } else { "Pin" },
+                    if pinned { IconName::PinOff } else { IconName::Pin },
+                    |this, id, _, _, cx| {
+                        if let Some((p, t)) = this.find_tab(id) {
+                            this.panes[p].tabs[t].pinned ^= true;
+                            this.panes[p].tidy();
+                            this.changed(cx);
+                            cx.notify();
+                        }
+                    },
+                ));
+                let m = m.item(act("Duplicate", IconName::Copy, |this, id, _, w, cx| {
+                    let Some((p, t)) = this.find_tab(id) else { return };
+                    if let Content::Request(v) = &this.panes[p].tabs[t].content {
+                        let r = v.read(cx).req.duplicate();
+                        this.open_request(r, w, cx);
+                    }
+                }));
+                let m = if settings(cx).tools.panes {
+                    m.item(act("Split right", IconName::Columns2, |this, id, pane, _, cx| {
+                        this.place(id, pane, None, None, Zone::Right, cx)
+                    }))
+                    .item(act("Split down", IconName::Rows2, |this, id, pane, _, cx| {
+                        this.place(id, pane, None, None, Zone::Down, cx)
+                    }))
+                } else {
+                    m
+                };
+                m.separator()
+                    .item(act("Close", IconName::X, |this, id, _, w, cx| this.close(id, w, cx)))
+                    .item(act("Close others", IconName::ListX, |this, id, _, w, cx| {
+                        let Some((p, _)) = this.find_tab(id) else { return };
+                        let ids =
+                            this.panes[p].tabs.iter().filter(|t| t.id != id && !t.pinned).map(|t| t.id).collect();
+                        this.close_many(ids, w, cx)
+                    }))
+            })
+            .into_any_element()
+    }
+
+    fn strip(&self, pane: &Pane, pinned: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let k = skin(cx);
+        let pane_id = pane.id;
+        let tabs: Vec<_> =
+            (0..pane.tabs.len()).filter(|i| pane.tabs[*i].pinned == pinned).map(|i| self.tab(pane, i, cx)).collect();
+        h_flex()
+            .id(if pinned { "pinned" } else { "tabs" })
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            // Pinned tabs wrap, so all of them stay in sight.
+            .map(|d| if pinned { d.flex_wrap() } else { d.overflow_x_scroll() })
+            .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.08)))
+            .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
+                this.place(d.id, pane_id, None, Some(pinned), Zone::Middle, cx)
+            }))
+            .children(tabs)
+    }
+
+    fn pane(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let pane = &self.panes[ix];
+        let pane_id = pane.id;
+        let tools = settings(cx).tools;
+        let content: AnyElement = match pane.tabs.get(pane.active) {
+            None => self.welcome(cx),
+            Some(t) => {
+                let el = match t.content.clone() {
+                    Content::Request(v) => div().size_full().child(v),
+                    Content::Folder(v) => div().size_full().child(v),
+                    Content::Env(v) => div().size_full().child(v),
+                    Content::Runner(v) => div().size_full().child(v),
+                    Content::Logs(v) => div().size_full().p_3().child(v),
+                    Content::Settings(v) => div().size_full().child(v),
+                };
+                reveal(("content", t.id), el, cx)
+            }
+        };
+        // Only while something is in the air; otherwise clicks go straight through.
+        let zones = cx.has_active_drag().then(|| {
+            let zone = |z: Zone, id: &'static str, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .absolute()
+                    .rounded(px(10.))
+                    .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.22)))
+                    .drag_over::<DragItem>(move |d, _, _, _| d.bg(k.accent.opacity(0.22)))
+                    .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
+                        this.place(d.id, pane_id, None, None, z, cx)
+                    }))
+                    .on_drop(cx.listener(move |this, d: &DragItem, w, cx| {
+                        let Some(r) = state(cx).read(cx).saved(&d.id).cloned() else { return };
+                        this.at = this.panes.iter().position(|p| p.id == pane_id).unwrap_or(0);
+                        this.open_request(r, w, cx);
+                        let p = &this.panes[this.at];
+                        if let (true, Some(t)) = (z != Zone::Middle, p.tabs.get(p.active)) {
+                            this.place(t.id, pane_id, None, None, z, cx);
+                        }
+                    }))
+            };
+            let (r, b) = if tools.panes { (relative(0.3), relative(0.3)) } else { (relative(0.), relative(0.)) };
+            div()
+                .absolute()
+                .inset_0()
+                .child(zone(Zone::Middle, "middle", cx).top_0().left_0().right(r).bottom(b))
+                .when(tools.panes, |d| {
+                    d.child(zone(Zone::Right, "right", cx).top_0().right_0().bottom_0().w(relative(0.3)))
+                        .child(zone(Zone::Down, "down", cx).left_0().bottom_0().right(r).h(relative(0.3)))
+                })
+        });
+        let many = self.panes.len() > 1;
+        let has_pins = pane.tabs.iter().any(|t| t.pinned);
+        let telnet = tools.telnet;
+        v_flex()
+            .id(("pane", pane_id))
+            .size_full()
+            .rounded(px(12.))
+            .bg(k.surface)
+            .border_1()
+            .border_color(if many && ix == self.at { k.accent.opacity(0.6) } else { k.surface })
+            .overflow_hidden()
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if let Some(i) = this.panes.iter().position(|p| p.id == pane_id)
+                    && i != this.at
+                {
+                    this.at = i;
+                    this.changed(cx);
+                    cx.notify();
+                }
+            }))
+            .when(has_pins, |d| {
+                d.child(h_flex().px_2().pt_1p5().child(self.strip(pane, true, cx)))
+            })
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .pt_1p5()
+                    .pb_1()
+                    .gap_1()
+                    .child(self.strip(pane, false, cx))
+                    .child(if telnet {
+                        let this = cx.entity();
+                        Button::new("new")
+                            .ghost()
+                            .small()
+                            .icon(icon(IconName::Plus))
+                            .dropdown_menu(move |m, _, _| {
+                                let (a, b) = (this.clone(), this.clone());
+                                m.item(PopupMenuItem::new("HTTP request").icon(icon(IconName::Globe)).on_click(
+                                    move |_, w, cx| {
+                                        a.update(cx, |t, cx| t.open_request(Request::default(), w, cx))
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Telnet").icon(icon(IconName::Plug)).on_click(
+                                    move |_, w, cx| b.update(cx, |t, cx| t.open_request(Request::telnet(), w, cx)),
+                                ))
+                            })
+                            .into_any_element()
+                    } else {
+                        tool("new", IconName::Plus, "New request, Ctrl+T")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx)))
+                            .into_any_element()
+                    })
+                    .when(tools.panes && self.panes.len() < MAX_PANES, |d| {
+                        d.child(tool("split", IconName::Columns2, "Split right, Ctrl+\\").on_click(cx.listener(
+                            move |this, _, w, cx| {
+                                this.at = this.panes.iter().position(|p| p.id == pane_id).unwrap_or(0);
+                                this.split(Zone::Right, w, cx)
+                            },
+                        )))
+                    }),
+            )
+            .child(div().relative().flex_1().min_h_0().child(content).children(zones))
+            .into_any_element()
+    }
+
+    /// An empty pane: the wordmark and the two ways to begin.
+    fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let hint = |keys: &'static str, what: &'static str| {
+            h_flex()
+                .gap_3()
+                .text_sm()
+                .child(div().w(rems(5.5)).text_right().text_color(k.muted).child(keys))
+                .child(what)
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .child(wordmark(2.6, Mood::Happy, "welcome", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("start")
+                            .primary()
+                            .icon(icon(IconName::Plus))
+                            .label("New request")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_request(Request::default(), w, cx))),
+                    )
+                    .child(
+                        Button::new("import")
+                            .icon(icon(IconName::Download))
+                            .label("Import")
+                            .on_click(|_, w, cx| transfer::import(w, cx)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(hint("Ctrl Enter", "Send"))
+                    .child(hint("Ctrl K", "Jump to anything"))
+                    .child(hint("Ctrl S", "Save")),
+            )
+            .into_any_element()
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let k = skin(cx);
+        let s = settings(cx).clone();
+        let sent = state(cx).read(cx).console.len();
+        h_flex()
+            .flex_none()
+            .h(rems(2.1))
+            .px_2()
+            .gap_2()
+            .text_sm()
+            .text_color(k.muted)
+            .child(
+                tool("side", IconName::PanelLeft, "Sidebar, Ctrl+B")
+                    .on_click(|_, _, cx| edit(cx, |s| s.sidebar_open ^= true)),
+            )
+            .when(s.tools.console, |d| {
+                d.child(
+                    Button::new("console")
+                        .ghost()
+                        .small()
+                        .icon(icon(IconName::SquareTerminal))
+                        .label(if sent > 0 { format!("Console {sent}") } else { "Console".into() })
+                        .selected(self.console.is_some())
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_console(w, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .when((s.scale - 1.).abs() > 0.01, |d| {
+                d.child(
+                    Button::new("zoom")
+                        .ghost()
+                        .small()
+                        .label(format!("{:.0}%", s.scale * 100.))
+                        .tooltip("Back to 100%")
+                        .on_click(|_, _, cx| edit(cx, |s| s.scale = 1.)),
+                )
+            })
+            .child(segmented(
+                "mode",
+                [(Mode::Simple, "Simple".into()), (Mode::Power, "Power".into())],
+                s.mode,
+                cx,
+                |m, _, cx| set_mode(m, cx),
+            ))
+    }
+
+    fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.console = match self.console.take() {
+            Some(_) => None,
+            None => Some(cx.new(|cx| Console::new(window, cx))),
+        };
+        cx.notify();
+    }
+
+    fn toggle_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.jump.take().is_none() {
+            let j = cx.new(|cx| Jump::new(window, cx));
+            let sub = cx.subscribe_in(&j, window, |this, _, _: &Closed, w, cx| {
+                if this.jump.take().is_some() {
+                    this.focus.focus(w, cx);
+                    cx.notify();
+                }
+            });
+            self.jump = Some((j, sub));
+        }
+        cx.notify();
+    }
+
+    fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
+        edit(cx, |s| s.scale = if by == 0. { 1. } else { ((s.scale + by) * 20.).round().clamp(16., 32.) / 20. });
+    }
+}
+
+impl Pane {
+    /// Pinned tabs first, keeping their order and the active tab.
+    fn tidy(&mut self) {
+        let here = self.tabs.get(self.active).map(|t| t.id);
+        self.tabs.sort_by_key(|t| !t.pinned);
+        self.active = self.tabs.iter().position(|t| Some(t.id) == here).unwrap_or(0);
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let s = settings(cx).clone();
+        if !s.tools.console {
+            self.console = None;
+        }
+        let base = v_flex().size_full().bg(k.bg).text_color(k.text).font_family(crate::theme::UI_FONT);
+        if let Some(w) = &self.wizard {
+            return base.child(TitleBar::new().bg(k.bg)).child(div().flex_1().min_h_0().child(w.clone())).into_any_element();
+        }
+        let columns = self.panes.iter().map(|p| p.column).max().unwrap_or(0) + 1;
+        // Ids carry the layout, so sizes start even whenever it changes.
+        let layout = self.panes.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join("-");
+        let mut body = h_resizable(SharedString::from(format!("columns-{layout}")));
+        for c in 0..columns {
+            let mut col = v_resizable(SharedString::from(format!("rows-{layout}-{c}")));
+            for ix in (0..self.panes.len()).filter(|i| self.panes[*i].column == c) {
+                col = col.child(
+                    resizable_panel()
+                        .size_range(px(180.)..Pixels::MAX)
+                        .child(div().size_full().p(px(3.)).child(self.pane(ix, cx))),
+                );
+            }
+            body = body.child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(col));
+        }
+        let work = v_resizable("work").child(resizable_panel().child(body)).when_some(
+            self.console.clone(),
+            |d, c| {
+                d.child(
+                    resizable_panel()
+                        .size(px(260.))
+                        .size_range(px(120.)..px(900.))
+                        .child(div().size_full().p(px(3.)).child(c)),
+                )
+            },
+        );
+        let main = h_resizable("main")
+            .when(s.sidebar_open, |d| {
+                d.child(
+                    resizable_panel()
+                        .size(px(280. * s.scale))
+                        .size_range(px(180.)..px(640.))
+                        .child(div().size_full().p(px(3.)).child(self.sidebar.clone())),
+                )
+            })
+            .child(resizable_panel().child(work));
+        base.key_context("Shell")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Send, w, cx| {
+                if let Some(Content::Request(v)) = this.active().cloned() {
+                    v.update(cx, |v, cx| v.send(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Save, w, cx| {
+                if let Some(Content::Request(v)) = this.active().cloned() {
+                    v.update(cx, |v, cx| v.save(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, w, cx| this.open_request(Request::default(), w, cx)))
+            .on_action(cx.listener(|this, _: &NewTelnet, w, cx| this.open_request(Request::telnet(), w, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                let p = &this.panes[this.at];
+                if let Some(id) = p.tabs.get(p.active).map(|t| t.id) {
+                    this.close(id, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenTab, w, cx| {
+                if let Some(t) = this.closed.pop() {
+                    let id = t.request.id.clone();
+                    this.show(
+                        |c, cx| matches!(c, Content::Request(v) if v.read(cx).req.id == id),
+                        |this, w, cx| Some(this.request_tab(t.request, t.dirty, t.pinned, w, cx)),
+                        w,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle(-1, cx)))
+            .on_action(cx.listener(|this, _: &SplitRight, w, cx| this.split(Zone::Right, w, cx)))
+            .on_action(cx.listener(|this, _: &SplitDown, w, cx| this.split(Zone::Down, w, cx)))
+            .on_action(cx.listener(|this, _: &JumpTo, w, cx| this.toggle_jump(w, cx)))
+            .on_action(|_: &ToggleSidebar, _, cx| edit(cx, |s| s.sidebar_open ^= true))
+            .on_action(cx.listener(|this, _: &ToggleConsole, w, cx| {
+                if settings(cx).tools.console {
+                    this.toggle_console(w, cx)
+                }
+            }))
+            .on_action(|_: &OpenSettings, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Settings, cx)))
+            .on_action(|_: &ImportFiles, w, cx| transfer::import(w, cx))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(0.05, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-0.05, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(0., cx)))
+            .on_action(|_: &FlipLook, _, cx| flip_look(cx))
+            .on_drop(|f: &ExternalPaths, w, cx| transfer::import_files(f.paths().to_vec(), w, cx))
+            .child(self.title_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .px_1()
+                    .gap_1()
+                    .child(self.rail(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(main)),
+            )
+            .child(self.status_bar(cx))
+            .relative()
+            .when_some(self.jump.as_ref().map(|j| j.0.clone()), |d, j| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .pt(rems(5.))
+                        .bg(black().opacity(if k.dark { 0.35 } else { 0.18 }))
+                        .child(j),
+                )
+            })
+            .into_any_element()
+    }
+}

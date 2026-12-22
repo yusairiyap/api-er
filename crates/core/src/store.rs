@@ -143,6 +143,9 @@ pub struct TabState {
 pub struct PaneState {
     pub tabs: Vec<TabState>,
     pub active: usize,
+    /// Panes with the same column are stacked.
+    #[serde(default)]
+    pub column: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
