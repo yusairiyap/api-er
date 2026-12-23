@@ -21,6 +21,8 @@ mod runner_view;
 mod save_dialog;
 mod settings_view;
 mod shell;
+#[cfg(all(test, windows))]
+mod shots;
 mod sidebar;
 mod soft;
 mod state;

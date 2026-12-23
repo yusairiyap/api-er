@@ -6,11 +6,13 @@
 //! ```
 
 use crate::http::HttpDefaults;
+use crate::vault::Vault;
 use crate::*;
 use anyhow::{Context as _, Result};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -297,6 +299,7 @@ pub struct RunLine {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    vault: Arc<Vault>,
 }
 
 /// Ids become file names, so anything unusual (from an imported file) is replaced.
@@ -328,7 +331,25 @@ impl Store {
             std::fs::create_dir_all(dir.join(d))
                 .with_context(|| format!("Cannot create {}", dir.display()))?;
         }
-        Ok(Self { dir })
+        let s = Self { dir, vault: Arc::default() };
+        if cfg!(windows) {
+            s.lock_trash();
+        }
+        Ok(s)
+    }
+
+    /// How many secrets were sealed by another Windows account and cannot be read here.
+    pub fn shut_secrets(&self) -> usize {
+        self.vault.shut()
+    }
+
+    /// What was thrown away before secrets were sealed still has them as text.
+    fn lock_trash(&self) {
+        for f in std::fs::read_dir(self.dir.join("trash")).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|x| x == "json") {
+                self.read::<serde_json::Value>(&f.path());
+            }
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -337,11 +358,11 @@ impl Store {
 
     /// Load `<name>.json`. A damaged file is set aside as `.bad`, never overwritten.
     pub fn load<T: DeserializeOwned + Default>(&self, name: &str) -> T {
-        read(&self.dir.join(format!("{name}.json"))).unwrap_or_default()
+        self.read(&self.dir.join(format!("{name}.json"))).unwrap_or_default()
     }
 
     pub fn save<T: Serialize>(&self, name: &str, v: &T) -> Result<()> {
-        write(&self.dir.join(format!("{name}.json")), v)
+        self.write(&self.dir.join(format!("{name}.json")), v)
     }
 
     pub fn collections(&self) -> Vec<Collection> {
@@ -360,16 +381,16 @@ impl Store {
         let dir = std::fs::read_dir(self.dir.join(sub)).into_iter().flatten().flatten();
         dir.map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .filter_map(|p| read(&p))
+            .filter_map(|p| self.read(&p))
             .collect()
     }
 
     pub fn save_collection(&self, c: &Collection) -> Result<()> {
-        write(&self.dir.join("collections").join(format!("{}.json", safe(&c.root.id))), c)
+        self.write(&self.dir.join("collections").join(format!("{}.json", safe(&c.root.id))), c)
     }
 
     pub fn save_environment(&self, e: &Environment) -> Result<()> {
-        write(&self.dir.join("environments").join(format!("{}.json", safe(&e.id))), e)
+        self.write(&self.dir.join("environments").join(format!("{}.json", safe(&e.id))), e)
     }
 
     /// Deleted items move to `trash/` so a wrong click can be undone by hand.
@@ -380,27 +401,40 @@ impl Store {
         std::fs::rename(self.dir.join(sub).join(&name), bin.join(format!("{sub}-{name}")))?;
         Ok(())
     }
-}
 
-fn read<T: DeserializeOwned>(p: &Path) -> Option<T> {
-    let bytes = std::fs::read(p).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            eprintln!("api-er: {} is damaged ({e}), kept as .bad", p.display());
-            let _ = std::fs::rename(p, p.with_extension("bad"));
-            None
+    fn read<T: DeserializeOwned>(&self, p: &Path) -> Option<T> {
+        let bytes = std::fs::read(p).ok()?;
+        let read = || -> serde_json::Result<_> {
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes)?;
+            // Older versions wrote secrets as they are. Such a file is written again right away.
+            let old = self.vault.open(&mut v).then(|| v.clone());
+            Ok((serde_json::from_value(v)?, old))
+        };
+        match read() {
+            Ok((v, old)) => {
+                if let Some(Err(e)) = old.map(|v| self.write(p, &v)) {
+                    eprintln!("api-er: {e:#}");
+                }
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("api-er: {} is damaged ({e}), kept as .bad", p.display());
+                let _ = std::fs::rename(p, p.with_extension("bad"));
+                None
+            }
         }
     }
-}
 
-/// Write beside the target, then swap, so a crash never leaves half a file.
-fn write<T: Serialize>(p: &Path, v: &T) -> Result<()> {
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)
-        .with_context(|| format!("Cannot write {}", p.display()))?;
-    std::fs::rename(&tmp, p).with_context(|| format!("Cannot write {}", p.display()))?;
-    Ok(())
+    /// Write beside the target, then swap, so a crash never leaves half a file.
+    fn write<T: Serialize>(&self, p: &Path, v: &T) -> Result<()> {
+        let mut v = serde_json::to_value(v)?;
+        self.vault.seal(&mut v)?;
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)
+            .with_context(|| format!("Cannot write {}", p.display()))?;
+        std::fs::rename(&tmp, p).with_context(|| format!("Cannot write {}", p.display()))?;
+        Ok(())
+    }
 }
 
 use serde::{Deserialize, Serialize};
@@ -427,6 +461,50 @@ mod tests {
         assert!(d.path().join("settings.bad").exists());
         std::fs::write(d.path().join("settings.json"), r#"{"scale":1.5}"#).unwrap();
         assert_eq!(s.load::<Settings>("settings").scale, 1.5);
+    }
+
+    /// Through real files and the real Windows call, old files and the trash included.
+    #[cfg(windows)]
+    #[test]
+    fn no_secret_is_on_disk_as_text() {
+        fn text(d: &Path) -> String {
+            let files = std::fs::read_dir(d).unwrap().flatten().map(|f| f.path());
+            files.map(|p| if p.is_dir() { text(&p) } else { std::fs::read_to_string(p).unwrap() }).collect()
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut e = Environment::new("Local");
+        e.vars = vec![Var::new("host", "http://a.test"), Var { secret: true, ..Var::new("pin", "hush-1") }];
+        let auth = Auth::Bearer { token: "hush-2".into() };
+        let r = Request { auth, url: "http://a.test/?token=hush-3".into(), ..Default::default() };
+        let mut c = Collection::new("A");
+        c.root.items = vec![Item::Request(Box::new(r.clone()))];
+        // As an older version left them.
+        for sub in ["environments", "collections", "trash"] {
+            std::fs::create_dir_all(d.path().join(sub)).unwrap();
+        }
+        let old = |name: &str, v: serde_json::Value| {
+            std::fs::write(d.path().join(name), v.to_string()).unwrap();
+        };
+        old(&format!("environments/{}.json", e.id), serde_json::to_value(&e).unwrap());
+        old("trash/environments-x.json", serde_json::to_value(&e).unwrap());
+        old(&format!("collections/{}.json", c.root.id), serde_json::to_value(&c).unwrap());
+
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!((s.environments(), s.collections()), (vec![e.clone()], vec![c.clone()]));
+        let tab = TabState { request: Some(r.clone()), ..Default::default() };
+        let panes = vec![PaneState { tabs: vec![tab], ..Default::default() }];
+        s.save("session", &Session { panes, ..Default::default() }).unwrap();
+        s.save("globals", &e.vars).unwrap();
+        let all = text(d.path());
+        assert!(!all.contains("hush") && all.contains("http://a.test"), "{all}");
+
+        // Another start of the app reads them all.
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!((s.environments(), s.collections()), (vec![e.clone()], vec![c]));
+        assert_eq!(s.load::<Vec<Var>>("globals"), e.vars);
+        let back = s.load::<Session>("session");
+        assert_eq!(back.panes[0].tabs[0].request, Some(r));
+        assert_eq!(s.shut_secrets(), 0);
     }
 
     #[test]

@@ -493,7 +493,11 @@ impl Render for SettingsView {
                         )
                         .into_any_element(),
                 ))
-                .child(row("Hide in copied logs", toggle("redact", s.redact_logs, |s, v| s.redact_logs = v))),
+                .child(row("Hide in copied logs", toggle("redact", s.redact_logs, |s, v| s.redact_logs = v)))
+                .when(cfg!(windows), |d| {
+                    let how = "Encrypted, only your Windows account can read them".to_owned();
+                    d.child(row("On disk", div().text_sm().text_color(k.muted).child(how).into_any_element()))
+                }),
             Group::Data => page
                 .child(row("Keep in history", small(&self.history, "requests")))
                 .child(row(

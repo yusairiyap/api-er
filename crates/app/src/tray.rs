@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// What the icon can ask for.
 #[derive(Clone, Copy, Debug, PartialEq)]
+// Only Windows has the icon that asks for a menu.
+#[cfg_attr(not(windows), allow(dead_code))]
 enum Ask {
     Show,
     Menu,
@@ -190,6 +192,14 @@ impl Render for TrayMenu {
             .on_key_down(cx.listener(Self::key))
             .children(rows);
         animate("tray-menu", 150, card, cx, |d, t| d.opacity(0.4 + 0.6 * t))
+    }
+}
+
+/// Give a window that was never shown the size it should have.
+#[cfg(all(test, windows))]
+pub fn fit(window: &Window, size: Size<Pixels>) {
+    if let Some(h) = crate::frost::handle(window) {
+        sys::resize(h, size);
     }
 }
 

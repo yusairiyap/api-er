@@ -355,6 +355,14 @@ impl Shell {
             s.add_pane(0, 0);
         }
         s.tidy(cx);
+        let shut = st.read(cx).store.shut_secrets();
+        if shut > 0 {
+            let which = if shut == 1 { "1 secret is".into() } else { format!("{shut} secrets are") };
+            let m = format!(
+                "{which} encrypted for another Windows account. Type them in again to use them here."
+            );
+            window.defer(cx, move |w, cx| toast_err(m, w, cx));
+        }
         s
     }
 

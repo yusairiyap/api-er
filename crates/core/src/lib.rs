@@ -19,5 +19,6 @@ pub mod store;
 pub mod telnet;
 pub mod transcript;
 pub mod vars;
+pub mod vault;
 
 pub use model::*;

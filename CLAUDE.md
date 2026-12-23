@@ -23,6 +23,7 @@ crates/core   the engine, no UI. Tested without a window.
   postman.rs    import and export, v2.1 format; api-er's extras sit under "_apier"
   curl.rs codegen.rs transcript.rs   cURL in, cURL/C# out, the copyable full log
   store.rs      settings, session, JSON files on disk
+  vault.rs      seals the secrets in those files with the Windows account (DPAPI), opens them when read
 crates/app    the window
   main.rs       start-up, fonts, embedded icons
   shell.rs      title bar, rail, panes and tabs, shortcuts, session. Handles every `Go`.
@@ -43,6 +44,7 @@ crates/app    the window
   soft.rs       text that does not fit a field: faded where it is cut, glides under the pointer
   tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing
+  shots.rs      takes the pictures for promotion, see docs/BRAND.md
   sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
 ```
 
@@ -62,7 +64,8 @@ cargo fmt --all
 - `API_ER_HOME=<folder>` uses another data folder. Always set it when trying things, so real data stays untouched.
 - The release exe has to be built on Windows, because GPUI compiles its shaders with `fxc.exe`. CI does this on every push. From Linux, `cargo check -p api-er --target x86_64-pc-windows-gnu` at least type-checks the Windows build (needs `mingw-w64`).
 - To see it on a machine without a screen: `Xvfb :7 -screen 0 1440x900x24 &`, a software Vulkan driver (`mesa-vulkan-drivers`), `DISPLAY=:7 cargo run -p api-er`, then `xdotool` to click and `import -window root shot.png`. Look at the picture, light and dark, after a large visual change.
-- Release: raise `version` in `Cargo.toml`, tag `v<version>`, push the tag. CI publishes the exe.
+- Release: raise `version` in `Cargo.toml` (and run a build, for `Cargo.lock`), add its section to `CHANGELOG.md`, push, wait until CI is green, then tag `v<version>` and push the tag. CI publishes the exe with that section as its notes.
+- Banners, screenshots and anything else for promotion: follow `docs/BRAND.md`. `shots.rs` takes real pictures of the app without showing it, `tools/banner.ps1` draws the banner.
 
 ## Rules
 
@@ -84,7 +87,7 @@ cargo fmt --all
 - Simple mode only hides. A tool toggle never removes data, and anything a request already uses stays visible.
 - Files on disk must keep loading: new fields get `#[serde(default)]`, renamed ones an alias.
 - New icon: use `IconName::X`. If the `icons_are_embedded` test complains, add it to `icon_assets!` in `main.rs`.
-- Secrets: masked in inputs, left out of exports by default, redacted in copied logs when the setting is on.
+- Secrets: masked in inputs, left out of exports by default, redacted in copied logs when the setting is on, and sealed on disk. `Store` does the last for every file it writes, by the rules in `secrets()` in `vault.rs`: a new kind of secret needs a rule and a line in its tests there. Never write saved data around `Store`.
 
 ## Recipes
 
@@ -98,4 +101,4 @@ cargo fmt --all
 
 ## Not there yet
 
-Roughly in order of use: OAuth 2 sign-in flow, client certificates, `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, cookie manager, encrypting secrets with Windows DPAPI, load test history to compare runs.
+Roughly in order of use: OAuth 2 sign-in flow, client certificates, `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, cookie manager, load test history to compare runs.
