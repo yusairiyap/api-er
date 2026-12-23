@@ -1270,11 +1270,14 @@ impl Shell {
                 }
             }))
             .when(has_pins, |d| {
-                d.child(h_flex().bg(k.well).px_2().pt_1p5().child(self.strip(pane, true, cx)))
+                d.child(
+                    h_flex().rounded_t(CORNER).bg(k.well).px_2().pt_1p5().child(self.strip(pane, true, cx)),
+                )
             })
             .child(
                 h_flex()
                     .flex_none()
+                    .when(!has_pins, |d| d.rounded_t(CORNER))
                     .bg(k.well)
                     .px_2()
                     .pt_1p5()
@@ -1544,13 +1547,16 @@ impl Render for Shell {
             }
         };
         let wide = kept("columns", columns);
-        let mut body =
-            h_resizable(SharedString::from(format!("columns-{layout}"))).on_resize(keep("columns".into()));
+        let mut body = h_resizable(SharedString::from(format!("columns-{layout}")))
+            .with_handle_appearance(grip())
+            .on_resize(keep("columns".into()));
         for c in 0..columns {
             let name = format!("rows-{c}");
             let rows: Vec<_> = (0..self.panes.len()).filter(|i| self.panes[*i].column == c).collect();
             let high = kept(&name, rows.len());
-            let mut col = v_resizable(SharedString::from(format!("rows-{layout}-{c}"))).on_resize(keep(name));
+            let mut col = v_resizable(SharedString::from(format!("rows-{layout}-{c}")))
+                .with_handle_appearance(grip())
+                .on_resize(keep(name));
             for (n, ix) in rows.into_iter().enumerate() {
                 col = col.child(
                     part(high.as_ref().map(|s| s[n]))
@@ -1580,6 +1586,7 @@ impl Render for Shell {
             (now > px(0.) && (now - was).abs() > px(0.5)).then(|| now.as_f32())
         };
         let work = v_resizable("work")
+            .with_handle_appearance(grip())
             .on_resize(move |split, _, cx| {
                 if let Some(h) = moved(split, 1, console, cx) {
                     edit(cx, |s| s.panes.console = Some(h))
@@ -1597,6 +1604,7 @@ impl Render for Shell {
                 ),
             );
         let main = h_resizable("main")
+            .with_handle_appearance(grip())
             .on_resize(move |split, _, cx| {
                 let (left, right) = (moved(split, 0, sidebar, cx), moved(split, 2, aside, cx));
                 edit(cx, |s| {

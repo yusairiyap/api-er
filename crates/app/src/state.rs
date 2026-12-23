@@ -114,7 +114,7 @@ impl AppState {
         }
         let looks = |s: &Settings| {
             let sizes = (s.scale.to_bits(), s.code_size.to_bits());
-            let glass = (s.frosted, s.glass_clear.to_bits(), s.glass_blur);
+            let glass = (s.frosted, s.glass_clear.to_bits());
             (s.look, s.accent.clone(), glass, sizes, s.animations)
         };
         if looks(&s) != looks(&before) {

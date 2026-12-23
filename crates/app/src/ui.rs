@@ -2,6 +2,7 @@
 
 pub use crate::theme::{CODE_FONT, skin};
 pub use gpui_kit::assets::IconName;
+use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
 pub use gpui_kit::component::button::{Button, ButtonVariants as _};
 pub use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 pub use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -142,6 +143,35 @@ pub fn animate<E: IntoElement + 'static>(
     }
     let a = Animation::new(Duration::from_millis(millis)).with_easing(ease_out_quint());
     el.with_animation(key, a, f).into_any_element()
+}
+
+/// The round corners inside a pane, within its border.
+pub const CORNER: Pixels = px(11.);
+
+/// Between cards the gap is the divider: only a short bar while the pointer is on it. A line
+/// would run past the round corners.
+pub fn grip() -> ResizeHandleRenderer {
+    Rc::new(|handle, _, cx| {
+        let k = skin(cx);
+        let (long, color) = match handle.state() {
+            ResizeHandleState::Idle => return Some(div().into_any_element()),
+            ResizeHandleState::Hovered => (28., k.muted.opacity(0.5)),
+            _ => (44., k.accent),
+        };
+        let bar = div().flex_none().rounded_full().bg(color);
+        let line = div().flex_none().flex();
+        Some(
+            match handle.axis() {
+                Axis::Horizontal => {
+                    line.w(px(1.)).h_full().items_center().child(bar.w(px(3.)).h(px(long)).ml(px(-1.)))
+                }
+                Axis::Vertical => {
+                    line.h(px(1.)).w_full().justify_center().child(bar.h(px(3.)).w(px(long)).mt(px(-1.)))
+                }
+            }
+            .into_any_element(),
+        )
+    })
 }
 
 /// A part of a split that starts at `share` of it, or as large as the others.

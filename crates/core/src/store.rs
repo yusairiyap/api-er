@@ -94,8 +94,6 @@ pub struct Settings {
     pub frosted: bool,
     /// How clear the frosted glass is, from 0 to 1.
     pub glass_clear: f32,
-    /// How much it blurs: 0 not at all, 1 a little, 2 a lot. Windows has no steps between.
-    pub glass_blur: u8,
     /// 1.0 is 100%.
     pub scale: f32,
     pub code_size: f32,
@@ -131,7 +129,6 @@ impl Default for Settings {
             accent: "Lagoon".into(),
             frosted: false,
             glass_clear: 0.4,
-            glass_blur: 2,
             scale: 1.0,
             code_size: 13.0,
             animations: true,

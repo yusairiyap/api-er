@@ -1217,7 +1217,9 @@ impl Render for RequestView {
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));
         let (group, name) =
             if side { (h_resizable(id), "answer-right") } else { (v_resizable(id), "answer-below") };
-        let bottom = div().size_full().bg(skin(cx).well).child(bottom);
+        // The pane does not cut its content to its round corners.
+        let bottom = div().size_full().rounded_br(CORNER).bg(skin(cx).well).child(bottom);
+        let bottom = if side { bottom } else { bottom.rounded_bl(CORNER) }.pb(CORNER);
         div().size_full().child(split(
             group,
             name,
