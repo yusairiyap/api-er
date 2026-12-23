@@ -53,7 +53,8 @@ if (Test-Path "$tree\.git") {
 }
 if ($LASTEXITCODE) { Stop-Here 'Could not check out the branch. The lines above say why.' }
 Write-Host "`n$Branch" -ForegroundColor Cyan
-git -C $tree log -3 --format='  %h  %s  (%cr)'
+# No pager: it would stop and wait for a key.
+git --no-pager -C $tree log -3 --format='  %h  %s  (%cr)'
 
 # Windows keeps a running exe locked, so the build could not replace it.
 while (Get-Process api-er -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
