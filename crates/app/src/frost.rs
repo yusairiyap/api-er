@@ -10,16 +10,20 @@ use gpui_kit::{Hsla, Window, WindowBackgroundAppearance};
 pub const TINTED: bool = cfg!(windows);
 
 /// Put blurred glass of this colour behind the window, or nothing when it is solid.
-pub fn backdrop(window: &Window, bg: Hsla) {
+/// `new` when there was no glass before: only then does GPUI have to hear of it, and telling
+/// it again would take the colour away for a moment.
+pub fn backdrop(window: &Window, bg: Hsla, new: bool) {
     if bg.a >= 1. {
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         return;
     }
-    // GPUI's own blur has no colour, so on Windows the same system call is made here with one.
+    // Without this GPUI fills the picture with white before it draws.
+    if new {
+        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+    }
+    // GPUI's own blur has no colour, so the same system call is made again with one.
     #[cfg(windows)]
     sys::tint(window, bg);
-    #[cfg(not(windows))]
-    window.set_background_appearance(WindowBackgroundAppearance::Blurred);
 }
 
 /// Draw right after every size change instead of a moment later.

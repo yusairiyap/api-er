@@ -207,7 +207,7 @@ fn wear(from: Skin, k: Skin, s: &Settings, cx: &mut App) {
         // Later: a click in the window may have led here, and it cannot be updated twice at once.
         cx.defer(move |cx| {
             for w in cx.windows() {
-                let _ = w.update(cx, |_, w, _| crate::frost::backdrop(w, k.bg));
+                let _ = w.update(cx, |_, w, _| crate::frost::backdrop(w, k.bg, from.bg.a >= 1.));
             }
         });
     }
