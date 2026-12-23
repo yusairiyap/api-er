@@ -1,14 +1,15 @@
 //! The whole window, driven without ever being shown.
 
 use crate::state::state;
+use crate::ui::{EditorState, Input, InputState};
 use crate::{shell, state, suggest};
 use api_er_core::store::Store;
 use api_er_core::{Environment, Var};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, MouseButton, Pixels, Point, TestAppContext, Window, point, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _,
+    Pixels, Point, Render, Styled as _, TestAppContext, Window, div, point, px, size,
 };
 use std::time::Duration;
 
@@ -111,6 +112,61 @@ fn the_space_between_environment_and_globals_moves(cx: &mut TestAppContext) {
         assert!((moved - 150.).abs() < 6., "moved {moved}");
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn resting_on_a_variable_shows_its_value(cx: &mut TestAppContext) {
+    struct Fields(Entity<InputState>, Entity<EditorState>);
+    impl Render for Fields {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(suggest::field(&self.0, Input::new(&self.0), cx))
+                .child(div().h(px(200.)).child(suggest::code(&self.1, cx)))
+        }
+    }
+    open("peek", cx);
+    let mut fields = None;
+    let w = cx.open_window(size(px(700.), px(400.)), |window, cx| {
+        let line = suggest::line("{{host}}/x/{{nope}}", "", "", window, cx);
+        let code = suggest::script("pm.globals.get(\"b\")", "", window, cx);
+        fields = Some((line.clone(), code.clone()));
+        let v = cx.new(|_| Fields(line, code));
+        Root::new(v, window, cx)
+    });
+    let (line, code) = fields.unwrap();
+    let seen = |i: usize, range: std::ops::Range<usize>, cx: &mut TestAppContext| {
+        let card = |w: &Window| w.try_find("peek-card").is_some();
+        cx.update_window(w.into(), |_, window, cx| {
+            // Off whatever was there before.
+            window.pointer_move(point(px(650.), px(390.)), None, cx);
+            window.render_frame(cx);
+            assert!(!card(window));
+            let at = match i {
+                0 => line.read(cx).range_to_bounds(&range),
+                _ => code.read(cx).range_to_bounds(&range),
+            };
+            window.pointer_move(at.unwrap().center(), None, cx);
+            window.render_frame(cx);
+            assert!(!card(window), "not at once");
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let says = ["host: one", "nope: Add it to the environment or the globals", "b: 2"];
+            let hit = says.into_iter().find(|s| window.try_find_by_label(s).is_some());
+            assert_eq!(hit.is_some(), card(window));
+            hit
+        })
+        .unwrap()
+    };
+    assert_eq!(seen(0, 0..8, cx), Some("host: one"));
+    assert_eq!(seen(0, 8..11, cx), None);
+    assert_eq!(seen(0, 11..19, cx), Some("nope: Add it to the environment or the globals"));
+    assert_eq!(seen(1, 16..17, cx), Some("b: 2"));
+    assert_eq!(seen(1, 0..9, cx), None);
 }
 
 #[gpui_kit::test]

@@ -134,6 +134,16 @@ fn refusal(profile: &str, kind: &str, msg: &str, session: bool, has_key: bool) -
     anyhow!(plain)
 }
 
+/// The names that hold every word of `find`, in any letter case.
+pub fn matching<'a>(names: &'a [String], find: &str) -> Vec<&'a String> {
+    let find = find.to_lowercase();
+    let hit = |n: &&String| {
+        let n = n.to_lowercase();
+        find.split_whitespace().all(|w| n.contains(w))
+    };
+    names.iter().filter(hit).collect()
+}
+
 /// The text inside the first `<tag>`. STS and IAM answer in small, flat XML.
 fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let from = xml.find(&format!("<{name}>"))? + name.len() + 2;
@@ -374,19 +384,22 @@ impl Client {
         Ok(v)
     }
 
-    /// Log groups whose name contains `find`.
-    pub async fn groups(&self, find: &str) -> Result<Vec<String>> {
+    /// The names of all log groups. AWS can search them too, but only in the exact letter case
+    /// and for no more than 50, so that is left to [`matching`].
+    pub async fn groups(&self) -> Result<Vec<String>> {
+        let mut out: Vec<String> = vec![];
         let mut body = json!({"limit": 50});
-        if !find.trim().is_empty() {
-            body["logGroupNamePattern"] = json!(find.trim());
+        // 10,000 groups, where the AWS console stops as well.
+        for _ in 0..200 {
+            let v = self.call("DescribeLogGroups", body.clone()).await?;
+            let page = v["logGroups"].as_array().into_iter().flatten();
+            out.extend(page.filter_map(|g| g["logGroupName"].as_str().map(str::to_owned)));
+            match v["nextToken"].as_str() {
+                Some(t) => body["nextToken"] = json!(t),
+                None => break,
+            }
         }
-        let v = self.call("DescribeLogGroups", body).await?;
-        Ok(v["logGroups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g["logGroupName"].as_str().map(str::to_owned))
-            .collect())
+        Ok(out)
     }
 
     /// Run a Logs Insights query over the last `minutes` and wait for it.
@@ -594,6 +607,15 @@ mod tests {
         assert!(!wants_mfa(&refusal("lone", "ExpiredTokenException", "expired", true, false)));
         let e = refusal("work", "ResourceNotFoundException", "no group", false, true);
         assert_eq!((wants_mfa(&e), e.to_string().as_str()), (false, "ResourceNotFoundException: no group"));
+    }
+
+    #[test]
+    fn finds_groups_in_any_case() {
+        let all = ["Shop-Bill-LOGS", "Shop-Api-LOGS", "/aws/lambda/billing"].map(String::from);
+        assert_eq!(matching(&all, "bill"), [&all[0], &all[2]]);
+        assert_eq!(matching(&all, " logs shop-b "), [&all[0]]);
+        assert_eq!(matching(&all, "").len(), 3);
+        assert!(matching(&all, "nothing").is_empty());
     }
 
     #[test]

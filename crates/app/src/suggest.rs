@@ -2,6 +2,7 @@
 //! fields have none, so they get the small list drawn here. What to offer is decided
 //! in `api_er_core::complete`.
 
+use crate::peek;
 use crate::state::state;
 use crate::theme::Skin;
 use crate::ui::*;
@@ -113,12 +114,15 @@ fn with_source(
 
 /// An editor for a script: knows `pm`, variables and the names used in it.
 pub fn script(value: &str, owner: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
-    with_source(value, "javascript", Source { owner: owner.into(), script: true }, window, cx)
+    let e = with_source(value, "javascript", Source { owner: owner.into(), script: true }, window, cx);
+    peek::register(&e, owner, true, cx);
+    e
 }
 
 /// An editor for text that may hold `{{variables}}`.
 pub fn text(value: &str, lang: &str, owner: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     let e = with_source(value, lang, Source { owner: owner.into(), script: false }, window, cx);
+    peek::register(&e, owner, false, cx);
     let marks = e.update(cx, |e, cx| {
         // A new look has new colours.
         cx.observe_global::<Skin>(|_, cx| cx.notify()).detach();
@@ -145,10 +149,11 @@ pub fn text(value: &str, lang: &str, owner: &str, window: &mut Window, cx: &mut 
 }
 
 /// Draw such an editor. Tab takes a suggestion too, not only Enter.
-pub fn code(e: &Entity<EditorState>, cx: &App) -> Div {
+pub fn code(e: &Entity<EditorState>, cx: &App) -> Stateful<Div> {
     let open = e.read(cx).completion_menu_state().open;
     let target = e.clone();
-    div().size_full().child(Editor::new(e).h(relative(1.))).when(open, |d| {
+    let base = div().size_full().child(Editor::new(e).h(relative(1.)));
+    peek::under(e, base, !open, cx).when(open, |d| {
         d.capture_action(move |_: &IndentInline, window, cx| {
             let enter = Box::new(Enter { secondary: false, shift: false });
             if target.update(cx, |e, cx| e.route_overlay_action(enter, window, cx)) {
@@ -175,6 +180,7 @@ impl Global for List {}
 
 pub fn init(cx: &mut App) {
     cx.set_global(List::default());
+    peek::init(cx);
 }
 
 /// A single-line field that may hold `{{variables}}`. Draw it with [`field`].
@@ -186,6 +192,7 @@ pub fn line(
     cx: &mut App,
 ) -> Entity<InputState> {
     let e = input(value, placeholder, window, cx);
+    peek::register(&e, owner, false, cx);
     e.update(cx, |_, cx| cx.observe_global::<Skin>(|_, cx| cx.notify()).detach());
     let paint = |e: Entity<InputState>, cx: &mut App| {
         let new = colours(&e.read(cx).value(), cx);
@@ -247,9 +254,10 @@ fn accept(e: &Entity<InputState>, at: usize, window: &mut Window, cx: &mut App) 
 }
 
 /// `el` is the drawn field for `e`; this adds the list under it while there is one.
-pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Div {
-    let base = div().w_full().min_w_0().child(el);
-    if !is_open(e, cx) {
+pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
+    let open = is_open(e, cx);
+    let base = peek::under(e, div().w_full().min_w_0().child(el), !open, cx);
+    if !open {
         return base;
     }
     let (up, down, enter, tab, escape) = (e.clone(), e.clone(), e.clone(), e.clone(), e.clone());

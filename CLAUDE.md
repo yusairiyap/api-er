@@ -29,6 +29,7 @@ crates/app    the window
   theme.rs      Skin: all colours. The component library's theme is derived from it.
   mood.rs       the dash that smiles
   suggest.rs    suggestions on screen and coloured {{variables}}: `line` + `field` for one-line inputs, `text`/`script` + `code` for editors
+  peek.rs       the value of a variable under the pointer, for every field drawn by suggest.rs
   request_view.rs response_view.rs   a request tab
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing

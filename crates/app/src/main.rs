@@ -11,6 +11,7 @@ mod kv;
 mod log_text;
 mod logs_view;
 mod mood;
+mod peek;
 mod request_view;
 mod response_view;
 mod runner_view;

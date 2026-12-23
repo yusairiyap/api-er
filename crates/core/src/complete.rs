@@ -2,7 +2,7 @@
 //! Offsets are bytes into the text that was passed in.
 
 use crate::Var;
-use crate::vars::{DYNAMIC, dynamic};
+use crate::vars::{DYNAMIC, dynamic, spans};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -583,13 +583,10 @@ fn plain(name: &str, detail: &str) -> Hint {
     Hint { label: name.into(), detail: detail.into(), note: String::new(), insert: name.into() }
 }
 
-/// The caret is in the quotes of `pm.environment.get("…")` or `require("…")`.
-fn argument(callee: &str, known: &[Known]) -> Option<Vec<Hint>> {
-    if callee == "require" {
-        return Some(MODULES.iter().map(|m| plain(m, "module")).collect());
-    }
+/// The layer whose variables `callee` takes by name. Empty for all of them.
+fn layer_of(callee: &str) -> Option<&'static str> {
     let (owner, method) = callee.rsplit_once('.')?;
-    let layer = match (owner, method) {
+    Some(match (owner, method) {
         ("postman", m) if m.ends_with("EnvironmentVariable") => "environment",
         ("postman", m) if m.ends_with("GlobalVariable") => "global",
         (_, "get" | "set" | "has" | "unset") => match owner {
@@ -600,11 +597,60 @@ fn argument(callee: &str, known: &[Known]) -> Option<Vec<Hint>> {
             _ => return None,
         },
         _ => return None,
-    };
+    })
+}
+
+/// The caret is in the quotes of `pm.environment.get("…")` or `require("…")`.
+fn argument(callee: &str, known: &[Known]) -> Option<Vec<Hint>> {
+    if callee == "require" {
+        return Some(MODULES.iter().map(|m| plain(m, "module")).collect());
+    }
+    let layer = layer_of(callee)?;
     let fits = |k: &&Known| if layer.is_empty() { !k.shadowed } else { k.origin == layer };
     let mut list: Vec<Hint> = known.iter().filter(fits).map(|k| variable(k, k.key.clone())).collect();
     list.sort_by_key(|h| h.label.to_lowercase());
     Some(list)
+}
+
+/// A variable that is named in a text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mention {
+    /// Where, braces included.
+    pub range: Range<usize>,
+    pub name: String,
+    pub is: Meaning,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Meaning {
+    Known(Known),
+    /// Made anew for every request. With an example.
+    Dynamic(String),
+    Unknown,
+}
+
+/// The variable named at `at`: `{{name}}`, or `pm.environment.get("name")` in a script.
+pub fn mention(text: &str, at: usize, in_script: bool, known: &[Known]) -> Option<Mention> {
+    let (range, name, layer) = match spans(text).into_iter().find(|r| r.contains(&at)) {
+        Some(r) => (r.clone(), text[r.start + 2..r.end - 2].trim(), ""),
+        None if in_script => {
+            let At::Text(start) = place(text.get(..at)?) else { return None };
+            let quote = text[..start].chars().next_back()?;
+            let end = at + text[at..].find([quote, '\n'])?;
+            let call = text[..start - 1].trim_end().strip_suffix('(')?;
+            (start..end, &text[start..end], layer_of(&path(call)?)?)
+        }
+        None => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let fits = |k: &&Known| k.key == name && if layer.is_empty() { !k.shadowed } else { k.origin == layer };
+    let is = match known.iter().find(fits) {
+        Some(k) => Meaning::Known(k.clone()),
+        None => dynamic(name).map_or(Meaning::Unknown, Meaning::Dynamic),
+    };
+    Some(Mention { range, name: name.into(), is })
 }
 
 /// What fits at the caret in a script.
@@ -704,6 +750,31 @@ mod tests {
         for none in ["u|", "{{url}}|", "{{nothing like it|", "{\"a\":{{\"b|"] {
             assert_eq!(take(variables, none).0, Vec::<String>::new(), "{none}");
         }
+    }
+
+    #[test]
+    fn says_what_a_name_means() {
+        // `|` is where the pointer is.
+        let at = |marked: &str, script: bool| {
+            let m = mention(&marked.replacen('|', "", 1), marked.find('|').unwrap(), script, &vars())?;
+            let is = match m.is {
+                Meaning::Known(k) => format!("{} {}", k.origin, k.value.unwrap_or("secret".into())),
+                Meaning::Dynamic(_) => "dynamic".into(),
+                Meaning::Unknown => "unknown".into(),
+            };
+            Some(format!("{} {is}", m.name))
+        };
+        let is = |s: &str| Some(s.to_owned());
+        assert_eq!(at("{{u|rl}}/x", false), is("url environment http://a.test"));
+        assert_eq!(at("é|{{ userId }}", false), is("userId global 7"));
+        assert_eq!(at("{{tok|en}}", false), is("token environment secret"));
+        assert_eq!(at("{{$gu|id}}", false), is("$guid dynamic"));
+        assert_eq!(at("{{o|ld}}", false), is("old unknown"));
+        assert_eq!(at("{{url}}|/x", false), None);
+        assert_eq!(at("pm.globals.get(\"u|rl\")", true), is("url global http://b.test"));
+        assert_eq!(at("pm.variables.get('|url')", true), is("url environment http://a.test"));
+        assert_eq!(at("log(\"u|rl\")", true), None);
+        assert_eq!(at("pm.globals.get(\"u|rl\")", false), None);
     }
 
     #[test]

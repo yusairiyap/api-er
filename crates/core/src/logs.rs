@@ -68,7 +68,7 @@ pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
         (
             "time",
             Mark::Time,
-            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
+            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,:]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
         ),
         ("link", Mark::Link, r#"\bhttps?://[^\s"'<>]+"#),
         ("json", Mark::Key, r#""(?:[^"\\\n]|\\.)*"\s*:"#),
@@ -377,6 +377,7 @@ mod tests {
                 is("1.5", Mark::Number),
             ]
         );
+        assert_eq!(seen("2026-01-02 03:04:05:678|a"), [is("2026-01-02 03:04:05:678", Mark::Time)]);
         assert_eq!(
             seen(r#"{"a \" b": "error 1", "n": null}"#),
             [

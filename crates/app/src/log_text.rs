@@ -53,6 +53,13 @@ pub fn coloured(text: &str, max: usize, cx: &App) -> StyledText {
     StyledText::new(text.to_owned()).with_highlights(colours(text, cx))
 }
 
+/// The same on one line, for lists.
+pub fn coloured_row(text: &str, max: usize, cx: &App) -> StyledText {
+    let text = head(text, max);
+    // One byte for another, so the colours stay in place.
+    StyledText::new(text.replace(['\n', '\r'], " ")).with_highlights(colours(text, cx))
+}
+
 /// A full log to read and copy from.
 pub struct LogText {
     ed: Entity<EditorState>,

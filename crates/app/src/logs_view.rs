@@ -2,11 +2,14 @@
 //! The same view is a tab of its own and a section inside a request.
 
 use crate::kv::{PickWhat, pick};
-use crate::log_text::coloured;
+use crate::log_text::{coloured, coloured_row};
 use crate::ui::*;
 use api_er_core::logs::{Filter, Level, LogEvent, LogLine, follow};
 use api_er_core::{Id, LogKind, LogSource, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::input::Enter;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 const KEEP: usize = 50_000;
@@ -14,9 +17,51 @@ const KEEP: usize = 50_000;
 /// The list of sources was edited and should be saved by the owner.
 pub struct SourcesChanged(pub Vec<LogSource>);
 
-/// How much of a line is drawn: more never fits, and payloads can be huge.
+/// How much of a line is drawn: payloads can be huge, and a click shows the rest.
 const LINE: usize = 2000;
 const DETAIL: usize = 64 * 1024;
+
+/// Room for a scrollbar beside the lines.
+const BAR: Pixels = px(12.);
+
+/// A list's place, which remembers that a scrollbar moved it up or down.
+#[derive(Clone, Default)]
+struct Grip {
+    list: UniformListScrollHandle,
+    moved: Rc<Cell<bool>>,
+}
+
+impl ScrollbarHandle for Grip {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn offset(&self) -> gpui_kit::Point<Pixels> {
+        self.list.offset()
+    }
+
+    fn set_offset(&self, to: gpui_kit::Point<Pixels>) {
+        if to.y != self.offset().y {
+            self.moved.set(true);
+        }
+        self.list.set_offset(to);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.list.content_size()
+    }
+}
+
+/// Lines that pass the filter.
+#[derive(Clone)]
+struct Column {
+    /// Of one log, or of all.
+    source: Option<Id>,
+    /// Indexes into `lines`.
+    rows: Rc<Vec<usize>>,
+    /// The row with the longest text: it says how far the list scrolls sideways.
+    longest: usize,
+}
 
 struct Status {
     ok: bool,
@@ -30,8 +75,7 @@ pub struct LogsView {
     status: HashMap<Id, Status>,
     hidden: Vec<Id>,
     lines: Vec<Rc<LogLine>>,
-    /// Indexes into `lines` that pass the filter, one list per column.
-    shown: Vec<(Option<Id>, Rc<Vec<usize>>)>,
+    shown: Vec<Column>,
     filter: Entity<InputState>,
     min: Option<Level>,
     split: bool,
@@ -40,7 +84,7 @@ pub struct LogsView {
     paused: bool,
     stick: bool,
     selected: Option<usize>,
-    scroll: Vec<UniformListScrollHandle>,
+    scroll: Vec<Grip>,
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     _pump: Task<()>,
     _sub: Subscription,
@@ -155,7 +199,7 @@ impl LogsView {
         self.shown = columns
             .into_iter()
             .map(|c| {
-                let ix = self
+                let rows: Vec<usize> = self
                     .lines
                     .iter()
                     .enumerate()
@@ -165,18 +209,30 @@ impl LogsView {
                     })
                     .map(|(i, _)| i)
                     .collect();
-                (c, Rc::new(ix))
+                let long = |row: &usize| self.lines[rows[*row]].text.len().min(LINE);
+                let longest = (0..rows.len()).max_by_key(long).unwrap_or(0);
+                Column { source: c, rows: Rc::new(rows), longest }
             })
             .collect();
-        self.scroll.resize_with(self.shown.len(), UniformListScrollHandle::new);
+        self.scroll.resize_with(self.shown.len(), Grip::default);
+        self.let_go();
         if self.stick {
-            for ((_, ix), h) in self.shown.iter().zip(&self.scroll) {
-                if !ix.is_empty() {
-                    h.scroll_to_item(ix.len() - 1, ScrollStrategy::Bottom);
+            for (c, h) in self.shown.iter().zip(&self.scroll) {
+                if !c.rows.is_empty() {
+                    h.list.scroll_to_item(c.rows.len() - 1, ScrollStrategy::Bottom);
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Dragging a scrollbar away from the end means "let me read", like the wheel does.
+    fn let_go(&mut self) {
+        for g in &self.scroll {
+            if g.moved.take() && g.list.is_scrolled_to_end() == Some(false) {
+                self.stick = false;
+            }
+        }
     }
 
     fn color(&self, source: &str, cx: &App) -> Hsla {
@@ -214,8 +270,8 @@ impl LogsView {
 
     fn visible_text(&self) -> String {
         let mut out = String::new();
-        for (_, ix) in &self.shown {
-            for i in ix.iter() {
+        for c in &self.shown {
+            for i in c.rows.iter() {
                 let l = &self.lines[*i];
                 out.push_str(&format!("{} [{}] {}\n", l.at.format("%H:%M:%S%.3f"), l.origin, l.text));
             }
@@ -224,7 +280,9 @@ impl LogsView {
     }
 
     fn column(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let (source, rows) = self.shown[ix].clone();
+        let Column { source, rows, longest } = self.shown[ix].clone();
+        let grip = &self.scroll[ix];
+        let bar = |axis| Scrollbar::new(grip).axis(axis).mode(ScrollbarMode::Always).viewport_from_layout();
         let k = skin(cx);
         let title = source.as_ref().and_then(|s| self.sources.iter().find(|x| x.id == *s));
         let mono = gpui_kit::component::Theme::global(cx).mono_font_size;
@@ -244,82 +302,107 @@ impl LogsView {
                 )
             })
             .child(
-                uniform_list(
-                    ("log", ix),
-                    rows.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .filter_map(|i| {
-                                let at = *rows.get(i)?;
-                                let l = this.lines.get(at)?.clone();
-                                let on = this.selected == Some(at);
-                                let color = if l.level == Level::Debug { k.muted } else { k.text };
-                                let tint = match l.level {
-                                    Level::Error => Some(k.bad.opacity(0.1)),
-                                    Level::Warn => Some(k.warn.opacity(0.08)),
-                                    _ => None,
-                                };
-                                Some(
-                                    h_flex()
-                                        .id(i)
-                                        .w_full()
-                                        .gap_2()
-                                        .px_2()
-                                        .h(mono * 1.65)
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .cursor_pointer()
-                                        .map(|d| {
-                                            if on {
-                                                d.bg(k.accent.opacity(0.2))
-                                            } else {
-                                                d.when_some(tint, |d, t| d.bg(t)).hover(|d| d.bg(k.raised))
-                                            }
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(3.))
-                                                .h(relative(0.7))
-                                                .rounded_full()
-                                                .bg(this.color(&l.source, cx)),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            ("log", ix),
+                            rows.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .filter_map(|i| {
+                                        let at = *rows.get(i)?;
+                                        let l = this.lines.get(at)?.clone();
+                                        let on = this.selected == Some(at);
+                                        let color = if l.level == Level::Debug { k.muted } else { k.text };
+                                        let tint = match l.level {
+                                            Level::Error => Some(k.bad.opacity(0.1)),
+                                            Level::Warn => Some(k.warn.opacity(0.08)),
+                                            _ => None,
+                                        };
+                                        Some(
+                                            h_flex()
+                                                .id(i)
+                                                .w_full()
+                                                .gap_2()
+                                                .px_2()
+                                                .h(mono * 1.65)
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .map(|d| {
+                                                    if on {
+                                                        d.bg(k.accent.opacity(0.2))
+                                                    } else {
+                                                        d.when_some(tint, |d, t| d.bg(t))
+                                                            .hover(|d| d.bg(k.raised))
+                                                    }
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .w(px(3.))
+                                                        .h(relative(0.7))
+                                                        .rounded_full()
+                                                        .bg(this.color(&l.source, cx)),
+                                                )
+                                                .when(!has_time(&l.text), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(k.muted)
+                                                            .child(l.at.format("%H:%M:%S").to_string()),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_color(color)
+                                                        .child(coloured_row(&l.text, LINE, cx)),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected = (this.selected != Some(at)).then_some(at);
+                                                    cx.notify();
+                                                })),
                                         )
-                                        .when(!has_time(&l.text), |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_color(k.muted)
-                                                    .child(l.at.format("%H:%M:%S").to_string()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(color)
-                                                .child(coloured(&l.text, LINE, cx)),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected = (this.selected != Some(at)).then_some(at);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .collect()
-                    }),
-                )
-                .track_scroll(&self.scroll[ix])
-                .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                    // Scrolling up means "let me read".
-                    if e.delta.pixel_delta(px(20.)).y > px(0.) && this.stick {
-                        this.stick = false;
-                        cx.notify();
-                    }
-                }))
-                .flex_1()
-                .font_family(CODE_FONT)
-                .text_size(mono),
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&grip.list)
+                        .with_width_from_item(Some(longest))
+                        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                        .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                            // Scrolling up means "let me read".
+                            if e.delta.pixel_delta(px(20.)).y > px(0.) && this.stick {
+                                this.stick = false;
+                                cx.notify();
+                            }
+                        }))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right(BAR)
+                        .bottom(BAR)
+                        .font_family(CODE_FONT)
+                        .text_size(mono),
+                    )
+                    // Beside the lines, not over them: the last line is the one being watched.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bottom(BAR)
+                            .child(bar(ScrollbarAxis::Vertical).id(("down", ix))),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .right(BAR)
+                            .child(bar(ScrollbarAxis::Horizontal).id(("across", ix))),
+                    ),
             )
             .into_any_element()
     }
@@ -391,6 +474,7 @@ impl Drop for LogsView {
 
 impl Render for LogsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.let_go();
         let k = skin(cx);
         let me = cx.entity();
         let add = |id: &'static str| {
@@ -405,7 +489,7 @@ impl Render for LogsView {
                 .child(add("first").primary())
                 .into_any_element();
         }
-        let count: usize = self.shown.iter().map(|s| s.1.len()).sum();
+        let count: usize = self.shown.iter().map(|c| c.rows.len()).sum();
         let level = |l: Option<Level>, name: &'static str| (l, SharedString::from(name));
         let this = me.clone();
         let locked = self.sources.iter().find(|s| self.status.get(&s.id).is_some_and(|s| s.mfa)).cloned();
@@ -539,7 +623,7 @@ impl Render for LogsView {
                                 .flex_1()
                                 .min_w_0()
                                 .max_h(rems(12.))
-                                .overflow_y_scroll()
+                                .overflow_y_scrollbar()
                                 .gap_1()
                                 .child(div().text_xs().text_color(k.muted).child(l.origin.clone()))
                                 .child(
@@ -598,7 +682,8 @@ struct SourceForm {
     region: Entity<InputState>,
     find: Entity<InputState>,
     groups: Vec<String>,
-    found: Vec<String>,
+    /// Every log group of the account, once asked for.
+    found: Option<Vec<String>>,
     live: bool,
     query: Entity<EditorState>,
     minutes: Entity<InputState>,
@@ -607,6 +692,7 @@ struct SourceForm {
     /// The account wants an MFA code first.
     mfa: bool,
     code: Entity<InputState>,
+    _typed: Subscription,
 }
 
 const DEFAULT_QUERY: &str =
@@ -660,6 +746,9 @@ impl SourceForm {
             region = r.clone();
         }
         let live = query.trim().is_empty();
+        let find = input("", "Search log groups", window, cx);
+        // The list follows what is typed.
+        let _typed = cx.observe(&find, |_, _, cx| cx.notify());
         Self {
             id,
             cloud,
@@ -669,9 +758,9 @@ impl SourceForm {
             profile,
             profiles,
             region: input(&region, "ap-southeast-1", window, cx),
-            find: input("", "Search log groups", window, cx),
+            find,
             groups,
-            found: vec![],
+            found: None,
             live,
             query: editor(if live { DEFAULT_QUERY } else { &query }, "text", window, cx),
             minutes: input(&minutes.to_string(), "15", window, cx),
@@ -679,15 +768,11 @@ impl SourceForm {
             error: None,
             mfa: false,
             code: input("", "6 digits", window, cx),
+            _typed,
         }
     }
 
     fn build(&mut self, cx: &mut Context<Self>) -> Option<LogSource> {
-        if self.cloud && self.mfa && !self.code.read(cx).value().is_empty() {
-            // Enter in the code field means "unlock", not "done".
-            self.unlock(cx);
-            return None;
-        }
         let get = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let mut name = get(&self.name, cx);
         let kind = if self.cloud {
@@ -750,23 +835,20 @@ impl SourceForm {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.error = None;
         cx.notify();
-        let (profile, region, find) = (
-            self.profile.clone(),
-            self.region.read(cx).value().to_string(),
-            self.find.read(cx).value().to_string(),
-        );
-        let task =
-            RT.spawn(async move { cloudwatch::Client::new(&profile, &region).await?.groups(&find).await });
+        let (profile, region) = (self.profile.clone(), self.region.read(cx).value().to_string());
+        let task = RT.spawn(async move { cloudwatch::Client::new(&profile, &region).await?.groups().await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match r {
-                    Ok(Ok(g)) if g.is_empty() => this.error = Some("No log group matches".into()),
-                    Ok(Ok(g)) => this.found = g,
+                    Ok(Ok(g)) => this.found = Some(g),
                     Ok(Err(e)) => {
                         this.mfa = cloudwatch::wants_mfa(&e);
                         this.error = Some(format!("{e:#}"));
@@ -779,6 +861,23 @@ impl SourceForm {
         .detach();
     }
 }
+
+/// A field in which Enter does something of its own instead of closing the dialog.
+fn enters(
+    e: &Entity<InputState>,
+    cx: &mut Context<SourceForm>,
+    on: fn(&mut SourceForm, &mut Context<SourceForm>),
+) -> Div {
+    div().flex_1().min_w_0().child(Input::new(e)).capture_action(cx.listener(
+        move |this, _: &Enter, _, cx| {
+            cx.stop_propagation();
+            on(this, cx);
+        },
+    ))
+}
+
+/// More log groups than this are not drawn at once.
+const SHOWN: usize = 200;
 
 impl Render for SourceForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -850,7 +949,7 @@ impl Render for SourceForm {
                                 if !r.is_empty() {
                                     t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
                                 }
-                                t.found.clear();
+                                t.found = None;
                                 (t.mfa, t.error) = (false, None);
                                 t.code.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
@@ -859,15 +958,25 @@ impl Render for SourceForm {
                     }
                     m
                 });
+            let hits =
+                cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
+            let note = match (&self.found, hits.len()) {
+                (Some(all), 0) if all.is_empty() => {
+                    Some("This account has no log groups in this region".into())
+                }
+                (Some(_), 0) => Some("No log group matches".into()),
+                (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
+                _ => None,
+            };
             let mut list: Vec<String> = self.groups.clone();
-            list.extend(self.found.iter().filter(|g| !self.groups.contains(g)).cloned());
+            list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
             let t = this.clone();
             base.child(row(
                 "Account",
                 h_flex()
                     .gap_2()
                     .child(profile)
-                    .child(div().w(rems(11.)).child(Input::new(&self.region)))
+                    .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
                     .into_any_element(),
             ))
             .when(self.mfa, |d| {
@@ -875,7 +984,7 @@ impl Render for SourceForm {
                     "MFA code",
                     h_flex()
                         .gap_2()
-                        .child(div().w(rems(8.)).child(Input::new(&self.code)))
+                        .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
                         .child(
                             Button::new("unlock")
                                 .primary()
@@ -891,14 +1000,14 @@ impl Render for SourceForm {
                 v_flex()
                     .gap_1()
                     .child(
-                        h_flex().gap_2().child(Input::new(&self.find)).child(
+                        h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
                             Button::new("find")
                                 .label("Find")
                                 .loading(self.busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
                         ),
                     )
-                    .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scroll().children(
+                    .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
                         list.into_iter().enumerate().map(|(i, g)| {
                             let on = self.groups.contains(&g);
                             h_flex()
@@ -925,6 +1034,7 @@ impl Render for SourceForm {
                                 }))
                         }),
                     ))
+                    .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
                     .into_any_element(),
             ))
             .child(row(
@@ -969,10 +1079,100 @@ impl Render for SourceForm {
 
 #[cfg(test)]
 mod tests {
-    use super::SourceForm;
-    use gpui_kit::base::Root;
-    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use super::{LogsView, SourceForm};
+    use api_er_core::logs::{Level, LogLine};
+    use api_er_core::{LogKind, LogSource};
+    use gpui_kit::base::{Root, ScrollbarHandle as _};
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext, point, px, size};
+
+    #[gpui_kit::test]
+    fn long_logs_scroll_both_ways(cx: &mut TestAppContext) {
+        crate::window_tests::open("logs-scroll", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(700.), px(500.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let lines = |from: usize| -> Vec<LogLine> {
+            let line = |i: usize| LogLine {
+                source: "s".into(),
+                origin: "a.log".into(),
+                at: chrono::Local::now(),
+                level: Level::Info,
+                // Only one of them is long, and it is not the first.
+                text: if i == 50 { "word ".repeat(100) } else { format!("line {i}") },
+            };
+            (from..from + 100).map(line).collect()
+        };
+        cx.update_window(w.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.push(lines(0), cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let grip = view.read(cx).scroll[0].clone();
+            let (all, seen) = (grip.content_size(), grip.viewport_bounds());
+            assert!(all.width > seen.size.width * 2., "{all:?} in {seen:?}");
+            assert!(all.height > seen.size.height * 2., "{all:?} in {seen:?}");
+            assert_eq!(grip.list.is_scrolled_to_end(), Some(true));
+
+            // Take the lower bar at its left end and pull.
+            let at = point(seen.left() + px(20.), seen.bottom() + super::BAR / 2.);
+            window.drag(at, at + point(px(100.), px(0.)), cx);
+            window.render_frame(cx);
+            assert!(grip.offset().x < px(-50.), "{:?}", grip.offset());
+            assert!(view.read(cx).stick, "sideways still follows");
+
+            // The other one sits at its lower end.
+            let at = point(seen.right() + super::BAR / 2., seen.bottom() - px(10.));
+            window.drag(at, at - point(px(0.), px(100.)), cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).stick);
+            let read = grip.offset().y;
+            view.update(cx, |v, cx| v.push(lines(100), cx));
+            window.render_frame(cx);
+            assert_eq!(grip.offset().y, read, "new lines leave the reader alone");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_looks_for_groups_instead_of_closing(cx: &mut TestAppContext) {
+        // SAFETY: as below.
+        unsafe {
+            std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", "none");
+            std::env::set_var("AWS_CONFIG_FILE", "none");
+        }
+        crate::window_tests::open("enter", cx);
+        let mut form = None;
+        let w = cx.open_window(size(px(560.), px(800.)), |window, cx| {
+            let f = cx.new(|cx| SourceForm::new(None, window, cx));
+            f.update(cx, |f, _| f.cloud = true);
+            form = Some(f.clone());
+            Root::new(f, window, cx)
+        });
+        let form = form.unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let find = window.find_all_by_label("Search log groups")[0].bounds().center();
+            window.pointer_down(find, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(find, gpui_kit::MouseButton::Left, cx);
+            window.input("bill", cx);
+            // Already loaded: typing alone filters, in any letter case.
+            form.update(cx, |f, _| f.found = Some(vec!["Shop-Bill-LOGS".into(), "Shop-Api-LOGS".into()]));
+            // No request leaves here, `busy` stops it.
+            form.update(cx, |f, _| f.busy = true);
+            window.press("enter", cx);
+            assert!(form.read(cx).error.is_none());
+            form.update(cx, |f, _| f.busy = false);
+            window.press("enter", cx);
+            assert!(form.read(cx).busy, "Enter searches");
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn a_locked_account_asks_for_a_code(cx: &mut TestAppContext) {
