@@ -13,7 +13,7 @@ use crate::state::{Go, settings, state};
 use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
-use api_er_core::store::{PaneState, Session, Splits, TabState};
+use api_er_core::store::{Page, PaneState, Session, Splits, TabState};
 use api_er_core::{Id, Request};
 use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::{TitleBar, h_resizable, v_resizable};
@@ -218,9 +218,11 @@ impl Shell {
                 crate::theme::apply(&s, cx);
             }),
             cx.on_app_quit(|this, cx| {
-                this.save_session(cx);
+                this.keep_all(cx);
                 async {}
             }),
+            // Closing the window drops this view before the app quits.
+            cx.on_release(|this, cx| this.keep_all(cx)),
         ];
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let mut s = Self {
@@ -246,16 +248,31 @@ impl Shell {
         for p in session.panes {
             s.add_pane(s.panes.len(), p.column);
             let ix = s.panes.len() - 1;
-            for t in p.tabs {
+            for (i, t) in p.tabs.into_iter().enumerate() {
+                if i == p.active {
+                    s.panes[ix].active = s.panes[ix].tabs.len();
+                }
+                if t.page != Page::Request {
+                    // Nothing when its folder or environment is gone.
+                    if let Some(tab) = s.page_tab(t.page, window, cx) {
+                        s.panes[ix].tabs.push(Tab { pinned: t.pinned, ..tab });
+                    }
+                    continue;
+                }
                 // A clean tab shows the saved request, even if it changed on disk.
-                let saved = state(cx).read(cx).saved(&t.request.id).cloned();
-                let r = saved.filter(|_| !t.dirty).unwrap_or(t.request);
+                let Some(draft) = t.request else { continue };
+                let saved = state(cx).read(cx).saved(&draft.id).cloned();
+                let r = saved.filter(|_| !t.dirty).unwrap_or(draft);
                 let tab = s.request_tab(r, t.dirty, t.pinned, window, cx);
+                if let Content::Request(v) = &tab.content {
+                    v.update(cx, |v, cx| v.open_section(&t.section, window, cx));
+                }
                 s.panes[ix].tabs.push(tab);
             }
             let n = s.panes[ix].tabs.len();
-            s.panes[ix].active = p.active.min(n.saturating_sub(1));
+            s.panes[ix].active = s.panes[ix].active.min(n.saturating_sub(1));
         }
+        s.at = session.at.min(s.panes.len().saturating_sub(1));
         if s.panes.is_empty() {
             s.add_pane(0, 0);
         }
@@ -376,8 +393,60 @@ impl Shell {
         );
     }
 
-    fn plain(&mut self, content: Content, subs: Vec<Subscription>) -> Option<Tab> {
-        Some(Tab { id: self.fresh(), content, pinned: false, _subs: subs })
+    /// A tab for anything but a request. `None` when what it shows does not exist.
+    fn page_tab(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) -> Option<Tab> {
+        let mut _subs = vec![];
+        let st = state(cx);
+        let content = match page {
+            Page::Request => return None,
+            Page::Folder(id) => {
+                // `new` can fail, so look for the folder first.
+                st.read(cx).collection_of(&id)?;
+                Content::Folder(cx.new(|cx| FolderView::new(id, w, cx).expect("folder exists")))
+            }
+            Page::Environment(id) => {
+                if let Some(id) = &id {
+                    st.read(cx).environments.iter().find(|e| e.id == *id)?;
+                }
+                Content::Env(cx.new(|cx| EnvView::new(id, false, w, cx)))
+            }
+            Page::Runner(id) => {
+                st.read(cx).collection_of(&id)?;
+                Content::Runner(cx.new(|cx| RunnerView::new(id, w, cx)))
+            }
+            Page::Logs => {
+                let sources = st.read(cx).logs.clone();
+                let v = cx.new(|cx| LogsView::new(sources, w, cx));
+                _subs.push(cx.subscribe(&v, |_, _, e: &SourcesChanged, cx| {
+                    let list = e.0.clone();
+                    state(cx).update(cx, |s, cx| s.save_logs(list, cx));
+                }));
+                Content::Logs(v)
+            }
+            Page::Settings => Content::Settings(cx.new(|cx| SettingsView::new(w, cx))),
+        };
+        Some(Tab { id: self.fresh(), content, pinned: false, _subs })
+    }
+
+    fn tab_state(t: &Tab, cx: &App) -> TabState {
+        let page = match &t.content {
+            Content::Request(v) => {
+                let v = v.read(cx);
+                return TabState {
+                    page: Page::Request,
+                    request: Some(v.req.clone()),
+                    pinned: t.pinned,
+                    dirty: v.dirty,
+                    section: v.section_name(),
+                };
+            }
+            Content::Folder(v) => Page::Folder(v.read(cx).id.clone()),
+            Content::Env(v) => Page::Environment(v.read(cx).id.clone()),
+            Content::Runner(v) => Page::Runner(v.read(cx).folder.clone()),
+            Content::Logs(_) => Page::Logs,
+            Content::Settings(_) => Page::Settings,
+        };
+        TabState { page, pinned: t.pinned, ..Default::default() }
     }
 
     fn handle(&mut self, g: Go, window: &mut Window, cx: &mut Context<Self>) {
@@ -392,12 +461,7 @@ impl Shell {
             }
             Go::Folder(id) => self.show(
                 |c, cx| matches!(c, Content::Folder(v) if v.read(cx).id == id),
-                |this, w, cx| {
-                    // `new` can fail, so test on a scratch clone of the id first.
-                    state(cx).read(cx).collection_of(&id)?;
-                    let v = cx.new(|cx| FolderView::new(id.clone(), w, cx).expect("folder exists"));
-                    this.plain(Content::Folder(v), vec![])
-                },
+                |this, w, cx| this.page_tab(Page::Folder(id.clone()), w, cx),
                 window,
                 cx,
             ),
@@ -415,10 +479,7 @@ impl Shell {
                 // One tab per folder, so two folders can still be compared.
                 self.show(
                     |c, cx| matches!(c, Content::Runner(v) if v.read(cx).folder == id),
-                    |this, w, cx| {
-                        let v = cx.new(|cx| RunnerView::new(id.clone(), w, cx));
-                        this.plain(Content::Runner(v), vec![])
-                    },
+                    |this, w, cx| this.page_tab(Page::Runner(id.clone()), w, cx),
                     window,
                     cx,
                 );
@@ -428,24 +489,13 @@ impl Shell {
             }
             Go::Logs => self.show(
                 |c, _| matches!(c, Content::Logs(_)),
-                |this, w, cx| {
-                    let sources = state(cx).read(cx).logs.clone();
-                    let v = cx.new(|cx| LogsView::new(sources, w, cx));
-                    let sub = cx.subscribe(&v, |_, _, e: &SourcesChanged, cx| {
-                        let list = e.0.clone();
-                        state(cx).update(cx, |s, cx| s.save_logs(list, cx));
-                    });
-                    this.plain(Content::Logs(v), vec![sub])
-                },
+                |this, w, cx| this.page_tab(Page::Logs, w, cx),
                 window,
                 cx,
             ),
             Go::Settings => self.show(
                 |c, _| matches!(c, Content::Settings(_)),
-                |this, w, cx| {
-                    let v = cx.new(|cx| SettingsView::new(w, cx));
-                    this.plain(Content::Settings(v), vec![])
-                },
+                |this, w, cx| this.page_tab(Page::Settings, w, cx),
                 window,
                 cx,
             ),
@@ -469,10 +519,7 @@ impl Shell {
     fn open_env(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
         self.show(
             |c, cx| matches!(c, Content::Env(v) if v.read(cx).id == id),
-            |this, w, cx| {
-                let v = cx.new(|cx| EnvView::new(id.clone(), false, w, cx));
-                this.plain(Content::Env(v), vec![])
-            },
+            |this, w, cx| this.page_tab(Page::Environment(id.clone()), w, cx),
             window,
             cx,
         );
@@ -513,10 +560,7 @@ impl Shell {
         let Some((p, t)) = self.find_tab(id) else { return };
         let tab = self.panes[p].tabs.remove(t);
         match &tab.content {
-            Content::Request(v) => {
-                let v = v.read(cx);
-                self.closed.push(TabState { request: v.req.clone(), pinned: tab.pinned, dirty: v.dirty });
-            }
+            Content::Request(_) => self.closed.push(Self::tab_state(&tab, cx)),
             // These save a moment after typing; do it now instead.
             Content::Folder(v) => v.update(cx, |v, cx| v.flush(cx)),
             Content::Env(v) => v.update(cx, |v, cx| v.flush(cx)),
@@ -740,30 +784,36 @@ impl Shell {
         }
     }
 
+    /// Everything typed so far goes to disk, also what would be saved in a moment.
+    fn keep_all(&mut self, cx: &mut App) {
+        for t in self.panes.iter().flat_map(|p| &p.tabs) {
+            match &t.content {
+                Content::Folder(v) => v.update(cx, |v, cx| v.flush(cx)),
+                Content::Env(v) => v.update(cx, |v, cx| v.flush(cx)),
+                _ => {}
+            }
+        }
+        if let Some(v) = self.vars.clone() {
+            v.update(cx, |v, cx| v.flush(cx));
+        }
+        self.save_session(cx);
+    }
+
     fn save_session(&self, cx: &App) {
-        let panes = self
-            .panes
-            .iter()
-            .map(|p| {
-                let mut active = 0;
-                let mut tabs = vec![];
-                for (i, t) in p.tabs.iter().enumerate() {
-                    if let Content::Request(v) = &t.content {
-                        if i == p.active {
-                            active = tabs.len();
-                        }
-                        let v = v.read(cx);
-                        tabs.push(TabState { request: v.req.clone(), pinned: t.pinned, dirty: v.dirty });
-                    }
-                }
-                PaneState { tabs, active, column: p.column }
-            })
-            .filter(|p| !p.tabs.is_empty())
-            .collect();
+        let panes = self.panes.iter().map(|p| PaneState {
+            tabs: p.tabs.iter().map(|t| Self::tab_state(t, cx)).collect(),
+            active: p.active,
+            column: p.column,
+        });
+        let panes = panes.collect();
         let st = state(cx);
         let s = st.read(cx);
-        let session =
-            Session { panes, expanded: s.expanded.iter().cloned().collect(), splits: self.splits.clone() };
+        let session = Session {
+            panes,
+            at: self.at,
+            expanded: s.expanded.iter().cloned().collect(),
+            splits: self.splits.clone(),
+        };
         if let Err(e) = s.store.save("session", &session) {
             eprintln!("api-er: cannot save the session: {e:#}");
         }
@@ -1596,10 +1646,11 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ReopenTab, w, cx| {
                 if let Some(t) = this.closed.pop() {
-                    let id = t.request.id.clone();
+                    let Some(r) = t.request else { return };
+                    let id = r.id.clone();
                     this.show(
                         |c, cx| matches!(c, Content::Request(v) if v.read(cx).req.id == id),
-                        |this, w, cx| Some(this.request_tab(t.request, t.dirty, t.pinned, w, cx)),
+                        |this, w, cx| Some(this.request_tab(r, t.dirty, t.pinned, w, cx)),
                         w,
                         cx,
                     );

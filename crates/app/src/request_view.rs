@@ -330,6 +330,21 @@ impl RequestView {
         self.touched(cx);
     }
 
+    /// The section in front, as a word to save.
+    pub fn section_name(&self) -> String {
+        format!("{:?}", self.section)
+    }
+
+    pub fn open_section(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let all = self.sections(cx);
+        if let Some(s) = all.iter().map(|s| s.0).find(|s| format!("{s:?}") == name) {
+            self.section = s;
+            if s == Section::Logs {
+                self.ensure_logs(window, cx);
+            }
+        }
+    }
+
     pub fn url_focus(&self, cx: &App) -> FocusHandle {
         self.url.focus_handle(cx)
     }
@@ -560,11 +575,15 @@ impl RequestView {
                     .border_color(k.border)
                     .child(method)
                     .child(div().w(px(1.)).h(rems(1.2)).mx_1().bg(k.border))
-                    .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(suggest::field(
-                        &self.url,
-                        Input::new(&self.url).appearance(false),
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .id("url")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(CODE_FONT)
+                            .child(suggest::field(&self.url, Input::new(&self.url).appearance(false), cx)),
+                    ),
             )
             .child(
                 Button::new("send")

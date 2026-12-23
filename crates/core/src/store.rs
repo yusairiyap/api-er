@@ -170,13 +170,32 @@ impl Settings {
     }
 }
 
+/// What a tab shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Page {
+    #[default]
+    Request,
+    Folder(Id),
+    /// `None` for the globals.
+    Environment(Option<Id>),
+    Runner(Id),
+    Logs,
+    Settings,
+}
+
 /// An open tab. Unsaved edits are part of it, so closing the app loses nothing.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TabState {
-    pub request: Request,
+    pub page: Page,
+    /// The draft, for `Page::Request`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
     pub pinned: bool,
-    #[serde(default)]
     pub dirty: bool,
+    /// The section of the request that was in front.
+    pub section: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -191,6 +210,9 @@ pub struct PaneState {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
     pub panes: Vec<PaneState>,
+    /// The pane in use.
+    #[serde(default)]
+    pub at: usize,
     #[serde(default)]
     pub expanded: Vec<Id>,
     /// How the panes share the space: `columns`, and `rows-<column>`.
@@ -341,6 +363,17 @@ mod tests {
         assert!(d.path().join("settings.bad").exists());
         std::fs::write(d.path().join("settings.json"), r#"{"scale":1.5}"#).unwrap();
         assert_eq!(s.load::<Settings>("settings").scale, 1.5);
+    }
+
+    #[test]
+    fn tabs_of_older_versions_open() {
+        let r = serde_json::to_value(Request { url: "http://a".into(), ..Default::default() }).unwrap();
+        let old =
+            serde_json::json!({ "panes": [{ "active": 0, "tabs": [{ "request": r, "pinned": true }] }] });
+        let s: Session = serde_json::from_value(old).unwrap();
+        let t = &s.panes[0].tabs[0];
+        assert_eq!((&t.page, t.pinned, t.dirty), (&Page::Request, true, false));
+        assert_eq!(t.request.as_ref().unwrap().url, "http://a");
     }
 
     #[test]

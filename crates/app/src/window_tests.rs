@@ -3,7 +3,7 @@
 use crate::state::state;
 use crate::ui::{EditorState, Input, InputState};
 use crate::{shell, state, suggest};
-use api_er_core::store::{PaneState, Session, Settings, Store, TabState};
+use api_er_core::store::{Page, PaneState, Session, Settings, Store, TabState};
 use api_er_core::{Environment, Var};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -317,10 +317,13 @@ fn a_pane_comes_back_at_the_width_it_had(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn sizes_are_there_after_a_restart(cx: &mut TestAppContext) {
     let first = open("restart", cx);
-    let tab = || TabState { request: api_er_core::Request::default(), pinned: false, dirty: true };
+    let tab = || TabState { request: Some(Default::default()), dirty: true, ..Default::default() };
     let pane = |column| PaneState { tabs: vec![tab()], active: 0, column };
     let panes = Session { panes: vec![pane(0), pane(1), pane(1)], ..Default::default() };
     let store = cx.update(|cx| state(cx).read(cx).store.clone());
+    // Closing saves what was open, so this comes after it.
+    cx.update_window(first, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
     store.save("session", &panes).unwrap();
     let start = |cx: &mut TestAppContext| {
         // Only what is on disk counts.
@@ -346,7 +349,6 @@ fn sizes_are_there_after_a_restart(cx: &mut TestAppContext) {
         })
         .unwrap()
     };
-    cx.update_window(first, |_, window, _| window.remove_window()).unwrap();
     let w = start(cx);
     let (vars, tables, [a, b, c]) = look(cx, w);
     assert!((a.size.width - b.size.width).abs() < px(1.) && (b.size.height - c.size.height).abs() < px(1.));
@@ -401,6 +403,106 @@ fn sizes_are_there_after_a_restart(cx: &mut TestAppContext) {
     for (x, y) in flat(&before).into_iter().zip(flat(&after)) {
         assert!((x - y).abs() < px(1.5), "{before:?} {after:?}");
     }
+}
+
+#[gpui_kit::test]
+fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
+    use state::Go;
+    let start = |cx: &mut TestAppContext| -> AnyWindowHandle {
+        let w = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
+            let shell = cx.new(|cx| shell::Shell::new(window, cx));
+            Root::new(shell, window, cx)
+        });
+        w.into()
+    };
+    let w = open("reopen", cx);
+    let store = cx.update(|cx| state(cx).read(cx).store.clone());
+    let mut kept = api_er_core::Collection::new("Shop");
+    let (folder, mut saved) = (kept.root.id.clone(), api_er_core::Request::default());
+    saved.url = "http://saved".into();
+    kept.root.items.push(api_er_core::Item::Request(Box::new(saved.clone())));
+    let env = cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            store.save_collection(&kept).unwrap();
+            s.collections = store.collections();
+            cx.notify();
+            s.environments[0].id.clone()
+        })
+    });
+    let draft = api_er_core::Request { url: "http://draft".into(), ..Default::default() };
+    let pages = [
+        Go::Request(Box::new(saved.clone())),
+        Go::Folder(folder.clone()),
+        Go::Environment(env.clone()),
+        Go::Globals,
+        Go::Runner(Some(folder.clone())),
+        Go::Logs,
+        Go::Settings,
+        Go::Request(Box::new(draft.clone())),
+    ];
+    for g in pages {
+        cx.update(|cx| state(cx).update(cx, |s, cx| s.go(g, cx)));
+        cx.run_until_parked();
+    }
+    // Back to the saved one in the first tab, and type in it.
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-tab", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(Go::Request(Box::new(saved.clone())), cx)));
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        let url = window.find("url").bounds();
+        click(url.center(), window, cx);
+        window.press("end", cx);
+        window.input("/edited", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // No time passes: closed right after the last key.
+    let close = |cx: &mut TestAppContext, w: AnyWindowHandle| {
+        cx.update_window(w, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        store.load::<Session>("session")
+    };
+    let first = close(cx, w);
+    let tabs = &first.panes[0].tabs;
+    let kinds: Vec<_> = tabs.iter().map(|t| t.page.clone()).collect();
+    let all = [
+        Page::Request,
+        Page::Folder(folder.clone()),
+        Page::Environment(Some(env)),
+        Page::Environment(None),
+        Page::Runner(folder),
+        Page::Logs,
+        Page::Settings,
+        Page::Request,
+    ];
+    assert_eq!(kinds, all);
+    let url = |t: &TabState| (t.request.as_ref().unwrap().url.clone(), t.dirty);
+    assert_eq!(url(&tabs[0]), ("http://saved/edited".into(), true));
+    assert_eq!(url(&tabs[7]), ("http://draft".into(), true));
+    assert_eq!(first.panes[0].active, 0);
+    // The saved request itself is untouched until someone saves.
+    assert_eq!(store.collections()[0].requests(None)[0].url, "http://saved");
+
+    // What comes back is the same, so closing again writes the same.
+    let w = start(cx);
+    cx.run_until_parked();
+    let again = close(cx, w);
+    assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+
+    // Tabs of things that are gone are left out, and the one in front stays in front.
+    cx.update(|cx| state(cx).update(cx, |s, _| s.collections.clear()));
+    let mut gone = first.clone();
+    gone.panes[0].active = 7;
+    store.save("session", &gone).unwrap();
+    let w = start(cx);
+    let last = close(cx, w);
+    assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (6, 5));
 }
 
 #[gpui_kit::test]
