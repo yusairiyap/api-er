@@ -256,7 +256,21 @@ fn accept(e: &Entity<InputState>, at: usize, window: &mut Window, cx: &mut App) 
 /// `el` is the drawn field for `e`; this adds the list under it while there is one.
 pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
     let open = is_open(e, cx);
-    let base = peek::under(e, div().w_full().min_w_0().child(el), !open, cx);
+    let target = e.clone();
+    // Before the field in the same frame, so a pane being resized always shows ends.
+    let ends = move |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        if peek::resized(target.entity_id(), b.size.width, cx) && !target.focus_handle(cx).is_focused(window)
+        {
+            show_end(&target, cx);
+        }
+    };
+    let base = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .child(canvas(ends, |_, _, _, _| {}).absolute().size_full())
+        .child(el);
+    let base = peek::under(e, base, !open, cx);
     if !open {
         return base;
     }

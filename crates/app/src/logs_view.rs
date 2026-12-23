@@ -4,7 +4,7 @@
 use crate::kv::{PickWhat, pick};
 use crate::log_text::{coloured, coloured_row};
 use crate::ui::*;
-use api_er_core::logs::{Filter, Level, LogEvent, LogLine, follow};
+use api_er_core::logs::{Filter, Level, LogEvent, LogLine, follow, has_time, newest_first};
 use api_er_core::{Id, LogKind, LogSource, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::Enter;
@@ -29,6 +29,15 @@ const BAR: Pixels = px(12.);
 struct Grip {
     list: UniformListScrollHandle,
     moved: Rc<Cell<bool>>,
+    /// Rows as last drawn, to know their height.
+    drawn: Rc<Cell<usize>>,
+}
+
+impl Grip {
+    fn row_height(&self) -> Option<Pixels> {
+        let all = self.list.0.borrow().last_item_size?.contents.height;
+        (self.drawn.get() > 0).then(|| all / self.drawn.get() as f32)
+    }
 }
 
 impl ScrollbarHandle for Grip {
@@ -57,7 +66,7 @@ impl ScrollbarHandle for Grip {
 struct Column {
     /// Of one log, or of all.
     source: Option<Id>,
-    /// Indexes into `lines`.
+    /// Indexes into `lines`, the newest on top.
     rows: Rc<Vec<usize>>,
     /// The row with the longest text: it says how far the list scrolls sideways.
     longest: usize,
@@ -88,11 +97,6 @@ pub struct LogsView {
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     _pump: Task<()>,
     _sub: Subscription,
-}
-
-/// The line brings its own timestamp, so ours would only repeat it.
-fn has_time(text: &str) -> bool {
-    text.chars().take(12).filter(char::is_ascii_digit).count() >= 6
 }
 
 impl EventEmitter<SourcesChanged> for LogsView {}
@@ -180,13 +184,35 @@ impl LogsView {
         if fresh.is_empty() {
             return;
         }
+        let selected = self.selected.and_then(|i| self.lines.get(i)).cloned();
+        let tops = if self.stick { None } else { self.tops() };
         self.lines.extend(fresh.into_iter().map(Rc::new));
+        // Several logs arrive in turns, each with a past of its own.
+        self.lines.sort_by_key(|l| l.at);
         let extra = self.lines.len().saturating_sub(KEEP);
-        if extra > 0 {
-            self.lines.drain(..extra);
-            self.selected = self.selected.and_then(|s| s.checked_sub(extra));
-        }
+        self.lines.drain(..extra);
+        self.selected = selected.and_then(|s| self.lines.iter().position(|l| Rc::ptr_eq(l, &s)));
         self.refilter(cx);
+        // New lines on top push the rest down: whoever reads further down stays with their line.
+        for ((top, was), (c, g)) in tops.into_iter().flatten().zip(self.shown.iter().zip(&self.scroll)) {
+            let now = c.rows.iter().position(|i| Rc::ptr_eq(&self.lines[*i], &top));
+            if let (Some(now), Some(h)) = (now, g.row_height()) {
+                let to = g.list.offset();
+                g.list.set_offset(point(to.x, to.y - h * (now as f32 - was as f32)));
+            }
+        }
+    }
+
+    /// The line at the top of each column, and its row.
+    fn tops(&self) -> Option<Vec<(Rc<LogLine>, usize)>> {
+        self.shown
+            .iter()
+            .zip(&self.scroll)
+            .map(|(c, g)| {
+                let row = (-g.list.offset().y / g.row_height()?).max(0.) as usize;
+                Some((self.lines[*c.rows.get(row)?].clone(), row))
+            })
+            .collect()
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
@@ -209,6 +235,7 @@ impl LogsView {
                     })
                     .map(|(i, _)| i)
                     .collect();
+                let rows = newest_first(&self.lines, &rows);
                 let long = |row: &usize| self.lines[rows[*row]].text.len().min(LINE);
                 let longest = (0..rows.len()).max_by_key(long).unwrap_or(0);
                 Column { source: c, rows: Rc::new(rows), longest }
@@ -217,19 +244,17 @@ impl LogsView {
         self.scroll.resize_with(self.shown.len(), Grip::default);
         self.let_go();
         if self.stick {
-            for (c, h) in self.shown.iter().zip(&self.scroll) {
-                if !c.rows.is_empty() {
-                    h.list.scroll_to_item(c.rows.len() - 1, ScrollStrategy::Bottom);
-                }
+            for g in &self.scroll {
+                g.list.scroll_to_item(0, ScrollStrategy::Top);
             }
         }
         cx.notify();
     }
 
-    /// Dragging a scrollbar away from the end means "let me read", like the wheel does.
+    /// Dragging a scrollbar away from the top means "let me read", like the wheel does.
     fn let_go(&mut self) {
         for g in &self.scroll {
-            if g.moved.take() && g.list.is_scrolled_to_end() == Some(false) {
+            if g.moved.take() && g.offset().y < px(0.) {
                 self.stick = false;
             }
         }
@@ -282,6 +307,7 @@ impl LogsView {
     fn column(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Column { source, rows, longest } = self.shown[ix].clone();
         let grip = &self.scroll[ix];
+        grip.drawn.set(rows.len());
         let bar = |axis| Scrollbar::new(grip).axis(axis).mode(ScrollbarMode::Always).viewport_from_layout();
         let k = skin(cx);
         let title = source.as_ref().and_then(|s| self.sources.iter().find(|x| x.id == *s));
@@ -374,8 +400,8 @@ impl LogsView {
                         .with_width_from_item(Some(longest))
                         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                         .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                            // Scrolling up means "let me read".
-                            if e.delta.pixel_delta(px(20.)).y > px(0.) && this.stick {
+                            // Scrolling down means "let me read".
+                            if e.delta.pixel_delta(px(20.)).y < px(0.) && this.stick {
                                 this.stick = false;
                                 cx.notify();
                             }
@@ -388,7 +414,7 @@ impl LogsView {
                         .font_family(CODE_FONT)
                         .text_size(mono),
                     )
-                    // Beside the lines, not over them: the last line is the one being watched.
+                    // Beside the lines, not over them.
                     .child(
                         div()
                             .absolute()
@@ -553,7 +579,7 @@ impl Render for LogsView {
                         )
                     })
                     .child(
-                        tool("stick", IconName::ArrowDownToLine, "Follow new lines")
+                        tool("stick", IconName::ArrowUpToLine, "Stay at the newest line")
                             .selected(self.stick)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stick ^= true;
@@ -713,8 +739,8 @@ fn open_editor(view: Entity<LogsView>, s: Option<LogSource>, window: &mut Window
             .on_ok(move |_, _, cx| {
                 let r = f.update(cx, |f, cx| f.build(cx));
                 match r {
-                    Some(s) => {
-                        v.update(cx, |v, cx| v.put(s, cx));
+                    Some(all) => {
+                        v.update(cx, |v, cx| all.into_iter().for_each(|s| v.put(s, cx)));
                         true
                     }
                     None => false,
@@ -772,25 +798,44 @@ impl SourceForm {
         }
     }
 
-    fn build(&mut self, cx: &mut Context<Self>) -> Option<LogSource> {
+    /// What to watch. Each log group is a log of its own, with its colour and column. Only a
+    /// query stays one, because it may count or sort over all its groups.
+    fn build(&mut self, cx: &mut Context<Self>) -> Option<Vec<LogSource>> {
         let get = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let mut name = get(&self.name, cx);
+        let short = |group: &String| group.rsplit('/').next().unwrap_or(group).to_owned();
         let kind = if self.cloud {
             if self.groups.is_empty() {
                 self.error = Some("Choose at least one log group".into());
                 cx.notify();
                 return None;
             }
-            if name.is_empty() {
-                name = self.groups[0].rsplit('/').next().unwrap_or("CloudWatch").into();
-            }
-            LogKind::CloudWatch {
+            let query = if self.live { String::new() } else { self.query.read(cx).value().to_string() };
+            let kind = |groups: &[String]| LogKind::CloudWatch {
                 profile: self.profile.clone(),
                 region: get(&self.region, cx),
-                groups: self.groups.clone(),
-                query: if self.live { String::new() } else { self.query.read(cx).value().into() },
+                groups: groups.to_vec(),
+                query: query.clone(),
                 minutes: get(&self.minutes, cx).parse().unwrap_or(15),
+            };
+            let first = short(&self.groups[0]);
+            let more = self.groups.len() - 1;
+            if more > 0 && query.trim().is_empty() {
+                // The log being edited goes on as the first of them, named after its group again.
+                if name == first {
+                    name.clear();
+                }
+                let log = |(i, g): (usize, &String)| LogSource {
+                    id: if i == 0 { self.id.clone() } else { new_id() },
+                    name: if name.is_empty() { short(g) } else { format!("{name}: {}", short(g)) },
+                    kind: kind(std::slice::from_ref(g)),
+                };
+                return Some(self.groups.iter().enumerate().map(log).collect());
             }
+            if name.is_empty() {
+                name = if more > 0 { format!("{first} +{more}") } else { first };
+            }
+            kind(&self.groups)
         } else {
             let path = get(&self.path, cx).trim_matches('"').to_owned();
             if path.is_empty() {
@@ -803,7 +848,7 @@ impl SourceForm {
             }
             LogKind::Local { path, pattern: get(&self.pattern, cx) }
         };
-        Some(LogSource { id: self.id.clone(), name, kind })
+        Some(vec![LogSource { id: self.id.clone(), name, kind }])
     }
 
     fn unlock(&mut self, cx: &mut Context<Self>) {
@@ -1117,7 +1162,9 @@ mod tests {
             let (all, seen) = (grip.content_size(), grip.viewport_bounds());
             assert!(all.width > seen.size.width * 2., "{all:?} in {seen:?}");
             assert!(all.height > seen.size.height * 2., "{all:?} in {seen:?}");
-            assert_eq!(grip.list.is_scrolled_to_end(), Some(true));
+            assert_eq!(grip.offset().y, px(0.));
+            let top = |v: &LogsView| v.lines[v.shown[0].rows[0]].text.clone();
+            assert_eq!(top(view.read(cx)), "line 99");
 
             // Take the lower bar at its left end and pull.
             let at = point(seen.left() + px(20.), seen.bottom() + super::BAR / 2.);
@@ -1126,15 +1173,21 @@ mod tests {
             assert!(grip.offset().x < px(-50.), "{:?}", grip.offset());
             assert!(view.read(cx).stick, "sideways still follows");
 
-            // The other one sits at its lower end.
-            let at = point(seen.right() + super::BAR / 2., seen.bottom() - px(10.));
-            window.drag(at, at - point(px(0.), px(100.)), cx);
+            // The other one sits at its upper end.
+            let at = point(seen.right() + super::BAR / 2., seen.top() + px(10.));
+            window.drag(at, at + point(px(0.), px(100.)), cx);
             window.render_frame(cx);
             assert!(!view.read(cx).stick);
-            let read = grip.offset().y;
-            view.update(cx, |v, cx| v.push(lines(100), cx));
+            let reading = |v: &LogsView| v.tops().unwrap()[0].0.text.clone();
+            let line = reading(view.read(cx));
+            assert_ne!(line, "line 99");
+            view.update(cx, |v, cx| {
+                v.push(lines(100), cx);
+                v.push(lines(200), cx);
+            });
+            assert_eq!(top(view.read(cx)), "line 299");
             window.render_frame(cx);
-            assert_eq!(grip.offset().y, read, "new lines leave the reader alone");
+            assert_eq!(reading(view.read(cx)), line, "new lines leave the reader alone");
         })
         .unwrap();
     }
@@ -1170,6 +1223,19 @@ mod tests {
             form.update(cx, |f, _| f.busy = false);
             window.press("enter", cx);
             assert!(form.read(cx).busy, "Enter searches");
+
+            // Two groups are two logs, unless one query covers both.
+            let mut names = |live: bool| {
+                form.update(cx, |f, cx| {
+                    f.live = live;
+                    f.groups = vec!["/x/Bill".into(), "Api".into()];
+                    let all = f.build(cx).unwrap();
+                    assert_eq!(all[0].id, f.id);
+                    all.into_iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+                })
+            };
+            assert_eq!(names(true), "Bill, Api");
+            assert_eq!(names(false), "Bill +1");
         })
         .unwrap();
     }

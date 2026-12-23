@@ -7,6 +7,7 @@ use api_er_core::Id;
 use api_er_core::complete::{Meaning, Mention, mention};
 use gpui_kit::base::input::InputBaseState;
 use gpui_kit::component::input::InputModeKind;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// Passing over a variable shows nothing, resting on it does.
@@ -18,12 +19,19 @@ const MOST: usize = 600;
 
 #[derive(Default)]
 struct Peek {
-    /// Whose variables count in a field, and whether it is a script.
-    fields: HashMap<EntityId, (Id, bool)>,
+    fields: HashMap<EntityId, Field>,
     now: Option<Now>,
 }
 
 impl Global for Peek {}
+
+struct Field {
+    /// Whose variables count here.
+    owner: Id,
+    script: bool,
+    /// As last drawn.
+    width: Cell<Pixels>,
+}
 
 struct Now {
     field: EntityId,
@@ -38,11 +46,11 @@ pub fn init(cx: &mut App) {
     cx.set_global(Peek::default());
 }
 
-type Field<M> = Entity<InputBaseState<M>>;
+type InputOf<M> = Entity<InputBaseState<M>>;
 
-pub fn register<M: InputModeKind>(e: &Field<M>, owner: &str, script: bool, cx: &mut App) {
+pub fn register<M: InputModeKind>(e: &InputOf<M>, owner: &str, script: bool, cx: &mut App) {
     let id = e.entity_id();
-    cx.global_mut::<Peek>().fields.insert(id, (owner.into(), script));
+    cx.global_mut::<Peek>().fields.insert(id, Field { owner: owner.into(), script, width: Cell::default() });
     cx.observe_release(e, move |_, cx| {
         let p = cx.global_mut::<Peek>();
         p.fields.remove(&id);
@@ -51,7 +59,12 @@ pub fn register<M: InputModeKind>(e: &Field<M>, owner: &str, script: bool, cx: &
     .detach();
 }
 
-fn close<M: InputModeKind>(e: &Field<M>, cx: &mut App) {
+/// Whether the field is drawn at another width than before.
+pub fn resized(field: EntityId, to: Pixels, cx: &App) -> bool {
+    cx.global::<Peek>().fields.get(&field).is_some_and(|f| f.width.replace(to) != to)
+}
+
+fn close<M: InputModeKind>(e: &InputOf<M>, cx: &mut App) {
     if cx.global_mut::<Peek>().now.take_if(|n| n.field == e.entity_id()).is_some() {
         e.update(cx, |_, cx| cx.notify());
     }
@@ -59,11 +72,11 @@ fn close<M: InputModeKind>(e: &Field<M>, cx: &mut App) {
 
 /// The variable at a place in the window.
 fn find<M: InputModeKind>(
-    e: &Field<M>,
+    e: &InputOf<M>,
     at: gpui_kit::Point<Pixels>,
     cx: &App,
 ) -> Option<(Mention, Bounds<Pixels>)> {
-    let (owner, script) = cx.global::<Peek>().fields.get(&e.entity_id())?;
+    let Field { owner, script, .. } = cx.global::<Peek>().fields.get(&e.entity_id())?;
     let i = e.read(cx);
     if i.presentation().is_masked() {
         return None;
@@ -102,7 +115,7 @@ fn find<M: InputModeKind>(
     })
 }
 
-fn moved<M: InputModeKind>(e: &Field<M>, ev: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
+fn moved<M: InputModeKind>(e: &InputOf<M>, ev: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
     let found = if ev.pressed_button.is_none() { find(e, ev.position, cx) } else { None };
     let Some((what, at)) = found else { return close(e, cx) };
     let field = e.entity_id();
@@ -132,7 +145,7 @@ fn moved<M: InputModeKind>(e: &Field<M>, ev: &MouseMoveEvent, window: &mut Windo
 }
 
 /// `el` holds the drawn field `e`; this adds the card. `free`: nothing else is open there.
-pub fn under<M: InputModeKind>(e: &Field<M>, el: Div, free: bool, cx: &App) -> Stateful<Div> {
+pub fn under<M: InputModeKind>(e: &InputOf<M>, el: Div, free: bool, cx: &App) -> Stateful<Div> {
     let (over, out, press, key, wheel) = (e.clone(), e.clone(), e.clone(), e.clone(), e.clone());
     let now = cx.global::<Peek>().now.as_ref();
     let now = now.filter(|n| free && n.shown && n.field == e.entity_id());

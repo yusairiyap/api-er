@@ -170,6 +170,80 @@ fn resting_on_a_variable_shows_its_value(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_column_of_names_can_be_dragged(cx: &mut TestAppContext) {
+    let w = open("columns", cx);
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        let line = |w: &Window| w.find_all(("names", 0usize))[0].bounds().center();
+        let before = line(window);
+        window.drag(before, before + point(px(60.), px(0.)), cx);
+        window.render_frame(cx);
+        let moved = f32::from(line(window).x - before.x);
+        assert!((moved - 60.).abs() < 6., "moved {moved}");
+        // The globals below follow, so the two halves stay in line.
+        assert_eq!(window.find_all(("names", 0usize))[1].bounds().center().x, line(window).x);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert!(s.settings.vars_names > 0.4 && s.settings.pair_names == 0.34);
+        assert_eq!(
+            s.store.load::<api_er_core::store::Settings>("settings").vars_names,
+            s.settings.vars_names
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn long_text_shows_its_end(cx: &mut TestAppContext) {
+    struct Field(Entity<InputState>, Pixels);
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(self.1).child(suggest::field(&self.0, Input::new(&self.0), cx))
+        }
+    }
+    open("end", cx);
+    let mut made = None;
+    let w = cx.open_window(size(px(700.), px(400.)), |window, cx| {
+        let e = suggest::line("https://example.test/a/long/path/to/v6", "", "", window, cx);
+        let v = cx.new(|_| Field(e.clone(), px(200.)));
+        made = Some((e, v.clone()));
+        Root::new(v, window, cx)
+    });
+    let (e, v) = made.unwrap();
+    let at_end = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let i = e.read(cx);
+            let len = i.text().len();
+            let last = i.range_to_bounds(&(len - 1..len)).unwrap();
+            let field = i.input_bounds();
+            assert_eq!(i.cursor(), len);
+            assert!(
+                last.right() <= field.right() && last.right() > field.right() - px(30.),
+                "{last:?} {field:?}"
+            );
+        })
+        .unwrap();
+    };
+    at_end(cx);
+    // Narrower, and with other text.
+    v.update(cx, |v, cx| {
+        v.1 = px(120.);
+        cx.notify();
+    });
+    at_end(cx);
+    cx.update_window(w.into(), |_, window, cx| {
+        e.update(cx, |e, cx| e.set_value("https://example.test/another/long/one", window, cx));
+    })
+    .unwrap();
+    at_end(cx);
+}
+
+#[gpui_kit::test]
 fn a_name_opens_its_tab(cx: &mut TestAppContext) {
     let w = open("names", cx);
     for (ix, hint) in [(0, "Write {{name}}"), (1, "Available everywhere")] {

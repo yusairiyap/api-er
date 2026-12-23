@@ -135,9 +135,43 @@ pub fn reveal(key: impl Into<ElementId>, el: Div, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
+/// A single-line field. Text that does not fit shows its end, where the differences are.
 pub fn input(value: &str, placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let (v, p) = (value.to_owned(), placeholder.to_owned());
-    cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v))
+    let e = cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v));
+    show_end(&e, cx);
+    let mut seen = e.read(cx).text().clone();
+    window
+        .observe(&e, cx, move |e, window, cx| {
+            let now = e.read(cx).text();
+            if *now == seen {
+                return;
+            }
+            seen = now.clone();
+            // Whoever is typing decides what is in view.
+            if !e.focus_handle(cx).is_focused(window) {
+                show_end(&e, cx);
+            }
+        })
+        .detach();
+    let left = |e: Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut App| {
+        if matches!(event, InputEvent::Blur) {
+            show_end(&e, cx);
+        }
+    };
+    window.subscribe(&e, cx, left).detach();
+    e
+}
+
+/// Caret and view to the end. The field stops where its text does.
+pub fn show_end(e: &Entity<InputState>, cx: &mut App) {
+    e.update(cx, |i, cx| {
+        let end = i.text().len();
+        if i.selected_range().is_empty() {
+            i.set_selected_range(end..end, cx);
+        }
+        i.set_scroll_offset(point(px(-1e6), px(0.)), cx);
+    });
 }
 
 pub fn editor(value: &str, lang: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {

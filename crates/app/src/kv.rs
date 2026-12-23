@@ -1,10 +1,11 @@
 //! Editable key/value table with a spare row at the end, used for headers,
 //! params, form fields and variables. "Bulk" switches it to plain text.
 
-use crate::state::settings;
+use crate::state::{settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::history::History;
+use api_er_core::store::Settings;
 use api_er_core::{Id, Param, Var};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Redo, Undo};
@@ -74,6 +75,21 @@ pub enum KvKind {
 
 pub struct Changed;
 
+/// The line between names and values, held by the table it belongs to.
+struct DragNames(EntityId);
+
+/// What is drawn under the pointer meanwhile: nothing.
+struct Nothing;
+
+impl Render for Nothing {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The checkbox's column, in rems.
+const CHECK: f32 = 1.4;
+
 pub struct KvTable {
     kind: KvKind,
     /// The request or folder this belongs to, for suggestions. Empty for environments.
@@ -86,6 +102,9 @@ pub struct KvTable {
     seen: Vec<Kv>,
     /// Takes the keyboard when the row that had it is removed, so Ctrl+Z still lands here.
     focus: FocusHandle,
+    /// Saves the width of the names once a drag rests.
+    save: Task<()>,
+    _names: Subscription,
 }
 
 impl EventEmitter<Changed> for KvTable {}
@@ -98,6 +117,15 @@ impl KvTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let vars = kind == KvKind::Vars;
+        let mut last = names(vars, cx);
+        // Tables of a kind share it.
+        let _names = cx.observe(&state(cx), move |_, _, cx| {
+            let now = names(vars, cx);
+            if std::mem::replace(&mut last, now) != now {
+                cx.notify();
+            }
+        });
         let mut t = Self {
             kind,
             owner: owner.into(),
@@ -107,6 +135,8 @@ impl KvTable {
             history: History::default(),
             seen: items.clone(),
             focus: cx.focus_handle(),
+            save: Task::ready(()),
+            _names,
         };
         t.fill(items, window, cx);
         t
@@ -274,6 +304,40 @@ impl KvTable {
         cx.notify();
     }
 
+    fn size_names(&mut self, to: f32, cx: &mut Context<Self>) {
+        let vars = self.kind == KvKind::Vars;
+        state(cx).update(cx, |s, cx| s.size_names(vars, to, cx));
+        self.save = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.update(|cx| state(cx).update(cx, |s, cx| s.save_settings(cx)));
+        });
+    }
+
+    /// Between names and values, to drag. Rows touch, so it looks like one line.
+    fn handle(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let k = skin(cx);
+        div()
+            .id(("names", ix))
+            .test_support()
+            .absolute()
+            .top(px(-2.))
+            .bottom(px(-3.))
+            .right(px(-5.))
+            .w(px(9.))
+            .flex()
+            .justify_center()
+            .occlude()
+            .cursor_col_resize()
+            .child(div().w(px(1.)).h_full().group_hover("table", |d| d.bg(k.border)))
+            .hover(|d| d.bg(k.accent.opacity(0.25)))
+            .on_drag(DragNames(cx.entity_id()), |_, _, _, cx| cx.new(|_| Nothing))
+            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    this.size_names(Settings::NAMES, cx)
+                }
+            }))
+    }
+
     fn pick_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.rows[ix].value.clone();
         pick(PickWhat::Files, window, cx, move |paths, w, cx| {
@@ -313,6 +377,11 @@ pub fn pick(
         .detach();
 }
 
+fn names(vars: bool, cx: &App) -> f32 {
+    let s = settings(cx);
+    if vars { s.vars_names } else { s.pair_names }
+}
+
 impl Render for KvTable {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
@@ -334,8 +403,19 @@ impl Render for KvTable {
         let last = self.rows.len().saturating_sub(1);
         let kind = self.kind;
         let eyes = settings(cx).secret_buttons;
+        let names = names(kind == KvKind::Vars, cx);
+        let handles: Vec<_> = (0..self.rows.len()).map(|ix| self.handle(ix, cx).into_any_element()).collect();
         v_flex()
             .w_full()
+            .group("table")
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DragNames>, w, cx| {
+                if e.drag(cx).0 != cx.entity_id() {
+                    return;
+                }
+                // Names start after the checkbox and a gap.
+                let from = e.bounds.left() + w.rem_size() * (CHECK + 0.25);
+                this.size_names((e.event.position.x - from) / e.bounds.size.width, cx);
+            }))
             .key_context("KvTable")
             .track_focus(&self.focus)
             // Before a field's own undo, which knows nothing of the other rows.
@@ -367,7 +447,7 @@ impl Render for KvTable {
                     })
                     .child(switch),
             )
-            .children(self.rows.iter().enumerate().map(|(ix, r)| {
+            .children(self.rows.iter().zip(handles).enumerate().map(|(ix, (r, handle))| {
                 let spare = ix == last;
                 h_flex()
                     .id(("row", ix))
@@ -378,7 +458,7 @@ impl Render for KvTable {
                     .border_b_1()
                     .border_color(k.border.opacity(0.5))
                     .when(!r.enabled, |d| d.opacity(0.5))
-                    .child(div().w(rems(1.4)).flex_none().when(!spare, |d| {
+                    .child(div().w(rems(CHECK)).flex_none().when(!spare, |d| {
                         d.child(Checkbox::new(("on", ix)).checked(r.enabled).small().on_click(cx.listener(
                             move |this, on: &bool, _, cx| {
                                 this.rows[ix].enabled = *on;
@@ -386,11 +466,15 @@ impl Render for KvTable {
                             },
                         )))
                     }))
-                    .child(div().w(relative(0.34)).flex_none().font_family(CODE_FONT).child(suggest::field(
-                        &r.key,
-                        Input::new(&r.key).small().appearance(false),
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .relative()
+                            .w(relative(names))
+                            .flex_none()
+                            .font_family(CODE_FONT)
+                            .child(suggest::field(&r.key, Input::new(&r.key).small().appearance(false), cx))
+                            .child(handle),
+                    )
                     .child(
                         div()
                             .relative()

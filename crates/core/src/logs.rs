@@ -292,6 +292,31 @@ impl Tailer {
     }
 }
 
+/// The line brings its own timestamp.
+pub fn has_time(text: &str) -> bool {
+    text.chars().take(12).filter(char::is_ascii_digit).count() >= 6
+}
+
+/// Turn rows, indexes into `lines` from old to new, around. Lines that were written together,
+/// such as an exception and its stack trace, keep their own order.
+pub fn newest_first<L: AsRef<LogLine>>(lines: &[L], rows: &[usize]) -> Vec<usize> {
+    let goes_on = |a: &usize, b: &usize| {
+        let (a, b) = (lines[*a].as_ref(), lines[*b].as_ref());
+        !has_time(&b.text) && (a.at, &a.source, &a.origin) == (b.at, &b.source, &b.origin)
+    };
+    let of_one = |g: &[usize]| has_time(&lines[g[0]].as_ref().text);
+    let mut out = Vec::with_capacity(rows.len());
+    for g in rows.chunk_by(goes_on).rev() {
+        if of_one(g) {
+            out.extend(g);
+        } else {
+            // No times at all: every line stands for itself.
+            out.extend(g.iter().rev());
+        }
+    }
+    out
+}
+
 /// Follow a source until the returned future is dropped.
 pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'static) {
     match source.kind {
@@ -361,6 +386,31 @@ mod tests {
         std::fs::write(&a, "x\n").unwrap();
         assert_eq!(texts(t.poll().unwrap()), ["x"]);
         assert!(texts(t.poll().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn new_lines_come_first_and_traces_stay_whole() {
+        let at = Local::now();
+        let line = |origin: &str, text: &str| {
+            std::rc::Rc::new(LogLine {
+                source: "s".into(),
+                origin: origin.into(),
+                at,
+                level: Level::Info,
+                text: text.into(),
+            })
+        };
+        let first = |lines: &[std::rc::Rc<LogLine>]| {
+            let rows: Vec<_> = (0..lines.len()).collect();
+            newest_first(lines, &rows).iter().map(|i| lines[*i].text.clone()).collect::<Vec<_>>().join(" | ")
+        };
+        let (a, b) = ("2026-01-02 03:04:05 boom", "2026-01-02 03:04:06 fine");
+        assert_eq!(
+            first(&[line("a", a), line("a", "at X"), line("a", "at Y"), line("a", b)]),
+            format!("{b} | {a} | at X | at Y")
+        );
+        assert_eq!(first(&[line("a", a), line("b", "one"), line("b", "two")]), format!("two | one | {a}"));
+        assert_eq!(first(&[]), "");
     }
 
     #[test]

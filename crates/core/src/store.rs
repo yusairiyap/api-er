@@ -97,6 +97,9 @@ pub struct Settings {
     pub sidebar_open: bool,
     /// The variables pane on the right.
     pub vars_open: bool,
+    /// How much of a table's width the names take: variables, and everything else.
+    pub vars_names: f32,
+    pub pair_names: f32,
 }
 
 impl Default for Settings {
@@ -124,11 +127,16 @@ impl Default for Settings {
             active_env: None,
             sidebar_open: true,
             vars_open: false,
+            vars_names: Self::NAMES,
+            pair_names: Self::NAMES,
         }
     }
 }
 
 impl Settings {
+    /// The usual share of a table for its names.
+    pub const NAMES: f32 = 0.34;
+
     pub fn http(&self) -> HttpDefaults {
         HttpDefaults {
             verify_tls: self.verify_tls,

@@ -88,6 +88,18 @@ impl AppState {
 
     // ---- settings ----
 
+    /// The names' share of all tables of a kind. Not saved yet: a drag sets it many times a second.
+    pub fn size_names(&mut self, vars: bool, to: f32, cx: &mut Context<Self>) {
+        let s = &mut self.settings;
+        *(if vars { &mut s.vars_names } else { &mut s.pair_names }) = to.clamp(0.12, 0.75);
+        cx.notify();
+    }
+
+    pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let r = self.store.save("settings", &self.settings);
+        self.check(r, cx);
+    }
+
     pub fn edit_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         f(&mut self.settings);

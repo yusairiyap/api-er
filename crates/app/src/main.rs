@@ -40,6 +40,7 @@ icon_assets!(
     ExtraIcons,
     [
         ArrowDownToLine,
+        ArrowUpToLine,
         Braces,
         Circle,
         Clock,
