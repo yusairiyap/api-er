@@ -1,6 +1,6 @@
 # api-er
 
-Desktop API testing tool in Rust, drawn with GPUI (`gpui-kit`). The name is always lowercase with a dash. It must stay generic: nothing about any company, its products, hosts or data belongs here, in samples and tests included.
+Desktop API testing tool in Rust, drawn with GPUI (`gpui-kit`). The name is always lowercase with a dash.
 
 Goals, in order: easy and happy to use, fast, small, complete. When they clash, the earlier one wins.
 

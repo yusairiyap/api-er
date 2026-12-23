@@ -17,5 +17,5 @@
 - [ ] Tests and clippy run, or small enough to leave to CI
 - [ ] Looked at in light and dark, if the look changed
 - [ ] Old saved files still load, if saved data changed
-- [ ] Nothing about any company, its hosts or data, and no secrets
+- [ ] No secrets or private data, in samples and tests too
 - [ ] `CLAUDE.md` and `README.md` still true
