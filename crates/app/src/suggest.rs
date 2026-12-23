@@ -280,47 +280,61 @@ fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
     let hints: Rc<[Hint]> = l.offer.hints.clone().into();
     let (n, at, target) = (hints.len(), l.at, e.clone());
     let note = hints.get(at).map(|h| short(&h.note, 160)).filter(|n| !n.is_empty());
-    let rows = uniform_list("suggestions", n, move |range: Range<usize>, _, _| {
-        range
-            .filter_map(|ix| {
-                let h = hints.get(ix)?;
-                let target = target.clone();
-                Some(
-                    h_flex()
-                        .id(ix)
-                        .w_full()
-                        .h(rems(ROW))
-                        .px_2()
-                        .gap_4()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .map(
-                            |d| {
+    let rows =
+        uniform_list("suggestions", n, move |range: Range<usize>, _, _| {
+            range
+                .filter_map(|ix| {
+                    let h = hints.get(ix)?;
+                    let target = target.clone();
+                    Some(
+                        h_flex()
+                            .id(ix)
+                            .w_full()
+                            .h(rems(ROW))
+                            .px_2()
+                            .gap_4()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .map(|d| {
                                 if ix == at {
                                     d.bg(k.accent.opacity(0.2))
                                 } else {
                                     d.hover(|d| d.bg(k.raised))
                                 }
-                            },
-                        )
-                        .child(
-                            div().flex_1().min_w_0().truncate().font_family(CODE_FONT).child(h.label.clone()),
-                        )
-                        .child(div().flex_none().text_xs().text_color(k.muted).child(h.detail.clone()))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            // Keep the focus in the field.
-                            window.prevent_default();
-                            accept(&target, ix, window, cx);
-                        }),
-                )
-            })
-            .collect()
-    })
-    .track_scroll(&l.scroll)
-    .h(rems(ROW * n.min(8) as f32));
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(relative(0.5))
+                                    .truncate()
+                                    .font_family(CODE_FONT)
+                                    .child(h.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(k.muted)
+                                    .font_family(CODE_FONT)
+                                    .child(short(&h.note, 60)),
+                            )
+                            .child(div().flex_none().text_xs().text_color(k.muted).child(h.detail.clone()))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                // Keep the focus in the field.
+                                window.prevent_default();
+                                accept(&target, ix, window, cx);
+                            }),
+                    )
+                })
+                .collect()
+        })
+        .track_scroll(&l.scroll)
+        .h(rems(ROW * n.min(8) as f32));
     let card = v_flex()
         .occlude()
-        .w(rems(22.))
+        .w(rems(32.))
         .p_1()
         .rounded(px(9.))
         .bg(k.surface)
@@ -341,7 +355,7 @@ fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
                     .text_xs()
                     .text_color(k.muted)
                     .font_family(CODE_FONT)
-                    .truncate()
+                    .line_clamp(3)
                     .child(note),
             )
         });

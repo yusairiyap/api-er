@@ -1,6 +1,7 @@
 //! Editable key/value table with a spare row at the end, used for headers,
 //! params, form fields and variables. "Bulk" switches it to plain text.
 
+use crate::state::settings;
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::{Id, Param, Var};
@@ -264,6 +265,7 @@ impl Render for KvTable {
         }
         let last = self.rows.len().saturating_sub(1);
         let kind = self.kind;
+        let eyes = settings(cx).secret_buttons;
         v_flex()
             .w_full()
             .child(h_flex().justify_end().pb_1().child(switch))
@@ -312,7 +314,7 @@ impl Render for KvTable {
                             }),
                         ))
                     })
-                    .when(kind == KvKind::Vars, |d| {
+                    .when(kind == KvKind::Vars && (eyes || r.secret), |d| {
                         let (i, tip) = if r.secret {
                             (IconName::EyeOff, "Secret: hidden and left out of exports")
                         } else {

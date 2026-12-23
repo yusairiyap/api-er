@@ -89,6 +89,8 @@ pub struct Settings {
     pub proxy: String,
     pub history_limit: usize,
     pub redact_logs: bool,
+    /// The eye beside each variable that makes it a secret. Secrets always have theirs.
+    pub secret_buttons: bool,
     pub active_env: Option<Id>,
     pub sidebar_open: bool,
     /// The variables pane on the right.
@@ -115,6 +117,7 @@ impl Default for Settings {
             proxy: d.proxy,
             history_limit: 200,
             redact_logs: true,
+            secret_buttons: false,
             active_env: None,
             sidebar_open: true,
             vars_open: false,

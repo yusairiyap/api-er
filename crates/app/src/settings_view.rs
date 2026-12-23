@@ -1,4 +1,4 @@
-//! Everything adjustable, on one page. Changes apply at once.
+//! Everything adjustable, one group at a time. Changes apply at once.
 
 use crate::state::{Go, settings, state};
 use crate::theme::ACCENTS;
@@ -137,7 +137,27 @@ pub fn mode_picker(cx: &App) -> Div {
         .child(card(Mode::Power, "Power user", "Scripts, load tests, logs, telnet, split panes."))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Look,
+    Editor,
+    Tools,
+    Requests,
+    Secrets,
+    Data,
+}
+
+const GROUPS: [(Group, &str, IconName); 6] = [
+    (Group::Look, "Look", IconName::SunMoon),
+    (Group::Editor, "Editor", IconName::Code),
+    (Group::Tools, "Tools", IconName::WandSparkles),
+    (Group::Requests, "Requests", IconName::Send),
+    (Group::Secrets, "Secrets", IconName::EyeOff),
+    (Group::Data, "Data", IconName::FolderOpen),
+];
+
 pub struct SettingsView {
+    group: Group,
     scale: Entity<SliderState>,
     code: Entity<SliderState>,
     timeout: Entity<InputState>,
@@ -204,7 +224,7 @@ impl SettingsView {
                 cx.notify();
             }),
         ];
-        Self { scale, code, timeout, proxy, history, accent, _subs }
+        Self { group: Group::Look, scale, code, timeout, proxy, history, accent, _subs }
     }
 }
 
@@ -212,9 +232,7 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
         let s = settings(cx).clone();
-        let group = |name: &'static str| {
-            v_flex().w_full().gap_3().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
-        };
+
         let row = |label: &'static str, el: AnyElement| {
             h_flex()
                 .gap_4()
@@ -254,121 +272,154 @@ impl Render for SettingsView {
             ("Request options", IconName::Settings2, t.request_options, |t, v| t.request_options = v),
         ];
         let dir = state(cx).read(cx).store.dir().to_path_buf();
-        div().id("settings").size_full().overflow_y_scroll().child(
-            v_flex()
-                .max_w(rems(46.))
-                .mx_auto()
-                .p_6()
-                .gap_8()
-                .child(
-                    group("Look")
-                        .child(row("Theme", h_flex().child(look_picker(cx)).into_any_element()))
-                        .child(row(
-                            "Accent",
-                            h_flex()
-                                .gap_3()
-                                .flex_wrap()
-                                .child(accent_picker(cx))
-                                .child(div().w(rems(6.5)).child(Input::new(&self.accent).small()))
-                                .into_any_element(),
-                        ))
-                        .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
-                        .child(row("Code size", slider(&self.code, format!("{:.0} px", s.code_size))))
-                        .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v)))
-                        .child(row("Wrap long lines", toggle("wrap", s.wrap_lines, |s, v| s.wrap_lines = v)))
-                        .child(row(
-                            "Response on the right",
-                            toggle("side", s.side_by_side, |s, v| s.side_by_side = v),
-                        )),
-                )
-                .child(group("Tools").child(mode_picker(cx)).child(h_flex().flex_wrap().gap_2().children(
-                    tools.into_iter().map(|(name, i, on, set)| {
-                        h_flex()
-                            .id(name)
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_full()
-                            .text_sm()
-                            .cursor_pointer()
-                            .map(|d| {
-                                if on {
-                                    d.bg(k.accent.opacity(0.18))
-                                } else {
-                                    d.bg(k.raised).text_color(k.muted)
-                                }
-                            })
-                            .child(icon(i).small().text_color(if on { k.accent } else { k.muted }))
-                            .child(name)
-                            .on_click(move |_, _, cx| edit(cx, |s| set(&mut s.tools, !on)))
-                    }),
-                )))
-                .child(
-                    group("Requests")
-                        .child(row("Give up after", small(&self.timeout, "seconds, 0 waits forever")))
-                        .child(row(
-                            "Check certificates",
-                            toggle("tls", s.verify_tls, |s, v| s.verify_tls = v),
-                        ))
-                        .child(row(
-                            "Follow redirects",
-                            toggle("redir", s.follow_redirects, |s, v| s.follow_redirects = v),
-                        ))
-                        .child(row("Proxy", Input::new(&self.proxy).small().into_any_element())),
-                )
-                .child(
-                    group("Data")
-                        .child(row("Keep in history", small(&self.history, "requests")))
-                        .child(row(
-                            "Hide secrets in copied logs",
-                            toggle("redact", s.redact_logs, |s, v| s.redact_logs = v),
-                        ))
-                        .child(row(
-                            "Your files",
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(k.muted)
-                                        .child(dir.display().to_string()),
-                                )
-                                .child(
-                                    Button::new("open")
-                                        .small()
-                                        .label("Open folder")
-                                        .on_click(move |_, _, cx| cx.open_with_system(&dir)),
-                                )
-                                .into_any_element(),
-                        ))
+        let page = v_flex().w_full().gap_3();
+        let page = match self.group {
+            Group::Look => page
+                .child(row("Theme", h_flex().child(look_picker(cx)).into_any_element()))
+                .child(row(
+                    "Accent",
+                    h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(accent_picker(cx))
+                        .child(div().w(rems(6.5)).child(Input::new(&self.accent).small()))
+                        .into_any_element(),
+                ))
+                .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
+                .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v))),
+            Group::Editor => page
+                .child(row("Code size", slider(&self.code, format!("{:.0} px", s.code_size))))
+                .child(row("Wrap long lines", toggle("wrap", s.wrap_lines, |s, v| s.wrap_lines = v)))
+                .child(row(
+                    "Response on the right",
+                    toggle("side", s.side_by_side, |s, v| s.side_by_side = v),
+                )),
+            Group::Tools => page.child(mode_picker(cx)).child(h_flex().flex_wrap().gap_2().children(
+                tools.into_iter().map(|(name, i, on, set)| {
+                    h_flex()
+                        .id(name)
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_full()
+                        .text_sm()
+                        .cursor_pointer()
+                        .map(|d| {
+                            if on { d.bg(k.accent.opacity(0.18)) } else { d.bg(k.raised).text_color(k.muted) }
+                        })
+                        .child(icon(i).small().text_color(if on { k.accent } else { k.muted }))
+                        .child(name)
+                        .on_click(move |_, _, cx| edit(cx, |s| set(&mut s.tools, !on)))
+                }),
+            )),
+            Group::Requests => page
+                .child(row("Give up after", small(&self.timeout, "seconds, 0 waits forever")))
+                .child(row("Check certificates", toggle("tls", s.verify_tls, |s, v| s.verify_tls = v)))
+                .child(row(
+                    "Follow redirects",
+                    toggle("redir", s.follow_redirects, |s, v| s.follow_redirects = v),
+                ))
+                .child(row("Proxy", Input::new(&self.proxy).small().into_any_element())),
+            Group::Secrets => page
+                .child(row(
+                    "Eye beside variables",
+                    h_flex()
+                        .gap_3()
+                        .child(toggle("eyes", s.secret_buttons, |s, v| s.secret_buttons = v))
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("import")
-                                        .icon(icon(IconName::Download))
-                                        .label("Import")
-                                        .on_click(|_, _, cx| {
-                                            state(cx).update(cx, |s, cx| s.go(Go::Import, cx))
-                                        }),
-                                )
-                                .child(
-                                    Button::new("export")
-                                        .icon(icon(IconName::Upload))
-                                        .label("Export")
-                                        .on_click(|_, _, cx| {
-                                            state(cx).update(cx, |s, cx| s.go(Go::Export, cx))
-                                        }),
-                                )
-                                .child(
-                                    Button::new("again").ghost().label("Show the welcome tour").on_click(
-                                        |_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Wizard, cx)),
-                                    ),
-                                ),
+                            div().text_sm().text_color(k.muted).child("Click it to make a variable secret"),
+                        )
+                        .into_any_element(),
+                ))
+                .child(row("Hide in copied logs", toggle("redact", s.redact_logs, |s, v| s.redact_logs = v))),
+            Group::Data => page
+                .child(row("Keep in history", small(&self.history, "requests")))
+                .child(row(
+                    "Your files",
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(k.muted)
+                                .child(dir.display().to_string()),
+                        )
+                        .child(
+                            Button::new("open")
+                                .small()
+                                .label("Open folder")
+                                .on_click(move |_, _, cx| cx.open_with_system(&dir)),
+                        )
+                        .into_any_element(),
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("import")
+                                .icon(icon(IconName::Download))
+                                .label("Import")
+                                .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Import, cx))),
+                        )
+                        .child(
+                            Button::new("export")
+                                .icon(icon(IconName::Upload))
+                                .label("Export")
+                                .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Export, cx))),
+                        )
+                        .child(
+                            Button::new("again")
+                                .ghost()
+                                .label("Show the welcome tour")
+                                .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Wizard, cx))),
                         ),
+                ),
+        };
+        let nav =
+            v_flex().w(rems(10.)).flex_none().h_full().p_3().gap_1().border_r_1().border_color(k.border);
+        let nav = nav.children(GROUPS.map(|(g, name, i)| {
+            let on = self.group == g;
+            h_flex()
+                .id(("group", g as usize))
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded(px(8.))
+                .text_sm()
+                .cursor_pointer()
+                .map(|d| {
+                    if on {
+                        d.bg(k.accent.opacity(0.16)).text_color(k.text)
+                    } else {
+                        d.text_color(k.muted).hover(|d| d.bg(k.raised).text_color(k.text))
+                    }
+                })
+                .child(icon(i).small().text_color(if on { k.accent } else { k.muted }))
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.group = g;
+                    cx.notify();
+                }))
+        }));
+        let name = GROUPS.iter().find(|g| g.0 == self.group).map_or("", |g| g.1);
+        h_flex().size_full().items_stretch().child(nav).child(
+            // Its own id per group, so each keeps its own scroll position.
+            div()
+                .id(("settings", self.group as usize))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .max_w(rems(46.))
+                        .p_6()
+                        .gap_5()
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .child(page),
                 ),
         )
     }
