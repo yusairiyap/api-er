@@ -1,8 +1,9 @@
 //! Editable key/value table with a spare row at the end, used for headers,
 //! params, form fields and variables. "Bulk" switches it to plain text.
 
+use crate::suggest;
 use crate::ui::*;
-use api_er_core::{Param, Var};
+use api_er_core::{Id, Param, Var};
 use gpui_kit::component::checkbox::Checkbox;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,6 +73,8 @@ pub struct Changed;
 
 pub struct KvTable {
     kind: KvKind,
+    /// The request or folder this belongs to, for suggestions. Empty for environments.
+    owner: Id,
     rows: Vec<Row>,
     bulk: Option<Entity<EditorState>>,
     _bulk_sub: Option<Subscription>,
@@ -80,8 +83,14 @@ pub struct KvTable {
 impl EventEmitter<Changed> for KvTable {}
 
 impl KvTable {
-    pub fn new(kind: KvKind, items: Vec<Kv>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut t = Self { kind, rows: vec![], bulk: None, _bulk_sub: None };
+    pub fn new(
+        kind: KvKind,
+        owner: &str,
+        items: Vec<Kv>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut t = Self { kind, owner: owner.into(), rows: vec![], bulk: None, _bulk_sub: None };
         t.fill(items, window, cx);
         t
     }
@@ -92,8 +101,8 @@ impl KvTable {
     }
 
     fn row(&self, i: Kv, window: &mut Window, cx: &mut Context<Self>) -> Row {
-        let key = input(&i.key, "Name", window, cx);
-        let value = input(&i.value, "Value", window, cx);
+        let key = suggest::line(&i.key, "Name", &self.owner, window, cx);
+        let value = suggest::line(&i.value, "Value", &self.owner, window, cx);
         if i.secret {
             value.update(cx, |v, cx| v.set_masked(true, window, cx));
         }
@@ -161,7 +170,7 @@ impl KvTable {
             .map(|i| format!("{}{}: {}", if i.enabled { "" } else { "# " }, i.key, i.value))
             .collect::<Vec<_>>()
             .join("\n");
-        let ed = editor(&text, "text", window, cx);
+        let ed = suggest::text(&text, "text", &self.owner, window, cx);
         self._bulk_sub = Some(cx.subscribe_in(&ed, window, |this, ed, e: &InputEvent, w, cx| {
             if !matches!(e, InputEvent::Change) {
                 return;
@@ -250,7 +259,7 @@ impl Render for KvTable {
                 .size_full()
                 .gap_1()
                 .child(h_flex().justify_end().child(switch))
-                .child(div().flex_1().min_h(rems(8.)).child(Editor::new(ed).h(relative(1.))))
+                .child(div().flex_1().min_h(rems(8.)).child(suggest::code(ed, cx)))
                 .into_any_element();
         }
         let last = self.rows.len().saturating_sub(1);
@@ -278,20 +287,16 @@ impl Render for KvTable {
                             },
                         )))
                     }))
-                    .child(
-                        div()
-                            .w(relative(0.34))
-                            .flex_none()
-                            .font_family(CODE_FONT)
-                            .child(Input::new(&r.key).small().appearance(false)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(CODE_FONT)
-                            .child(Input::new(&r.value).small().appearance(false)),
-                    )
+                    .child(div().w(relative(0.34)).flex_none().font_family(CODE_FONT).child(suggest::field(
+                        &r.key,
+                        Input::new(&r.key).small().appearance(false),
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(suggest::field(
+                        &r.value,
+                        Input::new(&r.value).small().appearance(false),
+                        cx,
+                    )))
                     .when(kind == KvKind::Form && r.file, |d| {
                         d.child(
                             tool(("pick", ix), IconName::FolderOpen, "Choose file")

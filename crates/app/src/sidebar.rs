@@ -1,4 +1,4 @@
-//! Left panel: collections, environments and history.
+//! Left panel: collections, environments, history and what can be run.
 
 use crate::state::{Go, settings, state};
 use crate::ui::*;
@@ -11,6 +11,7 @@ pub enum Side {
     Collections,
     Environments,
     History,
+    Runner,
 }
 
 pub struct Sidebar {
@@ -113,6 +114,34 @@ fn walk(
             }
         }
     }
+}
+
+/// A collection or folder that can be run.
+struct Run {
+    id: Id,
+    name: SharedString,
+    depth: usize,
+    count: usize,
+}
+
+/// List `f` and the folders below it that hold requests. Returns how many requests it holds.
+fn runs(f: &Folder, depth: usize, out: &mut Vec<Run>) -> usize {
+    let at = out.len();
+    out.push(Run { id: f.id.clone(), name: f.name.clone().into(), depth, count: 0 });
+    let count = f
+        .items
+        .iter()
+        .map(|i| match i {
+            Item::Folder(f) => runs(f, depth + 1, out),
+            Item::Request(_) => 1,
+        })
+        .sum();
+    if count == 0 {
+        out.truncate(at);
+    } else {
+        out[at].count = count;
+    }
+    count
 }
 
 fn go(g: Go, cx: &mut App) {
@@ -512,6 +541,71 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn runner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let find = self.find(cx);
+        let mut rows = vec![];
+        for c in &state(cx).read(cx).collections {
+            runs(&c.root, 0, &mut rows);
+        }
+        if rows.is_empty() {
+            return empty(IconName::ListChecks, "Save a request in a collection to run it", cx)
+                .into_any_element();
+        }
+        rows.retain(|r| r.name.to_lowercase().contains(&find));
+        if rows.is_empty() {
+            return empty(IconName::Search, "Nothing found", cx).into_any_element();
+        }
+        let (rows, current) = (Rc::new(rows), self.current.clone());
+        uniform_list("runs", rows.len(), move |range, _, cx| {
+            let k = skin(cx);
+            range
+                .filter_map(|i| {
+                    let r = rows.get(i)?;
+                    let (id, root) = (r.id.clone(), r.depth == 0);
+                    let on = current.as_ref() == Some(&r.id);
+                    Some(
+                        h_flex()
+                            .id(i)
+                            .w_full()
+                            .h(rems(1.95))
+                            .gap_2()
+                            .pr_2()
+                            .pl(rems(0.5 + r.depth as f32 * 0.85))
+                            .rounded(px(7.))
+                            .text_sm()
+                            .cursor_pointer()
+                            .map(
+                                |d| {
+                                    if on {
+                                        d.bg(k.accent.opacity(0.16))
+                                    } else {
+                                        d.hover(|d| d.bg(k.raised))
+                                    }
+                                },
+                            )
+                            .child(
+                                icon(if root { IconName::Library } else { IconName::Folder })
+                                    .small()
+                                    .text_color(if root { k.accent } else { k.muted }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(root, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(r.name.clone()),
+                            )
+                            .child(div().text_xs().text_color(k.muted).child(r.count.to_string()))
+                            .on_click(move |_, _, cx| go(Go::Runner(Some(id.clone())), cx)),
+                    )
+                })
+                .collect()
+        })
+        .size_full()
+        .into_any_element()
+    }
+
     fn history(&self, cx: &mut Context<Self>) -> AnyElement {
         let find = self.find(cx);
         let rows: Vec<HistoryEntry> = state(cx)
@@ -633,6 +727,7 @@ impl Render for Sidebar {
             Side::Collections => self.tree(cx),
             Side::Environments => self.environments(cx),
             Side::History => self.history(cx),
+            Side::Runner => self.runner(cx),
         };
         v_flex()
             .size_full()
@@ -655,7 +750,7 @@ impl Render for Sidebar {
                                 .on_click(|_, _, cx| go(Go::Import, cx)),
                         )
                     })
-                    .when(side != Side::History, |d| {
+                    .when(matches!(side, Side::Collections | Side::Environments), |d| {
                         d.child(tool("add", IconName::Plus, "New").on_click(move |_, w, cx| {
                             if side == Side::Collections {
                                 new_collection(w, cx)

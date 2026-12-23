@@ -135,6 +135,38 @@ async fn pre_request_sees_the_request_as_written() {
     );
 }
 
+/// One folder script that builds the body of every request below it, by request name.
+#[tokio::test]
+async fn folder_scripts_know_which_request_they_run_for() {
+    let url = server().await;
+    let mut r = get("/orders/create");
+    r.name = "Create order".into();
+    r.method = "POST".into();
+    r.headers.push(Param::new("sku", "A1"));
+    r.body = Body::Raw { text: "{{rawBody}}".into(), lang: RawLang::Text };
+    let id = r.id.clone();
+    let mut folder = Folder::new("Orders");
+    folder.scripts.pre = r#"
+        switch (String(request.name)) {
+            case 'Create order': var obj = { sku: request.headers['sku'], step: request.url.split('/').pop() }; break;
+        }
+        pm.variables.set('rawBody', JSON.stringify(obj));
+    "#
+    .into();
+    folder.scripts.post = "pm.test(request.name + '|' + (request.id === pm.info.requestId), () => {})".into();
+    folder.items.push(Item::Request(Box::new(r.clone())));
+    let mut c = Collection::new("Shop");
+    c.root.items.push(Item::Folder(folder));
+
+    let mut j = job(r, &url);
+    j.inherited = c.inherited(&id);
+    let (x, _) = send(j).await;
+    assert_eq!(x.error, None);
+    let v: serde_json::Value = serde_json::from_slice(&x.response.unwrap().body).unwrap();
+    assert_eq!(v["body"], r#"{"sku":"A1","step":"create"}"#);
+    assert_eq!(x.tests[0].name, "Create order|true");
+}
+
 #[tokio::test]
 async fn timeouts_redirects_and_refusals_are_explained() {
     let url = server().await;

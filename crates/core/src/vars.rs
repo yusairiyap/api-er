@@ -2,6 +2,7 @@
 
 use crate::{Param, Var, new_id};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub type VarMap = BTreeMap<String, String>;
 
@@ -107,15 +108,27 @@ impl Scope {
 
 pub fn names(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    let mut rest = text;
-    while let Some(s) = rest.find("{{") {
-        rest = &rest[s + 2..];
-        let Some(e) = rest.find("}}") else { break };
-        let n = rest[..e].trim().to_owned();
-        if !n.is_empty() && !out.contains(&n) {
-            out.push(n);
+    for r in spans(text) {
+        let n = text[r.start + 2..r.end - 2].trim();
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_owned());
         }
-        rest = &rest[e + 2..];
+    }
+    out
+}
+
+/// Where each `{{name}}` is, braces included. Empty ones do not count.
+pub fn spans(text: &str) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(open) = text[at..].find("{{").map(|i| at + i) {
+        let Some(end) = text[open + 2..].find("}}").map(|i| open + 2 + i) else { break };
+        // `{{ {{x}}`: the innermost opening braces count.
+        let start = text[open..end].rfind("{{").map_or(open, |i| open + i);
+        if text.get(start + 2..end).is_some_and(|n| !n.trim().is_empty()) {
+            out.push(start..end + 2);
+        }
+        at = end + 2;
     }
     out
 }
@@ -123,6 +136,21 @@ pub fn names(text: &str) -> Vec<String> {
 fn random(max: u64) -> u64 {
     (uuid::Uuid::new_v4().as_u128() % max as u128) as u64
 }
+
+/// Every name `dynamic` answers to.
+pub const DYNAMIC: [&str; 11] = [
+    "$guid",
+    "$randomUUID",
+    "$timestamp",
+    "$timestampMs",
+    "$isoTimestamp",
+    "$randomInt",
+    "$randomBoolean",
+    "$randomAlphaNumeric",
+    "$randomFirstName",
+    "$randomEmail",
+    "$randomPhoneNumber",
+];
 
 /// Built-in `$` variables, same names as Postman.
 pub fn dynamic(name: &str) -> Option<String> {
@@ -210,6 +238,11 @@ mod tests {
     fn unknown_stays_visible() {
         assert_eq!(scope().resolve("{{nope}} {{a"), "{{nope}} {{a");
         assert_eq!(scope().missing("{{nope}}{{a}}{{$guid}}"), vec!["nope"]);
+    }
+
+    #[test]
+    fn listed_dynamic_names_work() {
+        assert!(DYNAMIC.iter().all(|n| dynamic(n).is_some()));
     }
 
     #[test]

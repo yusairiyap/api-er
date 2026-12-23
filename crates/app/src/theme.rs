@@ -76,7 +76,8 @@ impl Skin {
                 well: c(0x191f2d),
                 raised: c(0x2e394e),
                 border: c(0x3a4660),
-                text: c(0xe9edf6),
+                // Short of white: thin light text on a dark card glares.
+                text: c(0xd6dce9),
                 muted: c(0x9caac4),
                 accent,
                 on_accent,
@@ -206,30 +207,29 @@ pub fn apply(s: &Settings, cx: &mut App) {
     cx.set_global(Fade(task));
 }
 
-/// Code colours, from the same palette as everything else.
+/// Code colours: the ones Postman and VS Code use, so code looks familiar.
 fn syntax(k: &Skin) -> Option<gpui_kit::component::highlighter::SyntaxColors> {
-    let lift = |h: Hsla| if k.dark { Hsla { l: (h.l + 0.16).min(0.82), ..h } } else { h };
-    // Yellow and pink read poorly as thin text on white.
-    let ink = |h: Hsla| if k.dark { lift(h) } else { Hsla { l: h.l.min(0.38), ..h } };
-    let of = |h: Hsla| {
-        let c = h.to_rgb();
-        let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-        serde_json::json!({ "color": format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b)) })
-    };
-    let (blue, orange, pink, violet) =
-        (of(ink(k.hues[0])), of(ink(k.hues[1])), of(ink(k.hues[4])), of(ink(k.hues[5])));
-    let (text, muted, good, warn) = (of(k.text), of(k.muted), of(k.good), of(k.warn));
+    let pick = |dark: &str, light: &str| serde_json::json!({ "color": if k.dark { dark } else { light } });
+    let key = pick("#9cdcfe", "#0451a5");
+    let string = pick("#ce9178", "#a31515");
+    let escape = pick("#d7ba7d", "#c0392b");
+    let number = pick("#b5cea8", "#098658");
+    let word = pick("#569cd6", "#0000ff");
+    let call = pick("#dcdcaa", "#795e26");
+    let kind = pick("#4ec9b0", "#267f99");
+    let comment = pick("#7ca668", "#008000");
+    let plain = pick("#d4d4d4", "#24292f");
     serde_json::from_value(serde_json::json!({
-        "comment": muted, "comment.doc": muted,
-        "string": good, "string.escape": orange, "string.regex": orange, "string.special": orange,
-        "number": warn, "boolean": orange, "constant": orange,
-        "keyword": violet, "operator": muted, "preproc": violet,
-        "function": blue, "constructor": blue, "tag": blue,
-        "property": blue, "attribute": pink, "type": pink, "enum": pink,
-        "variable": text, "variable.special": pink, "embedded": text,
-        "punctuation": muted, "punctuation.bracket": muted, "punctuation.delimiter": muted,
-        "punctuation.special": orange, "title": blue, "text.literal": good,
-        "link_uri": blue, "link_text": blue,
+        "comment": comment, "comment.doc": comment,
+        "string": string, "string.escape": escape, "string.regex": escape, "string.special": escape,
+        "number": number, "boolean": word, "constant": word,
+        "keyword": word, "operator": plain, "preproc": word,
+        "function": call, "constructor": kind, "tag": word,
+        "property": key, "attribute": key, "type": kind, "enum": kind,
+        "variable": plain, "variable.special": word, "embedded": plain,
+        "punctuation": plain, "punctuation.bracket": plain, "punctuation.delimiter": plain,
+        "punctuation.special": word, "title": word, "text.literal": string,
+        "link_uri": key, "link_text": key,
     }))
     .ok()
 }

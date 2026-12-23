@@ -10,6 +10,7 @@ Goals, in order: easy and happy to use, fast, small, complete. When they clash, 
 crates/core   the engine, no UI. Tested without a window.
   model.rs      Request, Folder, Collection, Environment, Exchange (one send and its result)
   vars.rs       {{variables}}, scopes, $dynamic values
+  complete.rs   what to suggest while typing: variables, pm.*, script words
   send.rs       Job -> scripts, HTTP or telnet, scripts -> (Exchange, Scope). The one way to send.
   http.rs       reqwest, per-phase timing, client cache
   telnet.rs     steps, expected replies, negotiation
@@ -26,8 +27,9 @@ crates/app    the window
   ui.rs         imports and small helpers used everywhere (icon, tool, segmented, ask, confirm, toast)
   theme.rs      Skin: all colours. The component library's theme is derived from it.
   mood.rs       the dash that smiles
+  suggest.rs    suggestions on screen and coloured {{variables}}: `line` + `field` for one-line inputs, `text`/`script` + `code` for editors
   request_view.rs response_view.rs   a request tab
-  runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs
+  runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
   sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
 ```
 
@@ -40,9 +42,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
+- Small change (a colour, wording, spacing, one view)? Do not run the tests, clippy or a round of screenshots. Run `cargo fmt --all`, build the release exe, open it once on test data to see that it still runs, and hand it over: the user tries it, and CI runs every check on a push to main or a pull request. Run everything for changes to sending, scripts, import/export or saved files, and for large ones.
+- The user tries work done in a cloud session on their Windows PC with the desktop shortcut "api-er latest" (`tools/latest.ps1`): it fetches, picks the newest branch that has work `main` does not, builds it and runs it. So when a cloud session finishes a change: commit it, push the branch, say its name, and keep `Cargo.lock` committed (the build is `--locked`). `tools/latest.ps1 -Shortcut` makes the shortcut again.
 - `API_ER_HOME=<folder>` uses another data folder. Always set it when trying things, so real data stays untouched.
 - The release exe has to be built on Windows, because GPUI compiles its shaders with `fxc.exe`. CI does this on every push. From Linux, `cargo check -p api-er --target x86_64-pc-windows-gnu` at least type-checks the Windows build (needs `mingw-w64`).
-- To see it on a machine without a screen: `Xvfb :7 -screen 0 1440x900x24 &`, a software Vulkan driver (`mesa-vulkan-drivers`), `DISPLAY=:7 cargo run -p api-er`, then `xdotool` to click and `import -window root shot.png`. Look at the picture after every visual change, light and dark.
+- To see it on a machine without a screen: `Xvfb :7 -screen 0 1440x900x24 &`, a software Vulkan driver (`mesa-vulkan-drivers`), `DISPLAY=:7 cargo run -p api-er`, then `xdotool` to click and `import -window root shot.png`. Look at the picture, light and dark, after a large visual change.
 - Release: raise `version` in `Cargo.toml`, tag `v<version>`, push the tag. CI publishes the exe.
 
 ## Rules

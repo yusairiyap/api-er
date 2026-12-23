@@ -247,7 +247,7 @@
       body: { mode: "raw", get raw() { return r.body ?? ""; }, set raw(v) { r.body = str(v); }, update: (v) => { r.body = typeof v === "string" ? v : str(v.raw); }, toString: () => r.body ?? "" },
       addHeader: (h) => pm.request.headers.add(h), removeHeader: (k) => pm.request.headers.remove(k),
     };
-    globalThis.request = { method: r.method, url: r.url, data: r.body ?? "", headers: Object.fromEntries(r.headers) };
+    globalThis.request = { id: S.info.request_id, name: S.info.request_name, method: r.method, url: r.url, data: r.body ?? "", headers: Object.fromEntries(r.headers) };
   }
   globalThis.tests = {};
   if (S.response) {

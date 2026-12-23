@@ -292,6 +292,7 @@ dependencies = [
  "api-er-core",
  "chrono",
  "gpui-kit",
+ "lsp-types",
  "serde_json",
  "tokio",
  "winresource",

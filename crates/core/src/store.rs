@@ -91,6 +91,8 @@ pub struct Settings {
     pub redact_logs: bool,
     pub active_env: Option<Id>,
     pub sidebar_open: bool,
+    /// The variables pane on the right.
+    pub vars_open: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +117,7 @@ impl Default for Settings {
             redact_logs: true,
             active_env: None,
             sidebar_open: true,
+            vars_open: false,
         }
     }
 }

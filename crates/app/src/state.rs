@@ -1,6 +1,7 @@
 //! App-wide data and the events views use to talk to the shell.
 
 use crate::ui::*;
+use api_er_core::complete::{Known, known};
 use api_er_core::store::{HistoryEntry, Settings, Store};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
@@ -26,6 +27,7 @@ pub enum Go {
     Folder(Id),
     Environment(Id),
     Globals,
+    /// Run this collection or folder. `None` shows the list to pick from.
     Runner(Option<Id>),
     Logs,
     Settings,
@@ -274,6 +276,13 @@ impl AppState {
             env: self.active_env().map(|e| to_map(&e.vars)).unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// The same variables, for suggestions.
+    pub fn known(&self, id: &str) -> Vec<Known> {
+        let env = self.active_env().map(|e| e.vars.as_slice()).unwrap_or_default();
+        let collection = self.collection_of(id).map(|c| c.vars.as_slice()).unwrap_or_default();
+        known(&[("environment", env), ("collection", collection), ("global", &self.globals)])
     }
 
     /// Keep variables a script changed.

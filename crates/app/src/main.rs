@@ -17,6 +17,7 @@ mod settings_view;
 mod shell;
 mod sidebar;
 mod state;
+mod suggest;
 mod theme;
 mod transfer;
 mod ui;
@@ -40,6 +41,7 @@ icon_assets!(
         Code,
         Columns2,
         Download,
+        ExternalLink,
         FolderPlus,
         Gauge,
         Layers,
@@ -92,6 +94,24 @@ const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
 ];
 
+/// Drop the font's request to have its stems moved onto whole pixels. That snapping is what
+/// makes small text look hard and uneven next to other apps. Everything else stays as it is.
+fn unsnapped(font: &[u8]) -> Vec<u8> {
+    const SMOOTH: u8 = 0x02 | 0x08;
+    let mut f = font.to_vec();
+    let u16_at = |f: &[u8], i: usize| u16::from_be_bytes([f[i], f[i + 1]]) as usize;
+    let u32_at = |f: &[u8], i: usize| (u16_at(f, i) << 16) | u16_at(f, i + 2);
+    for table in (0..u16_at(&f, 4)).map(|n| 12 + n * 16) {
+        if &f[table..table + 4] == b"gasp" {
+            let at = u32_at(&f, table + 8);
+            for range in 0..u16_at(&f, at + 2) {
+                f[at + 7 + range * 4] = SMOOTH;
+            }
+        }
+    }
+    f
+}
+
 fn main() {
     let dir = Store::default_dir();
     let store = match Store::open(&dir) {
@@ -104,8 +124,11 @@ fn main() {
     };
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
-        cx.text_system().add_fonts(FONTS.map(Cow::Borrowed).to_vec()).expect("bundled fonts");
+        // ClearType's coloured edges look harsh on light-on-dark text. Plain smoothing is softer.
+        cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+        cx.text_system().add_fonts(FONTS.map(|f| Cow::Owned(unsnapped(f))).to_vec()).expect("bundled fonts");
         state::init(store, cx);
+        suggest::init(cx);
         shell::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -130,8 +153,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::Assets;
+    use super::{Assets, FONTS, unsnapped};
     use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn fonts_change_in_one_place_only() {
+        for font in FONTS {
+            let new = unsnapped(font);
+            let changed: Vec<_> = (0..font.len()).filter(|i| font[*i] != new[*i]).collect();
+            assert_eq!(changed.len(), 1);
+            assert_eq!((font[changed[0]], new[changed[0]]), (0x0f, 0x0a));
+        }
+    }
 
     /// Every icon named in the sources must be embedded.
     #[test]

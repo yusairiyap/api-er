@@ -39,7 +39,7 @@ cargo run --release -p api-er
 | Ctrl+Tab | Next tab |
 | Ctrl+S | Save |
 | Ctrl+\\ | Split right |
-| Ctrl+B, Ctrl+` | Sidebar, console |
+| Ctrl+B, Ctrl+E, Ctrl+` | Sidebar, variables, console |
 | Ctrl+O | Import |
 | Ctrl+= Ctrl+- Ctrl+0 | Size |
 | Ctrl+Shift+L | Light or dark |

@@ -1,6 +1,7 @@
 //! Auth picker shared by requests, folders and collections.
 
 use crate::kv::Changed;
+use crate::suggest;
 use crate::ui::*;
 use api_er_core::Auth;
 
@@ -20,7 +21,13 @@ impl EventEmitter<Changed> for AuthEditor {}
 const KINDS: [&str; 5] = ["Inherit", "None", "Basic", "Bearer", "API key"];
 
 impl AuthEditor {
-    pub fn new(auth: &Auth, can_inherit: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        auth: &Auth,
+        can_inherit: bool,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (mut kind, a, b, in_query) = match auth {
             Auth::Inherit => (0, "", "", false),
             Auth::None => (1, "", "", false),
@@ -31,8 +38,8 @@ impl AuthEditor {
         if !can_inherit && kind == 0 {
             kind = 1;
         }
-        let a = input(a, "", window, cx);
-        let b = input(b, "", window, cx);
+        let a = suggest::line(a, "", owner, window, cx);
+        let b = suggest::line(b, "", owner, window, cx);
         let on = |_: &mut Self, _, e: &InputEvent, cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
                 cx.emit(Changed);
@@ -80,7 +87,7 @@ impl Render for AuthEditor {
                 .gap_3()
                 .max_w(rems(36.))
                 .child(div().w(rems(6.)).flex_none().text_sm().text_color(k.muted).child(label))
-                .child(Input::new(e).mask_toggle())
+                .child(suggest::field(e, Input::new(e).mask_toggle(), cx))
         };
         v_flex()
             .gap_4()

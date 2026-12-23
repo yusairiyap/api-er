@@ -5,7 +5,8 @@ use crate::kv::{Changed, Kv, KvKind, KvTable, PickWhat, pick};
 use crate::logs_view::LogsView;
 use crate::mood::{Mood, mood};
 use crate::response_view::ResponseView;
-use crate::state::{settings, state};
+use crate::state::{Go, settings, state};
+use crate::suggest;
 use crate::ui::*;
 use api_er_core::send::{Job, send};
 use api_er_core::vars::{sync_params_from_url, url_with_params};
@@ -130,27 +131,28 @@ impl RequestView {
             }
         };
         let telnet = req.protocol == Protocol::Telnet;
-        let url = input(
+        let url = suggest::line(
             &req.url,
             if telnet { "host:port" } else { "https://api.example.com/users, or paste cURL" },
+            &req.id,
             window,
             cx,
         );
         let raw_id = if body_kind == BodyKind::GraphQl { "graphql" } else { lang_id(raw_lang) };
-        let raw = editor(&raw, raw_id, window, cx);
-        let gql_vars = editor(&vars, "json", window, cx);
-        let pre = editor(&req.scripts.pre, "javascript", window, cx);
-        let post = editor(&req.scripts.post, "javascript", window, cx);
+        let raw = suggest::text(&raw, raw_id, &req.id, window, cx);
+        let gql_vars = suggest::text(&vars, "json", &req.id, window, cx);
+        let pre = suggest::script(&req.scripts.pre, &req.id, window, cx);
+        let post = suggest::script(&req.scripts.post, &req.id, window, cx);
         let docs = editor(&req.docs, "markdown", window, cx);
-        let file = input(&file, "Path to a file", window, cx);
+        let file = suggest::line(&file, "Path to a file", &req.id, window, cx);
         let timeout =
             input(&req.options.timeout_ms.map(|t| t.to_string()).unwrap_or_default(), "Default", window, cx);
         let quiet = input(&req.telnet.quiet_ms.to_string(), "400", window, cx);
-        let params = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.params), window, cx));
-        let headers = cx.new(|cx| KvTable::new(KvKind::Plain, kvs(&req.headers), window, cx));
-        let form = cx.new(|cx| KvTable::new(KvKind::Form, form, window, cx));
-        let urlencoded = cx.new(|cx| KvTable::new(KvKind::Plain, urlenc, window, cx));
-        let auth = cx.new(|cx| AuthEditor::new(&req.auth, true, window, cx));
+        let params = cx.new(|cx| KvTable::new(KvKind::Plain, &req.id, kvs(&req.params), window, cx));
+        let headers = cx.new(|cx| KvTable::new(KvKind::Plain, &req.id, kvs(&req.headers), window, cx));
+        let form = cx.new(|cx| KvTable::new(KvKind::Form, &req.id, form, window, cx));
+        let urlencoded = cx.new(|cx| KvTable::new(KvKind::Plain, &req.id, urlenc, window, cx));
+        let auth = cx.new(|cx| AuthEditor::new(&req.auth, true, &req.id, window, cx));
         let response = cx.new(|cx| ResponseView::new(window, cx));
 
         let mut subs = vec![
@@ -228,8 +230,8 @@ impl RequestView {
     }
 
     fn step(&self, s: &TelnetStep, window: &mut Window, cx: &mut Context<Self>) -> Step {
-        let send = input(&s.send, "Text to send", window, cx);
-        let expect = input(&s.expect, "Reply contains, or /regex/", window, cx);
+        let send = suggest::line(&s.send, "Text to send", &self.req.id, window, cx);
+        let expect = suggest::line(&s.expect, "Reply contains, or /regex/", &self.req.id, window, cx);
         let on = |this: &mut Self, _, e: &InputEvent, cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
                 this.pull(cx);
@@ -553,13 +555,11 @@ impl RequestView {
                     .border_color(k.border)
                     .child(method)
                     .child(div().w(px(1.)).h(rems(1.2)).mx_1().bg(k.border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(CODE_FONT)
-                            .child(Input::new(&self.url).appearance(false)),
-                    ),
+                    .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(suggest::field(
+                        &self.url,
+                        Input::new(&self.url).appearance(false),
+                        cx,
+                    ))),
             )
             .child(
                 Button::new("send")
@@ -665,7 +665,7 @@ impl RequestView {
             },
         ));
         let fill = |e: AnyElement| div().flex_1().min_h_0().w_full().child(e);
-        let code = |e: &Entity<EditorState>| Editor::new(e).h(relative(1.)).into_any_element();
+        let code = |e: &Entity<EditorState>, cx: &App| suggest::code(e, cx).into_any_element();
         let base = v_flex().size_full().gap_2();
         match self.body_kind {
             BodyKind::None => {
@@ -697,36 +697,40 @@ impl RequestView {
                             .on_click(cx.listener(|this, _, w, cx| this.format_body(w, cx))),
                     )
                 }))
-                .child(fill(code(&self.raw)))
+                .child(fill(code(&self.raw, cx)))
             }
             BodyKind::Form => base.child(bar).child(scroll("form", self.form.clone())),
             BodyKind::UrlEncoded => base.child(bar).child(scroll("url", self.urlencoded.clone())),
-            BodyKind::File => {
-                base.child(bar).child(h_flex().gap_2().max_w(rems(36.)).child(Input::new(&self.file)).child(
-                    Button::new("choose").label("Choose file").on_click(cx.listener(|this, _, w, cx| {
-                        let f = this.file.clone();
-                        pick(PickWhat::Files, w, cx, move |p, w, cx| {
-                            if let Some(p) = p.first() {
-                                let p = p.display().to_string();
-                                f.update(cx, |f, cx| f.replace_all(p, w, cx));
-                            }
-                        })
-                    })),
-                ))
-            }
+            BodyKind::File => base.child(bar).child(
+                h_flex()
+                    .gap_2()
+                    .max_w(rems(36.))
+                    .child(suggest::field(&self.file, Input::new(&self.file), cx))
+                    .child(Button::new("choose").label("Choose file").on_click(cx.listener(
+                        |this, _, w, cx| {
+                            let f = this.file.clone();
+                            pick(PickWhat::Files, w, cx, move |p, w, cx| {
+                                if let Some(p) = p.first() {
+                                    let p = p.display().to_string();
+                                    f.update(cx, |f, cx| f.replace_all(p, w, cx));
+                                }
+                            })
+                        },
+                    ))),
+            ),
             BodyKind::GraphQl => base.child(bar).child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
                     .gap_2()
-                    .child(div().flex_1().h_full().child(code(&self.raw)))
+                    .child(div().flex_1().h_full().child(code(&self.raw, cx)))
                     .child(
                         v_flex()
                             .w(relative(0.35))
                             .h_full()
                             .child(div().text_xs().text_color(k.muted).child("Variables"))
-                            .child(fill(code(&self.gql_vars))),
+                            .child(fill(code(&self.gql_vars, cx))),
                     ),
             ),
         }
@@ -771,6 +775,32 @@ impl RequestView {
         };
         let target = ed.clone();
         let snippets = snippets.to_vec();
+        // Folder scripts run first, so an empty editor here does not mean nothing runs.
+        let s = state(cx).read(cx);
+        let above: Vec<(Id, String)> = s
+            .collection_of(&self.req.id)
+            .and_then(|c| c.path_to(&self.req.id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| !(if self.show_post { &f.scripts.post } else { &f.scripts.pre }).trim().is_empty())
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect();
+        let above = (!above.is_empty()).then(|| {
+            h_flex().flex_wrap().gap_1().text_sm().text_color(skin(cx).muted).child("Runs first:").children(
+                above.into_iter().enumerate().map(|(ix, (id, name))| {
+                    Button::new(("above", ix))
+                        .ghost()
+                        .small()
+                        .icon(icon(IconName::Folder))
+                        .label(name)
+                        .tooltip("Open to see or edit its script")
+                        .on_click(move |_, _, cx| {
+                            let id = id.clone();
+                            state(cx).update(cx, |s, cx| s.go(Go::Folder(id), cx))
+                        })
+                }),
+            )
+        });
         v_flex()
             .size_full()
             .gap_2()
@@ -811,7 +841,8 @@ impl RequestView {
                             }),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(ed).h(relative(1.))))
+            .children(above)
+            .child(div().flex_1().min_h_0().child(suggest::code(ed, cx)))
             .into_any_element()
     }
 
@@ -819,24 +850,27 @@ impl RequestView {
         let k = skin(cx);
         let this = cx.entity();
         let n = self.steps.len();
-        let rows =
-            self.steps.iter().enumerate().map(|(ix, s)| {
-                h_flex()
-                    .gap_2()
-                    .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
-                    .child(div().flex_1().font_family(CODE_FONT).child(
-                        Input::new(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
-                    ))
-                    .child(div().w(relative(0.36)).font_family(CODE_FONT).child(
-                        Input::new(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
-                    ))
-                    .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.steps.remove(ix);
-                            this.pull(cx);
-                        },
-                    )))
-            });
+        let rows = self.steps.iter().enumerate().map(|(ix, s)| {
+            h_flex()
+                .gap_2()
+                .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
+                .child(div().flex_1().font_family(CODE_FONT).child(suggest::field(
+                    &s.send,
+                    Input::new(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
+                    cx,
+                )))
+                .child(div().w(relative(0.36)).font_family(CODE_FONT).child(suggest::field(
+                    &s.expect,
+                    Input::new(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
+                    cx,
+                )))
+                .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.steps.remove(ix);
+                        this.pull(cx);
+                    },
+                )))
+        });
         let (e1, e2) = (this.clone(), this.clone());
         let t = &self.req.telnet;
         v_flex()

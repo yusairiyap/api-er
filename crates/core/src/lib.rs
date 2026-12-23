@@ -3,6 +3,7 @@
 
 pub mod cloudwatch;
 pub mod codegen;
+pub mod complete;
 pub mod curl;
 pub mod http;
 pub mod logs;

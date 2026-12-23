@@ -18,7 +18,8 @@ struct Entry {
 }
 
 pub struct RunnerView {
-    folder: Option<Id>,
+    /// The collection, folder or request this tab runs.
+    pub folder: Id,
     pub title: String,
     items: Vec<Entry>,
     load: bool,
@@ -51,21 +52,31 @@ fn num(e: &Entity<InputState>, cx: &App) -> u64 {
 }
 
 impl RunnerView {
-    pub fn new(folder: Option<Id>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Name and requests of `id` as saved now.
+    fn read(id: &str, cx: &App) -> (String, Vec<Request>) {
         let st = state(cx);
-        let s = st.read(cx);
-        let folder = folder.or_else(|| s.collections.first().map(|c| c.root.id.clone()));
-        let (title, reqs) = match folder.as_ref().and_then(|f| s.collection_of(f).map(|c| (f, c))) {
-            Some((f, c)) if c.find(f).is_some() => {
-                let r = c.find(f).unwrap();
-                (r.name.clone(), vec![r.clone()])
-            }
-            Some((f, c)) => {
-                let name = c.clone().folder_mut(f).map(|f| f.name.clone()).unwrap_or_default();
-                (name, c.requests(Some(f)).into_iter().cloned().collect())
-            }
-            None => ("Runner".into(), vec![]),
-        };
+        let Some(c) = st.read(cx).collection_of(id) else { return ("Runner".into(), vec![]) };
+        if let Some(r) = c.find(id) {
+            return (r.name.clone(), vec![r.clone()]);
+        }
+        let name = c.clone().folder_mut(id).map(|f| f.name.clone()).unwrap_or_default();
+        (name, c.requests(Some(id)).into_iter().cloned().collect())
+    }
+
+    /// Catch up with requests added, moved or deleted since, keeping what is unticked.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let (title, reqs) = Self::read(&self.folder, cx);
+        let off: Vec<Id> = self.items.iter().filter(|e| !e.on).map(|e| e.req.id.clone()).collect();
+        self.title = title;
+        self.items = reqs.into_iter().map(|req| Entry { on: !off.contains(&req.id), req }).collect();
+        cx.notify();
+    }
+
+    pub fn new(folder: Id, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (title, reqs) = Self::read(&folder, cx);
         Self {
             folder,
             title,
@@ -107,8 +118,7 @@ impl RunnerView {
                 (r, inh)
             })
             .collect();
-        let id = self.folder.clone().unwrap_or_default();
-        Plan { items, scope: s.scope(&id), defaults: s.settings.http() }
+        Plan { items, scope: s.scope(&self.folder), defaults: s.settings.http() }
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,9 +198,8 @@ impl RunnerView {
             let after = run.await.ok();
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
-                if let (true, true, Some(after), Some(f)) = (this.keep_vars, sequential, after, &this.folder)
-                {
-                    let f = f.clone();
+                if let (true, true, Some(after)) = (this.keep_vars, sequential, after) {
+                    let f = this.folder.clone();
                     state(cx).update(cx, |s, cx| s.apply_scope(&f, &before, &after, cx));
                 }
                 cx.notify();

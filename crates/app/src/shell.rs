@@ -1,7 +1,7 @@
 //! The window: title bar, rail, sidebar, panes of tabs, console and status bar.
 
 use crate::console::Console;
-use crate::details::{EnvView, FolderView};
+use crate::details::{EnvView, FolderView, VarsPane};
 use crate::jump::{Closed, Jump, flip_look};
 use crate::logs_view::{LogsView, SourcesChanged};
 use crate::mood::{Mood, mood, wordmark};
@@ -32,6 +32,7 @@ actions!(
         SplitDown,
         JumpTo,
         ToggleSidebar,
+        ToggleVariables,
         ToggleConsole,
         OpenSettings,
         ImportFiles,
@@ -57,6 +58,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-\\", SplitRight, c),
             KeyBinding::new("ctrl-k", JumpTo, c),
             KeyBinding::new("ctrl-b", ToggleSidebar, c),
+            KeyBinding::new("ctrl-e", ToggleVariables, c),
             KeyBinding::new("ctrl-`", ToggleConsole, c),
             KeyBinding::new("ctrl-,", OpenSettings, c),
             KeyBinding::new("ctrl-o", ImportFiles, c),
@@ -175,6 +177,7 @@ pub struct Shell {
     focus: FocusHandle,
     sidebar: Entity<Sidebar>,
     console: Option<Entity<Console>>,
+    vars: Option<Entity<VarsPane>>,
     wizard: Option<Entity<Wizard>>,
     jump: Option<(Entity<Jump>, Subscription)>,
     panes: Vec<Pane>,
@@ -216,6 +219,7 @@ impl Shell {
             focus,
             sidebar,
             console: None,
+            vars: None,
             wizard: None,
             jump: None,
             panes: vec![],
@@ -386,16 +390,29 @@ impl Shell {
             ),
             Go::Environment(id) => self.open_env(Some(id), window, cx),
             Go::Globals => self.open_env(None, window, cx),
-            Go::Runner(folder) => self.show(
-                // Each folder run is its own tab, so results can be compared.
-                |_, _| false,
-                |this, w, cx| {
-                    let v = cx.new(|cx| RunnerView::new(folder, w, cx));
-                    this.plain(Content::Runner(v), vec![])
-                },
-                window,
-                cx,
-            ),
+            Go::Runner(None) => {
+                self.sidebar.update(cx, |s, cx| {
+                    s.side = Side::Runner;
+                    cx.notify();
+                });
+                edit(cx, |s| s.sidebar_open = true);
+                cx.notify();
+            }
+            Go::Runner(Some(id)) => {
+                // One tab per folder, so two folders can still be compared.
+                self.show(
+                    |c, cx| matches!(c, Content::Runner(v) if v.read(cx).folder == id),
+                    |this, w, cx| {
+                        let v = cx.new(|cx| RunnerView::new(id.clone(), w, cx));
+                        this.plain(Content::Runner(v), vec![])
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(Content::Runner(v)) = self.active().cloned() {
+                    v.update(cx, |v, cx| v.refresh(cx));
+                }
+            }
             Go::Logs => self.show(
                 |c, _| matches!(c, Content::Logs(_)),
                 |this, w, cx| {
@@ -440,7 +457,7 @@ impl Shell {
         self.show(
             |c, cx| matches!(c, Content::Env(v) if v.read(cx).id == id),
             |this, w, cx| {
-                let v = cx.new(|cx| EnvView::new(id.clone(), w, cx));
+                let v = cx.new(|cx| EnvView::new(id.clone(), false, w, cx));
                 this.plain(Content::Env(v), vec![])
             },
             window,
@@ -690,6 +707,7 @@ impl Shell {
         let current = match self.active() {
             Some(Content::Request(v)) => Some(v.read(cx).req.id.clone()),
             Some(Content::Folder(v)) => Some(v.read(cx).id.clone()),
+            Some(Content::Runner(v)) => Some(v.read(cx).folder.clone()),
             _ => None,
         };
         self.sidebar.update(cx, |s, cx| {
@@ -755,7 +773,10 @@ impl Shell {
         // Windows draws its three buttons right of this row. The same room on the left
         // keeps the search box in the middle of the window.
         let balance = if cfg!(windows) { px(3. * 34. - 12. - 8.) } else { px(0.) };
-        TitleBar::new().bg(k.bg).h(rems(TITLE_HEIGHT)).child(
+        // For equal space above and below the row: no bottom border, which is invisible here,
+        // and room for the line Windows draws over the window's top edge.
+        let edge = if cfg!(windows) { px(1.) } else { px(0.) };
+        TitleBar::new().bg(k.bg).h(rems(TITLE_HEIGHT)).border_b_0().pt(edge).child(
             h_flex()
                 .size_full()
                 .pl_1()
@@ -816,7 +837,6 @@ impl Shell {
                                                 },
                                             ));
                                         }
-                                        let edit_id = on.clone();
                                         m.separator().item(
                                             PopupMenuItem::new(if none {
                                                 "New environment"
@@ -824,14 +844,23 @@ impl Shell {
                                                 "Edit variables"
                                             })
                                             .on_click(
-                                                move |_, w, cx| match edit_id.clone() {
-                                                    Some(id) => state(cx)
-                                                        .update(cx, |s, cx| s.go(Go::Environment(id), cx)),
-                                                    None => crate::sidebar::new_environment(w, cx),
+                                                move |_, w, cx| {
+                                                    if none {
+                                                        crate::sidebar::new_environment(w, cx)
+                                                    } else {
+                                                        edit(cx, |s| s.vars_open = true)
+                                                    }
                                                 },
                                             ),
                                         )
                                     }),
+                            ),
+                        )
+                        .child(
+                            div().occlude().child(
+                                tool("vars", IconName::Braces, "Variables, Ctrl+E")
+                                    .selected(s.settings.vars_open)
+                                    .on_click(|_, _, cx| edit(cx, |s| s.vars_open ^= true)),
                             ),
                         )
                         .child(
@@ -895,10 +924,7 @@ impl Shell {
             .child(pick("Requests", IconName::Library, Side::Collections))
             .child(pick("Variables", IconName::Layers, Side::Environments))
             .when(s.tools.history, |d| d.child(pick("History", IconName::Clock, Side::History)))
-            .when(s.tools.runner, |d| {
-                let on = matches!(here, Some(Content::Runner(_)));
-                d.child(go("Runner", IconName::ListChecks, on, Go::Runner(None)))
-            })
+            .when(s.tools.runner, |d| d.child(pick("Runner", IconName::ListChecks, Side::Runner)))
             .when(s.tools.logs, |d| {
                 let on = matches!(here, Some(Content::Logs(_)));
                 d.child(go("Logs", IconName::ScrollText, on, Go::Logs))
@@ -1314,6 +1340,19 @@ impl Shell {
         cx.notify();
     }
 
+    /// The pane exists only while it is open.
+    fn vars_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<VarsPane>> {
+        if !settings(cx).vars_open {
+            if let Some(v) = self.vars.take() {
+                // Saving notifies this view, so not in the middle of drawing it.
+                cx.defer(move |cx| v.update(cx, |v, cx| v.flush(cx)));
+            }
+        } else if self.vars.is_none() {
+            self.vars = Some(cx.new(|cx| VarsPane::new(window, cx)));
+        }
+        self.vars.clone()
+    }
+
     fn toggle_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.jump.take().is_none() {
             let j = cx.new(|cx| Jump::new(window, cx));
@@ -1345,9 +1384,10 @@ impl Pane {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
         let s = settings(cx).clone();
+        let vars = self.vars_pane(window, cx);
         if !s.tools.console {
             self.console = None;
         }
@@ -1395,7 +1435,15 @@ impl Render for Shell {
                         .child(div().size_full().p(px(GUTTER)).child(self.sidebar.clone())),
                 )
             })
-            .child(resizable_panel().child(work));
+            .child(resizable_panel().child(work))
+            .when_some(vars, |d, v| {
+                d.child(
+                    resizable_panel()
+                        .size(px(360. * s.scale))
+                        .size_range(px(240.)..px(760.))
+                        .child(div().size_full().p(px(GUTTER)).child(v)),
+                )
+            });
         base.key_context("Shell")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Send, w, cx| {
@@ -1433,6 +1481,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &SplitDown, w, cx| this.split(Zone::Down, w, cx)))
             .on_action(cx.listener(|this, _: &JumpTo, w, cx| this.toggle_jump(w, cx)))
             .on_action(|_: &ToggleSidebar, _, cx| edit(cx, |s| s.sidebar_open ^= true))
+            .on_action(|_: &ToggleVariables, _, cx| edit(cx, |s| s.vars_open ^= true))
             .on_action(cx.listener(|this, _: &ToggleConsole, w, cx| {
                 if settings(cx).tools.console {
                     this.toggle_console(w, cx)

@@ -5,6 +5,7 @@ use crate::auth::AuthEditor;
 use crate::kv::{Changed, Kv, KvKind, KvTable};
 use crate::request_view::scroll;
 use crate::state::{Go, settings, state};
+use crate::suggest;
 use crate::ui::*;
 use api_er_core::{Environment, Folder, Id, Var};
 
@@ -38,10 +39,10 @@ impl FolderView {
         let root = c.root.id == id;
         let f: Folder = c.folder_mut(&id)?.clone();
         let vars = c.vars.iter().map(Kv::from).collect();
-        let vars = cx.new(|cx| KvTable::new(KvKind::Vars, vars, window, cx));
-        let auth = cx.new(|cx| AuthEditor::new(&f.auth, !root, window, cx));
-        let pre = editor(&f.scripts.pre, "javascript", window, cx);
-        let post = editor(&f.scripts.post, "javascript", window, cx);
+        let vars = cx.new(|cx| KvTable::new(KvKind::Vars, &id, vars, window, cx));
+        let auth = cx.new(|cx| AuthEditor::new(&f.auth, !root, &id, window, cx));
+        let pre = suggest::script(&f.scripts.pre, &id, window, cx);
+        let post = suggest::script(&f.scripts.post, &id, window, cx);
         let docs = editor(&f.docs, "markdown", window, cx);
         let mut _subs = vec![
             cx.subscribe(&vars, |this, _, _: &Changed, cx| this.touched(cx)),
@@ -55,8 +56,14 @@ impl FolderView {
                 }
             }));
         }
-        let section = if root { Section::Variables } else { Section::Auth };
-        Some(Self { id, root, section, show_post: false, vars, auth, pre, post, docs, pending: None, _subs })
+        let scripted = !f.scripts.is_empty();
+        let section = match (root, scripted) {
+            (true, _) => Section::Variables,
+            (_, true) => Section::Scripts,
+            _ => Section::Auth,
+        };
+        let show_post = scripted && f.scripts.pre.trim().is_empty();
+        Some(Self { id, root, section, show_post, vars, auth, pre, post, docs, pending: None, _subs })
     }
 
     pub fn title(&self, cx: &App) -> String {
@@ -117,38 +124,42 @@ impl Render for FolderView {
             sections.push((Section::Variables, "Variables".into()));
         }
         sections.push((Section::Auth, "Auth".into()));
-        if tools.scripts {
+        // Scripts that run are never hidden, whatever the mode.
+        let has = |e: &Entity<EditorState>| !e.read(cx).value().trim().is_empty();
+        if tools.scripts || has(&self.pre) || has(&self.post) {
             sections.push((Section::Scripts, "Scripts".into()));
         }
         sections.push((Section::Docs, "Docs".into()));
         let this = cx.entity();
         let t = this.clone();
         let id = self.id.clone();
-        let content =
-            match self.section {
-                Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
-                Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
-                Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
-                Section::Scripts => v_flex()
-                    .size_full()
-                    .gap_2()
-                    .child(h_flex().child(segmented(
-                        "when",
-                        [(false, "Before request".into()), (true, "After response".into())],
-                        self.show_post,
-                        cx,
-                        move |v, _, cx| {
-                            t.update(cx, |t, cx| {
-                                t.show_post = v;
-                                cx.notify();
-                            })
-                        },
-                    )))
-                    .child(div().flex_1().min_h_0().child(
-                        Editor::new(if self.show_post { &self.post } else { &self.pre }).h(relative(1.)),
-                    ))
-                    .into_any_element(),
-            };
+        let content = match self.section {
+            Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
+            Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
+            Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Scripts => v_flex()
+                .size_full()
+                .gap_2()
+                .child(h_flex().child(segmented(
+                    "when",
+                    [(false, "Before request".into()), (true, "After response".into())],
+                    self.show_post,
+                    cx,
+                    move |v, _, cx| {
+                        t.update(cx, |t, cx| {
+                            t.show_post = v;
+                            cx.notify();
+                        })
+                    },
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(suggest::code(if self.show_post { &self.post } else { &self.pre }, cx)),
+                )
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
             .p_4()
@@ -194,15 +205,17 @@ impl Render for FolderView {
 /// An environment, or the globals when `id` is `None`.
 pub struct EnvView {
     pub id: Option<Id>,
+    /// Drawn small, for the variables pane.
+    pane: bool,
     vars: Entity<KvTable>,
     pending: Option<Task<()>>,
     _subs: [Subscription; 2],
 }
 
 impl EnvView {
-    pub fn new(id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: Option<Id>, pane: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let items = Self::stored(&id, cx).unwrap_or_default();
-        let vars = cx.new(|cx| KvTable::new(KvKind::Vars, items, window, cx));
+        let vars = cx.new(|cx| KvTable::new(KvKind::Vars, "", items, window, cx));
         let _subs = [
             cx.subscribe(&vars, |this, _, _: &Changed, cx| {
                 this.pending = Some(cx.spawn(async move |this, cx| {
@@ -221,7 +234,7 @@ impl EnvView {
                 cx.notify();
             }),
         ];
-        Self { id, vars, pending: None, _subs }
+        Self { id, pane, vars, pending: None, _subs }
     }
 
     fn stored(id: &Option<Id>, cx: &App) -> Option<Vec<Kv>> {
@@ -261,6 +274,24 @@ impl EnvView {
 impl Render for EnvView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
+        let picture = if self.id.is_none() { IconName::Globe } else { IconName::Layers };
+        if self.pane {
+            let go = self.id.clone().map_or(Go::Globals, Go::Environment);
+            let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD);
+            return v_flex()
+                .size_full()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(icon(picture).small().text_color(k.accent))
+                        .child(name.child(self.title(cx)))
+                        .child(
+                            tool("tab", IconName::ExternalLink, "Open in a tab")
+                                .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(go.clone(), cx))),
+                        ),
+                )
+                .child(scroll("vars", self.vars.clone()));
+        }
         let active = self.id.is_some() && settings(cx).active_env == self.id;
         let id = self.id.clone();
         v_flex()
@@ -270,11 +301,7 @@ impl Render for EnvView {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(
-                        icon(if self.id.is_none() { IconName::Globe } else { IconName::Layers })
-                            .large()
-                            .text_color(k.accent),
-                    )
+                    .child(icon(picture).large().text_color(k.accent))
                     .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child(self.title(cx)))
                     .when(self.id.is_some() && !active, |d| {
                         d.child(Button::new("use").primary().label("Use this").on_click(move |_, _, cx| {
@@ -299,5 +326,67 @@ impl Render for EnvView {
                 "Write {{name}} in a URL, header or body. The eye hides a value."
             }))
             .child(scroll("vars", self.vars.clone()))
+    }
+}
+
+/// The pane on the right: the environment in use above the globals, both editable.
+pub struct VarsPane {
+    env: Option<Entity<EnvView>>,
+    globals: Entity<EnvView>,
+    _sub: Subscription,
+}
+
+impl VarsPane {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let globals = cx.new(|cx| EnvView::new(None, true, window, cx));
+        let _sub = cx.observe_in(&state(cx), window, |this, _, w, cx| this.follow(w, cx));
+        let mut this = Self { env: None, globals, _sub };
+        this.follow(window, cx);
+        this
+    }
+
+    /// Show whichever environment is in use now.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let want = state(cx).read(cx).active_env().map(|e| e.id.clone());
+        if self.env.as_ref().and_then(|e| e.read(cx).id.clone()) == want {
+            return;
+        }
+        if let Some(old) = self.env.take() {
+            old.update(cx, |v, cx| v.flush(cx));
+        }
+        self.env = want.map(|id| cx.new(|cx| EnvView::new(Some(id), true, window, cx)));
+        cx.notify();
+    }
+
+    /// Save what was typed a moment ago.
+    pub fn flush(&self, cx: &mut App) {
+        for v in self.env.iter().chain([&self.globals]) {
+            v.update(cx, |v, cx| v.flush(cx));
+        }
+    }
+}
+
+impl Render for VarsPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let half = || div().flex_1().min_h_0().w_full();
+        v_flex()
+            .size_full()
+            .p_3()
+            .gap_3()
+            .rounded(px(12.))
+            .bg(k.well)
+            .overflow_hidden()
+            .child(h_flex().child(div().flex_1().text_sm().text_color(k.muted).child("Variables")).child(
+                tool("close", IconName::X, "Close, Ctrl+E").on_click(|_, _, cx| {
+                    state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.vars_open = false))
+                }),
+            ))
+            .child(match &self.env {
+                Some(v) => half().child(v.clone()),
+                None => half().child(empty(IconName::Layers, "Pick an environment at the top right", cx)),
+            })
+            .child(div().h(px(1.)).w_full().bg(k.border))
+            .child(half().child(self.globals.clone()))
     }
 }
