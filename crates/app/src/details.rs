@@ -220,7 +220,11 @@ pub struct EnvView {
 impl EnvView {
     pub fn new(id: Option<Id>, pane: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let items = Self::stored(&id, cx).unwrap_or_default();
-        let vars = cx.new(|cx| KvTable::new(KvKind::Vars, "", items, window, cx));
+        let vars = cx.new(|cx| {
+            let t = KvTable::new(KvKind::Vars, "", items, window, cx);
+            // The pane is narrow: values need all of it.
+            if pane { t.bare() } else { t }
+        });
         let _subs = [
             cx.subscribe(&vars, |this, _, _: &Changed, cx| {
                 this.pending = Some(cx.spawn(async move |this, cx| {

@@ -326,6 +326,19 @@ impl Render for SettingsView {
                 .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
                 .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
                 .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v)))
+                .child(row(
+                    "Scroll fields on hover",
+                    h_flex()
+                        .gap_3()
+                        .child(toggle("glide", s.glide, |s, v| s.glide = v))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(k.muted)
+                                .child("Long text moves with the mouse over it"),
+                        )
+                        .into_any_element(),
+                ))
                 .when(crate::tray::THERE, |d| {
                     d.child(row(
                         "Keep running when closed",

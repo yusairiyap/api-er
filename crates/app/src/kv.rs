@@ -92,6 +92,8 @@ const CHECK: f32 = 1.4;
 
 pub struct KvTable {
     kind: KvKind,
+    /// No button to remove a row: one that is emptied goes away by itself.
+    bare: bool,
     /// The request or folder this belongs to, for suggestions. Empty for environments.
     owner: Id,
     rows: Vec<Row>,
@@ -128,6 +130,7 @@ impl KvTable {
         });
         let mut t = Self {
             kind,
+            bare: false,
             owner: owner.into(),
             rows: vec![],
             bulk: None,
@@ -140,6 +143,11 @@ impl KvTable {
         };
         t.fill(items, window, cx);
         t
+    }
+
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
     }
 
     fn fill(&mut self, items: Vec<Kv>, window: &mut Window, cx: &mut Context<Self>) {
@@ -162,15 +170,30 @@ impl KvTable {
                 this.pad(w, cx);
                 this.touched(true, cx);
             }
+            if this.bare && matches!(e, InputEvent::Blur) {
+                this.sweep(w, cx);
+            }
         };
         let _subs = [cx.subscribe_in(&key, window, on), cx.subscribe_in(&value, window, on)];
         Row { key, value, enabled: i.enabled, file: i.file, secret: i.secret, note: i.note, _subs }
     }
 
+    /// Drop emptied rows, except the last and the one being typed in.
+    fn sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (before, last) = (self.rows.len(), self.rows.len().saturating_sub(1));
+        let mut ix = 0;
+        self.rows.retain(|r| {
+            let typing = [&r.key, &r.value].iter().any(|e| e.focus_handle(cx).is_focused(window));
+            ix += 1;
+            ix > last || typing || !blank(r, cx)
+        });
+        if self.rows.len() != before {
+            cx.notify();
+        }
+    }
+
     /// Always leave one blank row to type into.
     fn pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let blank =
-            |r: &Row, cx: &App| r.key.read(cx).text().len() == 0 && r.value.read(cx).text().len() == 0;
         if self.rows.last().is_none_or(|r| !blank(r, cx)) {
             let r = self.row(Kv { enabled: true, ..Default::default() }, window, cx);
             self.rows.push(r);
@@ -377,6 +400,10 @@ pub fn pick(
         .detach();
 }
 
+fn blank(r: &Row, cx: &App) -> bool {
+    r.key.read(cx).text().len() == 0 && r.value.read(cx).text().len() == 0
+}
+
 fn names(vars: bool, cx: &App) -> f32 {
     let s = settings(cx);
     if vars { s.vars_names } else { s.pair_names }
@@ -487,7 +514,7 @@ impl Render for KvTable {
                                 cx,
                             ))
                             // Over the end of the value, so it takes no room until it is needed.
-                            .when(!spare, |d| {
+                            .when(!spare && !self.bare, |d| {
                                 d.child(
                                     div()
                                         .absolute()

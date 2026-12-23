@@ -170,6 +170,9 @@ pub fn soft(
         .child(canvas(before, |_, _, _, _| {}).absolute().size_full())
         .child(el)
         .on_mouse_move(move |ev, window, cx| {
+            if !settings(cx).glide {
+                return;
+            }
             let Some((view, start, end)) = extent(over.read(cx)) else { return };
             let fits = end - start <= view.size.width + px(1.);
             if fits || ev.pressed_button.is_some() || over.focus_handle(cx).is_focused(window) {
@@ -252,5 +255,9 @@ mod tests {
         // Gone, it goes back.
         let (back, _) = rest(300., cx);
         assert!((back - end).abs() < px(1.), "{back:?} {end:?}");
+        // Switched off it stays where it is.
+        cx.update(|cx| crate::settings_view::edit(cx, |s| s.glide = false));
+        let (still, _) = rest(4., cx);
+        assert!((still - end).abs() < px(1.), "{still:?} {end:?}");
     }
 }

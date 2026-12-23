@@ -96,6 +96,8 @@ pub struct Settings {
     pub scale: f32,
     pub code_size: f32,
     pub animations: bool,
+    /// Text that does not fit its field moves with the pointer over it.
+    pub glide: bool,
     pub mode: Mode,
     pub tools: Tools,
     pub wrap_lines: bool,
@@ -131,6 +133,7 @@ impl Default for Settings {
             scale: 1.0,
             code_size: 13.0,
             animations: true,
+            glide: true,
             mode: Mode::Simple,
             tools: Tools::default(),
             wrap_lines: true,

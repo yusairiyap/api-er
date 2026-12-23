@@ -77,12 +77,25 @@ fn a_removed_variable_comes_back(cx: &mut TestAppContext) {
         cx.run_until_parked();
         cx.update_window(w, |_, window, cx| globals(window, cx)).unwrap()
     };
-    // From the top: the environment's one, then the globals a and b.
+    // From the top: the environment's one, its spare one, then the globals a and b. There is no
+    // button to remove a row here: emptied and left, it is gone.
+    // A window in the background hears nothing of a field being left.
+    cx.update_window(w, |_, window, _| window.activate_window()).unwrap();
+    cx.run_until_parked();
     let remove = |window: &mut Window, cx: &mut App| {
-        click(window.find_all_by_label("Remove")[1].bounds().center(), window, cx)
+        assert!(window.find_all_by_label("Remove").is_empty());
+        for (field, ix) in [("Name", 2), ("Value", 2), ("Value", 3)] {
+            click(window.find_all_by_label(field)[ix].bounds().center(), window, cx);
+            if ix == 2 {
+                window.press("ctrl-a", cx);
+                window.press("backspace", cx);
+            }
+            window.render_frame(cx);
+        }
     };
     assert_eq!(act(cx, &remove), "b=2");
-    // The keyboard still works although the row that was clicked is gone.
+    // Two of the environment, then b and the spare one.
+    act(cx, &|w, _| assert_eq!(w.find_all_by_label("Value").len(), 4));
     assert_eq!(act(cx, &|w, cx| w.press("ctrl-z", cx)), "a=1 b=2");
     assert_eq!(act(cx, &|w, cx| w.press("ctrl-y", cx)), "b=2");
     assert_eq!(act(cx, &|w, cx| w.click("undo", cx)), "a=1 b=2");
