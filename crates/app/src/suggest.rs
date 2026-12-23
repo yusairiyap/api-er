@@ -3,12 +3,15 @@
 //! in `api_er_core::complete`.
 
 use crate::peek;
+use crate::soft;
 use crate::state::state;
 use crate::theme::Skin;
 use crate::ui::*;
 use api_er_core::Id;
 use api_er_core::complete::{Hint, Offer, script as in_script, variables};
+use api_er_core::insights::{self, Token};
 use api_er_core::vars::spans;
+use gpui_kit::component::Theme;
 use gpui_kit::component::input::{
     CompletionProvider, Enter, Escape, IndentInline, MoveDown, MoveUp, Rope, RopeExt as _, TextDecoration,
     highlight_contains,
@@ -57,29 +60,54 @@ impl CompletionProvider for Source {
             }
             (from, variables(&text.slice(from..to).to_string(), offset - from, &known))
         };
-        let Offer { range, query, hints } = offer.unwrap_or_default();
-        let range = lsp_types::Range {
-            start: text.offset_to_position(base + range.start),
-            end: text.offset_to_position(base + range.end),
-        };
-        let items = hints
-            .into_iter()
-            .map(|h| CompletionItem {
-                label: h.label,
-                detail: match (h.note.is_empty(), h.detail.is_empty()) {
-                    (true, true) => None,
-                    (true, false) => Some(h.detail),
-                    _ => Some(format!("{}  ·  {}", short(&h.note, 24), h.detail)),
-                },
-                filter_text: Some(query.clone()),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: h.insert })),
-                ..Default::default()
-            })
-            .collect();
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        answer(text, base, offer)
     }
 
     /// Always ask: an empty answer is what closes the menu.
+    fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
+        true
+    }
+}
+
+/// An offer for the text from `base` on, in the words of the editor.
+fn answer(text: &Rope, base: usize, offer: Option<Offer>) -> Task<Result<CompletionResponse>> {
+    let Offer { range, query, hints } = offer.unwrap_or_default();
+    let range = lsp_types::Range {
+        start: text.offset_to_position(base + range.start),
+        end: text.offset_to_position(base + range.end),
+    };
+    let items = hints
+        .into_iter()
+        .map(|h| CompletionItem {
+            label: h.label,
+            detail: match (h.note.is_empty(), h.detail.is_empty()) {
+                (true, true) => None,
+                (true, false) => Some(h.detail),
+                _ => Some(format!("{}  ·  {}", short(&h.note, 24), h.detail)),
+            },
+            filter_text: Some(query.clone()),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: h.insert })),
+            ..Default::default()
+        })
+        .collect();
+    Task::ready(Ok(CompletionResponse::Array(items)))
+}
+
+/// A CloudWatch Logs Insights query.
+struct Query;
+
+impl CompletionProvider for Query {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: CompletionContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        answer(text, 0, insights::suggest(&text.to_string(), offset))
+    }
+
     fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
         true
     }
@@ -96,7 +124,7 @@ fn short(v: &str, most: usize) -> String {
 fn with_source(
     value: &str,
     lang: &str,
-    source: Source,
+    source: impl CompletionProvider + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<EditorState> {
@@ -123,6 +151,43 @@ pub fn script(value: &str, owner: &str, window: &mut Window, cx: &mut App) -> En
 pub fn text(value: &str, lang: &str, owner: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     let e = with_source(value, lang, Source { owner: owner.into(), script: false }, window, cx);
     peek::register(&e, owner, false, cx);
+    painted(&e, colours, cx);
+    e
+}
+
+/// An editor for a CloudWatch Logs Insights query.
+pub fn query(value: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+    let e = with_source(value, "text", Query, window, cx);
+    peek::register(&e, "", false, cx);
+    painted(&e, query_colours, cx);
+    e
+}
+
+fn query_colours(text: &str, cx: &App) -> Vec<TextDecoration> {
+    let k = skin(cx);
+    let syntax = &Theme::global(cx).highlight_theme.style.syntax;
+    let style = |t: Token| match t {
+        Token::Command => HighlightStyle {
+            color: Some(k.accent),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+        Token::Comment => HighlightStyle { color: Some(k.muted), ..Default::default() },
+        Token::Function => syntax.style("function").unwrap_or_default(),
+        Token::Word => syntax.style("keyword").unwrap_or_default(),
+        Token::Field => syntax.style("property").unwrap_or_default(),
+        Token::Text | Token::Regex => syntax.style("string").unwrap_or_default(),
+        Token::Number => syntax.style("number").unwrap_or_default(),
+    };
+    insights::marks(text).into_iter().map(|(r, t)| TextDecoration::new(r, style(t))).collect()
+}
+
+/// Keep the colours in step with the text and the look.
+fn painted(
+    e: &Entity<EditorState>,
+    colours: impl Fn(&str, &App) -> Vec<TextDecoration> + 'static,
+    cx: &mut App,
+) {
     let marks = e.update(cx, |e, cx| {
         // A new look has new colours.
         cx.observe_global::<Skin>(|_, cx| cx.notify()).detach();
@@ -144,8 +209,7 @@ pub fn text(value: &str, lang: &str, owner: &str, window: &mut Window, cx: &mut 
         }
     };
     paint(e.clone(), cx);
-    cx.observe(&e, paint).detach();
-    e
+    cx.observe(e, paint).detach();
 }
 
 /// Draw such an editor. Tab takes a suggestion too, not only Enter.
@@ -180,6 +244,7 @@ impl Global for List {}
 
 pub fn init(cx: &mut App) {
     cx.set_global(List::default());
+    soft::init(cx);
     peek::init(cx);
 }
 
@@ -194,10 +259,7 @@ pub fn line(
     let e = input(value, placeholder, window, cx);
     peek::register(&e, owner, false, cx);
     e.update(cx, |_, cx| cx.observe_global::<Skin>(|_, cx| cx.notify()).detach());
-    let paint = |e: Entity<InputState>, cx: &mut App| {
-        let new = colours(&e.read(cx).value(), cx);
-        e.update(cx, |i, cx| i.set_decorations(new, cx));
-    };
+    let paint = |e: Entity<InputState>, cx: &mut App| soft::paint(&e, spans, cx);
     paint(e.clone(), cx);
     cx.observe(&e, paint).detach();
     let owner = owner.to_owned();
@@ -269,7 +331,7 @@ pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
         .w_full()
         .min_w_0()
         .child(canvas(ends, |_, _, _, _| {}).absolute().size_full())
-        .child(el);
+        .child(soft::soft(e, el, spans));
     let base = peek::under(e, base, !open, cx);
     if !open {
         return base;

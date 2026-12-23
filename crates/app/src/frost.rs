@@ -35,6 +35,9 @@ pub fn smooth(window: &Window) {
 }
 
 #[cfg(windows)]
+pub use sys::handle;
+
+#[cfg(windows)]
 mod sys {
     use super::*;
     use raw_window_handle::RawWindowHandle;
@@ -45,7 +48,7 @@ mod sys {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SIZE_MINIMIZED, WM_SIZE};
     use windows_sys::s;
 
-    fn handle(window: &Window) -> Option<HWND> {
+    pub fn handle(window: &Window) -> Option<HWND> {
         // By its full name: `Window` has a `window_handle` of its own.
         match raw_window_handle::HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),

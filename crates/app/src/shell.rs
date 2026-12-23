@@ -933,18 +933,17 @@ impl Shell {
         }
     }
 
-    /// Drop a tab on `over` in the strip, where the hint is.
+    /// Drop a tab in the strip, where the hint is, or at the `usual` spot of what is under it.
     fn drop_on(
         &mut self,
         tab: usize,
         pane: usize,
-        over: usize,
         pinned: bool,
         usual: Spot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let spot = self.spot.take().filter(|s| s.over() == Some(over)).unwrap_or(usual);
+        let spot = self.spot.take().filter(|s| s.over() == usual.over()).unwrap_or(usual);
         if let Some(g) = self.place(tab, pane, spot, Some(pinned), Zone::Middle, cx) {
             self.name_group(g, window, cx);
         }
@@ -1008,7 +1007,7 @@ impl Shell {
     }
 
     /// Everything typed so far goes to disk, also what would be saved in a moment.
-    fn keep_all(&mut self, cx: &mut App) {
+    pub fn keep_all(&mut self, cx: &mut App) {
         for t in self.panes.iter().flat_map(|p| &p.tabs) {
             match &t.content {
                 Content::Folder(v) => v.update(cx, |v, cx| v.flush(cx)),
@@ -1379,7 +1378,7 @@ impl Shell {
             }))
             .on_drop(cx.listener(move |this, d: &DragTab, w, cx| {
                 cx.stop_propagation();
-                this.drop_on(d.id, pane_id, id, pinned, Spot::Before(id), w, cx)
+                this.drop_on(d.id, pane_id, pinned, Spot::Before(id), w, cx)
             }))
             .context_menu(move |m, _, cx| {
                 let act =
@@ -1524,7 +1523,7 @@ impl Shell {
             }))
             .on_drop(cx.listener(move |this, d: &DragTab, w, cx| {
                 cx.stop_propagation();
-                this.drop_on(d.id, pane, id, false, Spot::Join(id), w, cx)
+                this.drop_on(d.id, pane, false, Spot::Join(id), w, cx)
             }))
             .context_menu(move |m, _, _| {
                 let act =

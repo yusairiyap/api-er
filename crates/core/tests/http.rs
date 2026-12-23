@@ -205,7 +205,7 @@ async fn functional_run_carries_variables_and_stops() {
     })
     .await;
     assert_eq!(scope.env["n"], "3");
-    let seen = seen.lock().unwrap();
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
     // Each is announced before it goes out.
     assert_eq!((seen.len(), &seen[10]), (12, &(2, 1, String::new())));
     assert!(seen[11].2.ends_with("/b/3"));

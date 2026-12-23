@@ -123,47 +123,116 @@ pub fn level_of(text: &str) -> Level {
     RE.iter().find(|(_, r)| r.is_match(&text[..end])).map_or(Level::Info, |(l, _)| *l)
 }
 
-/// Words are matched case-insensitively and all must appear; `-word` excludes;
-/// `/pattern/` is a regular expression.
+/// What a filter does with the lines it finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// Show only those.
+    Keep,
+    Hide,
+    /// Show all, and mark it.
+    Mark,
+}
+
+/// One thing to look for, in any letter case.
+#[derive(Clone, Debug)]
+pub struct Term {
+    /// As it was typed, without the `-`.
+    pub text: String,
+    pub how: Use,
+    pub on: bool,
+    find: Regex,
+}
+
+impl Term {
+    /// A plain text, whatever signs are in it.
+    pub fn plain(text: &str, how: Use) -> Option<Self> {
+        let find = RegexBuilder::new(&regex::escape(text)).case_insensitive(true).build().ok()?;
+        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, find })
+    }
+
+    fn pattern(text: &str, how: Use) -> Option<Self> {
+        let p = text.strip_prefix('/')?.strip_suffix('/').filter(|p| !p.is_empty())?;
+        let find = RegexBuilder::new(p).case_insensitive(true).build().ok()?;
+        Some(Self { text: text.into(), how, on: true, find })
+    }
+
+    /// As one would type it.
+    pub fn typed(&self) -> String {
+        let minus = if self.how == Use::Hide { "-" } else { "" };
+        let pattern = Self::pattern(&self.text, self.how).is_some();
+        let quote = if self.text.contains(char::is_whitespace) && !pattern { "\"" } else { "" };
+        format!("{minus}{quote}{}{quote}", self.text)
+    }
+
+    /// `word`, `"a phrase"`, `/pattern/`, and any of them with a `-` in front to hide it.
+    pub fn parse(text: &str) -> Vec<Self> {
+        let t = text.trim();
+        // A pattern may hold spaces when it is all there is.
+        let slashed = |w: &str| w.len() > 2 && w.starts_with('/') && w.ends_with('/');
+        if !t.split_whitespace().all(slashed)
+            && let Some(p) = Self::pattern(t, Use::Keep)
+        {
+            return vec![p];
+        }
+        let mut out = vec![];
+        let mut rest = t;
+        while !rest.is_empty() {
+            let (how, body) = match rest.strip_prefix('-') {
+                Some(b) if !b.is_empty() && !b.starts_with(char::is_whitespace) => (Use::Hide, b),
+                _ => (Use::Keep, rest),
+            };
+            let quoted = body.strip_prefix('"').and_then(|b| b.split_once('"'));
+            if let Some((phrase, after)) = quoted {
+                out.extend(Self::plain(phrase, how));
+                rest = after.trim_start();
+                continue;
+            }
+            let (word, after) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+            // A quote that is not closed yet.
+            let word = word.strip_prefix('"').unwrap_or(word);
+            out.extend(Self::pattern(word, how).or_else(|| Self::plain(word, how)));
+            rest = after.trim_start();
+        }
+        out
+    }
+}
+
+/// Which lines to show, and what to mark in them.
 #[derive(Clone, Default)]
 pub struct Filter {
-    regex: Option<Regex>,
-    want: Vec<String>,
-    avoid: Vec<String>,
+    pub terms: Vec<Term>,
+    /// One of those to keep is enough. Otherwise a line needs all of them.
+    pub any: bool,
     pub min: Option<Level>,
 }
 
 impl Filter {
-    pub fn new(text: &str, min: Option<Level>) -> Self {
-        let t = text.trim();
-        let mut f = Filter { min, ..Default::default() };
-        if let Some(p) = t.strip_prefix('/').and_then(|t| t.strip_suffix('/'))
-            && let Ok(r) = RegexBuilder::new(p).case_insensitive(true).build()
-        {
-            f.regex = Some(r);
-            return f;
-        }
-        for w in t.split_whitespace() {
-            match w.strip_prefix('-').filter(|w| !w.is_empty()) {
-                Some(w) => f.avoid.push(w.to_lowercase()),
-                None => f.want.push(w.to_lowercase()),
-            }
-        }
-        f
-    }
-
     pub fn matches(&self, l: &LogLine) -> bool {
         if self.min.is_some_and(|m| l.level < m) {
             return false;
         }
-        if let Some(r) = &self.regex {
-            return r.is_match(&l.text);
+        let of = |how| self.terms.iter().filter(move |t| t.on && t.how == how);
+        let finds = |t: &Term| t.find.is_match(&l.text);
+        if of(Use::Hide).any(finds) {
+            return false;
         }
-        if self.want.is_empty() && self.avoid.is_empty() {
-            return true;
+        let mut keep = of(Use::Keep).peekable();
+        if self.any && keep.peek().is_some() { keep.any(finds) } else { keep.all(finds) }
+    }
+
+    /// Where the terms are in a text, with the number of each. In order and never overlapping:
+    /// the earlier term wins.
+    pub fn hits(&self, text: &str) -> Vec<(Range<usize>, usize)> {
+        let mut out: Vec<(Range<usize>, usize)> = vec![];
+        for (i, t) in self.terms.iter().enumerate().filter(|(_, t)| t.on && t.how != Use::Hide) {
+            for m in t.find.find_iter(text).filter(|m| !m.is_empty()) {
+                if !out.iter().any(|(r, _)| r.start < m.end() && m.start() < r.end) {
+                    out.push((m.range(), i));
+                }
+            }
         }
-        let t = l.text.to_lowercase();
-        self.want.iter().all(|w| t.contains(w)) && !self.avoid.iter().any(|w| t.contains(w))
+        out.sort_by_key(|(r, _)| r.start);
+        out
     }
 }
 
@@ -462,9 +531,26 @@ mod tests {
             level: level_of(t),
             text: t.into(),
         };
-        let f = Filter::new("pay -health", None);
-        assert!(f.matches(&l("GET /Pay")) && !f.matches(&l("GET /pay health")));
-        assert!(Filter::new(r"/id=\d+/", None).matches(&l("id=42")));
-        assert!(!Filter::new("", Some(Level::Warn)).matches(&l("info only")));
+        let f = |t: &str| Filter { terms: Term::parse(t), ..Default::default() };
+        assert!(f("pay -health").matches(&l("GET /Pay")) && !f("pay -health").matches(&l("GET /pay health")));
+        assert!(f(r"/id=\d+/").matches(&l("id=42")) && !f(r"/id=\d+/").matches(&l("id=x")));
+        assert!(!Filter { min: Some(Level::Warn), ..Default::default() }.matches(&l("info only")));
+        // Phrases, paths, and patterns with and without spaces.
+        assert!(f("\"a b\"").matches(&l("x A b")) && !f("\"a b\"").matches(&l("b a")));
+        assert!(f("/api/pay").matches(&l("GET /api/pay")) && f("/a b$/").matches(&l("xa b")));
+        assert!(f("/a$/ /b/").matches(&l("b a")) && !f("-/^x/ a").matches(&l("x a")));
+        assert_eq!(f("- \"open").terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["-", "open"]);
+        let typed = |t: &str| f(t).terms.iter().map(Term::typed).collect::<Vec<_>>().join(" ");
+        assert_eq!(typed("a -\"b c\" /d/"), "a -\"b c\" /d/");
+        let any = Filter { any: true, ..f("one two -no") };
+        assert!(any.matches(&l("two")) && !any.matches(&l("two no")) && !any.matches(&l("three")));
+        assert!(Filter { any: true, ..f("-no") }.matches(&l("three")));
+        // Only marked: every line stays.
+        let mut m = f("one twone");
+        m.terms.iter_mut().for_each(|t| t.how = Use::Mark);
+        assert!(m.matches(&l("three")));
+        assert_eq!(m.hits("One twone ONE"), [(0..3, 0), (6..9, 0), (10..13, 0)]);
+        m.terms[0].on = false;
+        assert_eq!(m.hits("One twone"), [(4..9, 1)]);
     }
 }

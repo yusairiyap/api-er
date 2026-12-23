@@ -611,6 +611,20 @@ fn an_unused_runner_tab_takes_the_next_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_colour_of_ones_own(cx: &mut TestAppContext) {
+    let w = open("accent", cx);
+    go(state::Go::Settings, cx);
+    after(w, cx, |w, cx| click(w.find("own-accent").bounds().center(), w, cx));
+    // Its palette is open: any swatch will do.
+    after(w, cx, |w, cx| {
+        let at = w.find("own-accent").bounds();
+        click(point(at.left() + px(40.), at.bottom() + px(150.)), w, cx)
+    });
+    let accent = cx.update(|cx| state(cx).read(cx).settings.accent.clone());
+    assert!(accent.starts_with('#') && accent.len() == 7, "{accent}");
+}
+
+#[gpui_kit::test]
 fn pinned_tabs_alone_take_one_row(cx: &mut TestAppContext) {
     let w = open("pins", cx);
     let tab = |pinned| TabState { request: Some(Default::default()), pinned, ..Default::default() };

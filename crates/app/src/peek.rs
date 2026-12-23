@@ -52,6 +52,7 @@ pub fn register<M: InputModeKind>(e: &InputOf<M>, owner: &str, script: bool, cx:
     let id = e.entity_id();
     cx.global_mut::<Peek>().fields.insert(id, Field { owner: owner.into(), script, width: Cell::default() });
     cx.observe_release(e, move |_, cx| {
+        crate::soft::forget(id, cx);
         let p = cx.global_mut::<Peek>();
         p.fields.remove(&id);
         p.now.take_if(|n| n.field == id);

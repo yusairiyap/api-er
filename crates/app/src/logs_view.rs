@@ -1,15 +1,19 @@
 //! Live logs from files, folders and CloudWatch, together or side by side.
 //! The same view is a tab of its own and a section inside a request.
 
+#[path = "log_lines.rs"]
+mod log_lines;
+
 use crate::kv::{PickWhat, pick};
-use crate::log_text::{coloured, coloured_row};
+use crate::log_text::LINE;
+use crate::suggest;
 use crate::ui::*;
-use api_er_core::logs::{Filter, Level, LogEvent, LogLine, follow, has_time, newest_first};
+use api_er_core::logs::{Filter, Level, LogEvent, LogLine, Term, Use, follow, newest_first};
 use api_er_core::{Id, LogKind, LogSource, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
-use gpui_kit::component::input::Enter;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
-use std::cell::Cell;
+use gpui_kit::component::input::{Enter, RopeExt as _};
+use gpui_kit::component::scroll::ScrollbarHandle as _;
+use log_lines::{Grip, Touch, above, row_at};
 use std::collections::HashMap;
 
 const KEEP: usize = 50_000;
@@ -17,49 +21,8 @@ const KEEP: usize = 50_000;
 /// The list of sources was edited and should be saved by the owner.
 pub struct SourcesChanged(pub Vec<LogSource>);
 
-/// How much of a line is drawn: payloads can be huge, and a click shows the rest.
-const LINE: usize = 2000;
-const DETAIL: usize = 64 * 1024;
-
 /// Room for a scrollbar beside the lines.
 const BAR: Pixels = px(12.);
-
-/// A list's place, which remembers that a scrollbar moved it up or down.
-#[derive(Clone, Default)]
-struct Grip {
-    list: UniformListScrollHandle,
-    moved: Rc<Cell<bool>>,
-    /// Rows as last drawn, to know their height.
-    drawn: Rc<Cell<usize>>,
-}
-
-impl Grip {
-    fn row_height(&self) -> Option<Pixels> {
-        let all = self.list.0.borrow().last_item_size?.contents.height;
-        (self.drawn.get() > 0).then(|| all / self.drawn.get() as f32)
-    }
-}
-
-impl ScrollbarHandle for Grip {
-    fn viewport_bounds(&self) -> Bounds<Pixels> {
-        self.list.viewport_bounds()
-    }
-
-    fn offset(&self) -> gpui_kit::Point<Pixels> {
-        self.list.offset()
-    }
-
-    fn set_offset(&self, to: gpui_kit::Point<Pixels>) {
-        if to.y != self.offset().y {
-            self.moved.set(true);
-        }
-        self.list.set_offset(to);
-    }
-
-    fn content_size(&self) -> Size<Pixels> {
-        self.list.content_size()
-    }
-}
 
 /// Lines that pass the filter.
 #[derive(Clone)]
@@ -70,6 +33,10 @@ struct Column {
     rows: Rc<Vec<usize>>,
     /// The row with the longest text: it says how far the list scrolls sideways.
     longest: usize,
+    /// How wide it is, 0 until it is measured.
+    wide: Pixels,
+    /// How high each row is.
+    sizes: Rc<Vec<Size<Pixels>>>,
 }
 
 struct Status {
@@ -85,14 +52,21 @@ pub struct LogsView {
     hidden: Vec<Id>,
     lines: Vec<Rc<LogLine>>,
     shown: Vec<Column>,
-    filter: Entity<InputState>,
-    min: Option<Level>,
+    /// What is being typed.
+    typed: Entity<InputState>,
+    /// Entered before. Together with what is typed they make the filter.
+    terms: Vec<Term>,
+    filter: Filter,
     split: bool,
     /// New lines wait here while paused.
     held: Vec<LogLine>,
     paused: bool,
     stick: bool,
-    selected: Option<usize>,
+    /// What is open and selected, and what the pointer does.
+    touch: Touch,
+    /// The height of a closed line.
+    row: Pixels,
+    focus: FocusHandle,
     scroll: Vec<Grip>,
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     _pump: Task<()>,
@@ -104,11 +78,11 @@ impl EventEmitter<SourcesChanged> for LogsView {}
 impl LogsView {
     pub fn new(sources: Vec<LogSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let filter = input("", "Filter: word -not /regex/", window, cx);
-        let _sub = cx.subscribe(&filter, |this, _, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                this.refilter(cx);
-            }
+        let typed = input("", "Filter: word \"a phrase\" -not /regex/, Enter adds it", window, cx);
+        let _sub = cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
+            InputEvent::Change => this.refilter(cx),
+            InputEvent::PressEnter { .. } => this.enter(w, cx),
+            _ => {}
         });
         let _pump = cx.spawn(async move |this, cx| {
             while let Some(e) = rx.recv().await {
@@ -130,13 +104,16 @@ impl LogsView {
             hidden: vec![],
             lines: vec![],
             shown: vec![],
-            filter,
-            min: None,
+            typed,
+            terms: vec![],
+            filter: Filter::default(),
             split: false,
             held: vec![],
             paused: false,
             stick: true,
-            selected: None,
+            touch: Touch::default(),
+            row: px(20.),
+            focus: cx.focus_handle(),
             scroll: vec![],
             tx,
             _pump,
@@ -184,39 +161,42 @@ impl LogsView {
         if fresh.is_empty() {
             return;
         }
-        let selected = self.selected.and_then(|i| self.lines.get(i)).cloned();
         let tops = if self.stick { None } else { self.tops() };
         self.lines.extend(fresh.into_iter().map(Rc::new));
         // Several logs arrive in turns, each with a past of its own.
         self.lines.sort_by_key(|l| l.at);
         let extra = self.lines.len().saturating_sub(KEEP);
         self.lines.drain(..extra);
-        self.selected = selected.and_then(|s| self.lines.iter().position(|l| Rc::ptr_eq(l, &s)));
+        if extra > 0 {
+            self.forget();
+        }
         self.refilter(cx);
         // New lines on top push the rest down: whoever reads further down stays with their line.
         for ((top, was), (c, g)) in tops.into_iter().flatten().zip(self.shown.iter().zip(&self.scroll)) {
             let now = c.rows.iter().position(|i| Rc::ptr_eq(&self.lines[*i], &top));
-            if let (Some(now), Some(h)) = (now, g.row_height()) {
-                let to = g.list.offset();
-                g.list.set_offset(point(to.x, to.y - h * (now as f32 - was as f32)));
+            if let Some(now) = now {
+                let to = g.offset();
+                g.list.base_handle().set_offset(point(to.x, to.y - (above(&c.sizes, now) - was)));
             }
         }
     }
 
-    /// The line at the top of each column, and its row.
-    fn tops(&self) -> Option<Vec<(Rc<LogLine>, usize)>> {
+    /// The line at the top of each column, and how far down it starts.
+    fn tops(&self) -> Option<Vec<(Rc<LogLine>, Pixels)>> {
         self.shown
             .iter()
             .zip(&self.scroll)
             .map(|(c, g)| {
-                let row = (-g.list.offset().y / g.row_height()?).max(0.) as usize;
-                Some((self.lines[*c.rows.get(row)?].clone(), row))
+                let row = row_at(&c.sizes, -g.offset().y);
+                Some((self.lines[*c.rows.get(row)?].clone(), above(&c.sizes, row)))
             })
             .collect()
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        let f = Filter::new(&self.filter.read(cx).value(), self.min);
+        self.filter.terms = self.terms.clone();
+        self.filter.terms.extend(Term::parse(&self.typed.read(cx).value()));
+        let f = &self.filter;
         let columns: Vec<Option<Id>> = if self.split {
             self.sources.iter().filter(|s| !self.hidden.contains(&s.id)).map(|s| Some(s.id.clone())).collect()
         } else {
@@ -236,16 +216,23 @@ impl LogsView {
                     .map(|(i, _)| i)
                     .collect();
                 let rows = newest_first(&self.lines, &rows);
-                let long = |row: &usize| self.lines[rows[*row]].text.len().min(LINE);
+                // An open line wraps, so it says nothing about the width.
+                let open = |l: &Rc<LogLine>| self.touch.open.iter().any(|o| Rc::ptr_eq(&o.line, l));
+                let long = |row: &usize| {
+                    let l = &self.lines[rows[*row]];
+                    if open(l) { 0 } else { l.text.len().min(LINE) }
+                };
                 let longest = (0..rows.len()).max_by_key(long).unwrap_or(0);
-                Column { source: c, rows: Rc::new(rows), longest }
+                Column { source: c, rows: Rc::new(rows), longest, wide: px(0.), sizes: Rc::default() }
             })
             .collect();
+        self.size_up(cx);
         self.scroll.resize_with(self.shown.len(), Grip::default);
         self.let_go();
         if self.stick {
             for g in &self.scroll {
-                g.list.scroll_to_item(0, ScrollStrategy::Top);
+                let x = g.offset().x;
+                g.list.base_handle().set_offset(point(x, px(0.)));
             }
         }
         cx.notify();
@@ -255,7 +242,7 @@ impl LogsView {
     fn let_go(&mut self) {
         for g in &self.scroll {
             if g.moved.take() && g.offset().y < px(0.) {
-                self.stick = false;
+                (self.stick, self.touch.follow) = (false, false);
             }
         }
     }
@@ -274,7 +261,7 @@ impl LogsView {
 
     fn put(&mut self, s: LogSource, cx: &mut Context<Self>) {
         self.lines.retain(|l| l.source != s.id);
-        self.selected = None;
+        self.forget();
         match self.sources.iter_mut().find(|x| x.id == s.id) {
             Some(x) => *x = s.clone(),
             None => self.sources.push(s.clone()),
@@ -289,7 +276,7 @@ impl LogsView {
         }
         self.sources.retain(|s| s.id != id);
         self.lines.retain(|l| l.source != id);
-        self.selected = None;
+        self.forget();
         self.changed(cx);
     }
 
@@ -304,133 +291,108 @@ impl LogsView {
         out
     }
 
-    fn column(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Column { source, rows, longest } = self.shown[ix].clone();
-        let grip = &self.scroll[ix];
-        grip.drawn.set(rows.len());
-        let bar = |axis| Scrollbar::new(grip).axis(axis).mode(ScrollbarMode::Always).viewport_from_layout();
+    /// The colour of a term, the same in its chip and in the lines.
+    fn hue(&self, term: usize, cx: &App) -> Hsla {
         let k = skin(cx);
-        let title = source.as_ref().and_then(|s| self.sources.iter().find(|x| x.id == *s));
-        let mono = gpui_kit::component::Theme::global(cx).mono_font_size;
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .when_some(title, |d, s| {
-                d.child(
-                    h_flex()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .child(div().size(rems(0.5)).rounded_full().bg(self.color(&s.id, cx)))
-                        .child(s.name.clone()),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        uniform_list(
-                            ("log", ix),
-                            rows.len(),
-                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .filter_map(|i| {
-                                        let at = *rows.get(i)?;
-                                        let l = this.lines.get(at)?.clone();
-                                        let on = this.selected == Some(at);
-                                        let color = if l.level == Level::Debug { k.muted } else { k.text };
-                                        let tint = match l.level {
-                                            Level::Error => Some(k.bad.opacity(0.1)),
-                                            Level::Warn => Some(k.warn.opacity(0.08)),
-                                            _ => None,
-                                        };
-                                        Some(
-                                            h_flex()
-                                                .id(i)
-                                                .w_full()
-                                                .gap_2()
-                                                .px_2()
-                                                .h(mono * 1.65)
-                                                .whitespace_nowrap()
-                                                .cursor_pointer()
-                                                .map(|d| {
-                                                    if on {
-                                                        d.bg(k.accent.opacity(0.2))
-                                                    } else {
-                                                        d.when_some(tint, |d, t| d.bg(t))
-                                                            .hover(|d| d.bg(k.raised))
-                                                    }
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .w(px(3.))
-                                                        .h(relative(0.7))
-                                                        .rounded_full()
-                                                        .bg(this.color(&l.source, cx)),
-                                                )
-                                                .when(!has_time(&l.text), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_color(k.muted)
-                                                            .child(l.at.format("%H:%M:%S").to_string()),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_color(color)
-                                                        .child(coloured_row(&l.text, LINE, cx)),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected = (this.selected != Some(at)).then_some(at);
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .collect()
-                            }),
+        k.hues.get(term).copied().unwrap_or(k.accent)
+    }
+
+    /// Keep what was typed, so the field is free for the next one.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = Term::parse(&self.typed.read(cx).value());
+        self.terms.extend(new);
+        self.typed.update(cx, |t, cx| t.set_value("", window, cx));
+        self.refilter(cx);
+    }
+
+    fn add_term(&mut self, text: &str, how: Use, cx: &mut Context<Self>) {
+        self.terms.retain(|t| !t.text.eq_ignore_ascii_case(text));
+        self.terms.extend(Term::plain(text, how));
+        self.refilter(cx);
+    }
+
+    /// What was entered to look for. A click offers what to do with it.
+    fn terms(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.terms.is_empty() {
+            return None;
+        }
+        let k = skin(cx);
+        let chips = self.terms.iter().enumerate().map(|(i, t)| {
+            let sign = match t.how {
+                Use::Keep => IconName::ListFilter,
+                Use::Hide => IconName::EyeOff,
+                Use::Mark => IconName::Highlighter,
+            };
+            let color = if t.how == Use::Hide { k.muted } else { self.hue(i, cx) };
+            let (me, term) = (cx.entity(), t.clone());
+            let menu = Button::new(("term", i))
+                .ghost()
+                .xsmall()
+                .icon(icon(sign).text_color(color))
+                .label(t.text.clone())
+                .dropdown_menu(move |m, _, _| {
+                    let change = |label: &'static str, f: fn(&mut Term)| {
+                        let me = me.clone();
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            me.update(cx, |v, cx| {
+                                v.terms.get_mut(i).into_iter().for_each(f);
+                                v.refilter(cx);
+                            })
+                        })
+                    };
+                    let (me, term) = (me.clone(), term.clone());
+                    m.item(change("Only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep))
+                        .item(
+                            change("Hide lines with it", |t| t.how = Use::Hide)
+                                .checked(term.how == Use::Hide),
                         )
-                        .track_scroll(&grip.list)
-                        .with_width_from_item(Some(longest))
-                        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                        .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                            // Scrolling down means "let me read".
-                            if e.delta.pixel_delta(px(20.)).y < px(0.) && this.stick {
-                                this.stick = false;
-                                cx.notify();
-                            }
+                        .item(
+                            change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark),
+                        )
+                        .separator()
+                        .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
+                        .item(PopupMenuItem::new("Edit").on_click(move |_, w, cx| {
+                            me.update(cx, |v, cx| {
+                                if i < v.terms.len() {
+                                    let t = v.terms.remove(i).typed();
+                                    v.typed.update(cx, |f, cx| f.set_value(t, w, cx));
+                                    v.typed.focus_handle(cx).focus(w, cx);
+                                    v.refilter(cx);
+                                }
+                            })
                         }))
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right(BAR)
-                        .bottom(BAR)
-                        .font_family(CODE_FONT)
-                        .text_size(mono),
-                    )
-                    // Beside the lines, not over them.
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bottom(BAR)
-                            .child(bar(ScrollbarAxis::Vertical).id(("down", ix))),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .right(BAR)
-                            .child(bar(ScrollbarAxis::Horizontal).id(("across", ix))),
-                    ),
-            )
-            .into_any_element()
+                });
+            h_flex()
+                .rounded_full()
+                .border_1()
+                .border_color(color.opacity(0.5))
+                .bg(color.opacity(0.1))
+                .when(!t.on, |d| d.opacity(0.45))
+                .child(menu)
+                .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.terms.remove(i);
+                        this.refilter(cx);
+                    },
+                )))
+        });
+        let chips: Vec<_> = chips.collect();
+        let keeps = self.terms.iter().filter(|t| t.on && t.how == Use::Keep).count();
+        let me = cx.entity();
+        Some(h_flex().gap_1p5().flex_wrap().children(chips).when(keeps > 1, |d| {
+            d.child(segmented(
+                "any",
+                [(false, "All of them".into()), (true, "Any of them".into())],
+                self.filter.any,
+                cx,
+                move |v, _, cx| {
+                    me.update(cx, |this, cx| {
+                        this.filter.any = v;
+                        this.refilter(cx);
+                    })
+                },
+            ))
+        }))
     }
 
     fn chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -499,7 +461,7 @@ impl Drop for LogsView {
 }
 
 impl Render for LogsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.let_go();
         let k = skin(cx);
         let me = cx.entity();
@@ -519,7 +481,6 @@ impl Render for LogsView {
         let level = |l: Option<Level>, name: &'static str| (l, SharedString::from(name));
         let this = me.clone();
         let locked = self.sources.iter().find(|s| self.status.get(&s.id).is_some_and(|s| s.mfa)).cloned();
-        let detail = self.selected.and_then(|i| self.lines.get(i)).cloned();
         v_flex()
             .size_full()
             .gap_2()
@@ -546,7 +507,7 @@ impl Render for LogsView {
                     .flex_wrap()
                     .child(
                         div().flex_1().min_w(rems(12.)).child(
-                            Input::new(&self.filter)
+                            Input::new(&self.typed)
                                 .small()
                                 .cleanable(true)
                                 .prefix(icon(IconName::ListFilter).xsmall().text_color(k.muted)),
@@ -559,11 +520,11 @@ impl Render for LogsView {
                             level(Some(Level::Warn), "Warnings"),
                             level(Some(Level::Error), "Errors"),
                         ],
-                        self.min,
+                        self.filter.min,
                         cx,
                         move |v, _, cx| {
                             this.update(cx, |this, cx| {
-                                this.min = v;
+                                this.filter.min = v;
                                 this.refilter(cx);
                             })
                         },
@@ -583,6 +544,7 @@ impl Render for LogsView {
                             .selected(self.stick)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stick ^= true;
+                                this.touch.follow = false;
                                 this.refilter(cx);
                             })),
                     )
@@ -610,11 +572,16 @@ impl Render for LogsView {
                         |this, _, _, cx| {
                             this.lines.clear();
                             this.held.clear();
-                            this.selected = None;
+                            this.forget();
                             this.refilter(cx);
                         },
                     ))),
             )
+            .children(self.terms(cx))
+            .when(count < self.lines.len() && !self.filter.terms.is_empty(), |d| {
+                let n = format!("{count} of {} lines", self.lines.len());
+                d.child(div().text_xs().text_color(k.muted).child(n))
+            })
             .child(if count == 0 {
                 let held = if self.paused && !self.held.is_empty() {
                     format!("Paused, {} new lines waiting", self.held.len())
@@ -626,49 +593,7 @@ impl Render for LogsView {
                 };
                 div().flex_1().min_h_0().child(empty(IconName::ScrollText, held, cx)).into_any_element()
             } else {
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .gap_2()
-                    .children((0..self.shown.len()).map(|i| self.column(i, cx)))
-                    .into_any_element()
-            })
-            .when_some(detail, |d, l| {
-                let text = l.text.clone();
-                let key = SharedString::from(format!("line-{:p}", Rc::as_ptr(&l)));
-                d.child(slide(
-                    key,
-                    0.,
-                    14.,
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(k.raised)
-                        .child(
-                            v_flex()
-                                .id("detail")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h(rems(12.))
-                                .overflow_y_scrollbar()
-                                .gap_1()
-                                .child(div().text_xs().text_color(k.muted).child(l.origin.clone()))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_family(CODE_FONT)
-                                        .child(coloured(&l.text, DETAIL, cx)),
-                                ),
-                        )
-                        .child(
-                            tool("copy-line", IconName::Copy, "Copy line")
-                                .on_click(move |_, w, cx| copy(text.clone(), "Line", w, cx)),
-                        ),
-                    cx,
-                ))
+                self.columns(window, cx)
             })
             .into_any_element()
     }
@@ -723,7 +648,9 @@ struct SourceForm {
     /// The account wants an MFA code first.
     mfa: bool,
     code: Entity<InputState>,
-    _typed: Subscription,
+    /// The field that wants the keyboard once it is drawn.
+    next: Option<Entity<InputState>>,
+    _typed: [Subscription; 2],
 }
 
 const DEFAULT_QUERY: &str =
@@ -732,10 +659,12 @@ const DEFAULT_QUERY: &str =
 fn open_editor(view: Entity<LogsView>, s: Option<LogSource>, window: &mut Window, cx: &mut App) {
     let title = if s.is_some() { "Edit log" } else { "Add log" };
     let form = cx.new(|cx| SourceForm::new(s, window, cx));
-    window.open_dialog(cx, move |d, _, _| {
+    window.open_dialog(cx, move |d, _, cx| {
         let (f, v) = (form.clone(), view.clone());
+        // A query has long lines.
+        let wide = form.read(cx).cloud && !form.read(cx).live;
         d.title(title)
-            .w(px(560.))
+            .w(px(if wide { 760. } else { 560. }))
             .child(form.clone())
             .footer(
                 DialogFooter::new()
@@ -779,7 +708,9 @@ impl SourceForm {
         let live = query.trim().is_empty();
         let find = input("", "Search log groups", window, cx);
         // The list follows what is typed.
-        let _typed = cx.observe(&find, |_, _, cx| cx.notify());
+        let query = suggest::query(if live { DEFAULT_QUERY } else { &query }, window, cx);
+        // And the box for the query its number of lines.
+        let _typed = [cx.observe(&find, |_, _, cx| cx.notify()), cx.observe(&query, |_, _, cx| cx.notify())];
         Self {
             id,
             cloud,
@@ -793,12 +724,13 @@ impl SourceForm {
             groups,
             found: None,
             live,
-            query: editor(if live { DEFAULT_QUERY } else { &query }, "text", window, cx),
+            query,
             minutes: input(&minutes.to_string(), "15", window, cx),
             busy: false,
             error: None,
             mfa: false,
             code: input("", "6 digits", window, cx),
+            next: None,
             _typed,
         }
     }
@@ -873,15 +805,32 @@ impl SourceForm {
                 match r {
                     Ok(Ok(())) => {
                         this.mfa = false;
+                        this.next = Some(this.find.clone());
                         this.search(cx);
                     }
-                    Ok(Err(e)) => this.error = Some(format!("{e:#}")),
+                    Ok(Err(e)) => {
+                        this.error = Some(format!("{e:#}"));
+                        this.next = Some(this.code.clone());
+                    }
                     Err(e) => this.error = Some(e.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Tick a log group or take it back, ready to look for the next one.
+    fn tick(&mut self, group: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.groups.iter().position(|x| *x == group) {
+            Some(i) => drop(self.groups.remove(i)),
+            None => {
+                self.groups.push(group);
+                self.find.update(cx, |f, cx| f.set_value("", window, cx));
+            }
+        }
+        self.next = Some(self.find.clone());
+        cx.notify();
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
@@ -901,6 +850,9 @@ impl SourceForm {
                     Ok(Ok(g)) => this.found = Some(g),
                     Ok(Err(e)) => {
                         this.mfa = cloudwatch::wants_mfa(&e);
+                        if this.mfa {
+                            this.next = Some(this.code.clone());
+                        }
                         this.error = Some(format!("{e:#}"));
                     }
                     Err(e) => this.error = Some(e.to_string()),
@@ -929,8 +881,24 @@ fn enters(
 /// More log groups than this are not drawn at once.
 const SHOWN: usize = 200;
 
+impl SourceForm {
+    /// As high as the query needs, within reason.
+    fn query_height(&self, window: &Window, cx: &App) -> Pixels {
+        let q = self.query.read(cx);
+        let line = q.cursor_layout().map_or(window.rem_size() * 1.35, |c| c.1);
+        let rows = q.display_map().wrap_row_count().max(q.text().lines_len());
+        let most = window.viewport_size().height * 0.4;
+        (line * (rows as f32 + 1.) + px(16.)).clamp(line * 7., most.max(line * 7.))
+    }
+}
+
 impl Render for SourceForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(e) = self.next.take() {
+            e.update(cx, |e, cx| e.select_all(window, cx));
+            e.focus_handle(cx).focus(window, cx);
+        }
+        let high = self.query_height(window, cx);
         let k = skin(cx);
         let this = cx.entity();
         let row = |label: &'static str, el: AnyElement| {
@@ -1075,13 +1043,7 @@ impl Render for SourceForm {
                                         .text_color(if on { k.good } else { k.muted }),
                                 )
                                 .child(div().truncate().child(g.clone()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    match this.groups.iter().position(|x| *x == g) {
-                                        Some(i) => drop(this.groups.remove(i)),
-                                        None => this.groups.push(g.clone()),
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
                         }),
                     ))
                     .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
@@ -1111,7 +1073,12 @@ impl Render for SourceForm {
             .when(!self.live, |d| {
                 d.child(row(
                     "Query",
-                    div().h(rems(8.)).child(Editor::new(&self.query).h(relative(1.))).into_any_element(),
+                    div()
+                        .id("query")
+                        .test_support()
+                        .h(high)
+                        .child(suggest::code(&self.query, cx))
+                        .into_any_element(),
                 ))
                 .child(row(
                     "",
@@ -1129,12 +1096,12 @@ impl Render for SourceForm {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogsView, SourceForm};
+    use super::{LogsView, SourceForm, Use};
     use api_er_core::logs::{Level, LogLine};
     use api_er_core::{LogKind, LogSource};
     use gpui_kit::base::{Root, ScrollbarHandle as _};
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, TestAppContext, point, px, size};
+    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, point, px, size};
 
     #[gpui_kit::test]
     fn long_logs_scroll_both_ways(cx: &mut TestAppContext) {
@@ -1198,6 +1165,119 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn lines_open_in_place_and_are_text(cx: &mut TestAppContext) {
+        crate::window_tests::open("logs-text", cx);
+        cx.update(|cx| crate::settings_view::edit(cx, |s| s.animations = false));
+        let mut view = None;
+        let w = cx.open_window(size(px(700.), px(500.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            let start = chrono::Local::now();
+            let line = |i: usize| LogLine {
+                source: "s".into(),
+                origin: "a.log".into(),
+                at: start + chrono::Duration::seconds(i as i64),
+                level: Level::Info,
+                text: if i == 98 { "long ".repeat(100) } else { format!("alpha beta {i}") },
+            };
+            view.update(cx, |v, cx| v.push((0..100).map(line).collect(), cx));
+            for _ in 0..3 {
+                window.render_frame(cx);
+            }
+            let rows = |v: &LogsView| v.shown[0].rows.len();
+            let high = |v: &LogsView, row: usize| v.shown[0].sizes[row].height;
+            let at = |w: &gpui_kit::Window, row: usize, x: f32| {
+                let b = w.within_row(row);
+                point(b.left() + px(x), b.top() + px(8.))
+            };
+            // A click opens the long one where it is, wrapped, and holds the view.
+            let click = |p, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                w.pointer_down(p, gpui_kit::MouseButton::Left, cx);
+                w.pointer_up(p, gpui_kit::MouseButton::Left, cx);
+                w.render_frame(cx);
+                w.render_frame(cx);
+            };
+            let below = at(window, 2, 0.).y;
+            click(at(window, 1, 100.), window, cx);
+            assert!(high(view.read(cx), 1) > high(view.read(cx), 0) * 4.);
+            assert!(at(window, 2, 0.).y > below + px(50.));
+            assert!(!view.read(cx).stick);
+            // A click into its text is not one on its head, which closes it.
+            click(at(window, 1, 100.) + point(px(0.), px(50.)), window, cx);
+            assert!(high(view.read(cx), 1) > high(view.read(cx), 0) * 4.);
+            click(at(window, 1, 100.), window, cx);
+            assert_eq!(high(view.read(cx), 1), high(view.read(cx), 0));
+            assert!(view.read(cx).stick, "nothing is open, so it follows again");
+
+            // From within one line to within another.
+            window.drag(at(window, 4, 140.), at(window, 2, 140.), cx);
+            window.render_frame(cx);
+            let text = view.read(cx).selected_text().unwrap();
+            let got: Vec<_> = text.lines().collect();
+            assert_eq!((got.len(), got[1]), (3, "alpha beta 96"));
+            assert!("alpha beta 97".ends_with(got[0]) && "alpha beta 95".starts_with(got[2]), "{text}");
+            window.press("ctrl-c", cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()), Some(text));
+            // A double click takes a word, and that can be a filter.
+            let word = at(window, 5, 100.);
+            click(word, window, cx);
+            window.press("escape", cx);
+
+            // Several filters: typed ones and entered ones.
+            let count = rows(view.read(cx));
+            assert_eq!(count, 100);
+            view.update(cx, |v, cx| {
+                v.typed.update(cx, |t, cx| t.set_value("alpha -\"beta 9\"", window, cx));
+                v.enter(window, cx);
+            });
+            assert_eq!((view.read(cx).terms.len(), rows(view.read(cx))), (2, 89));
+            view.update(cx, |v, cx| v.add_term("beta 1", Use::Keep, cx));
+            assert_eq!(rows(view.read(cx)), 11);
+            view.update(cx, |v, cx| v.add_term("BETA 1", Use::Mark, cx));
+            assert_eq!((view.read(cx).terms.len(), rows(view.read(cx))), (3, 89));
+            view.update(cx, |v, cx| {
+                v.terms.clear();
+                v.refilter(cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The wheel, pressed: the lines move on while the pointer rests below.
+            let from = at(window, 3, 200.);
+            window.pointer_down(from, gpui_kit::MouseButton::Middle, cx);
+            window.pointer_up(from, gpui_kit::MouseButton::Middle, cx);
+            window.pointer_move(from + point(px(0.), px(120.)), None, cx);
+            for _ in 0..10 {
+                window.render_frame(cx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let gone = view.read(cx).scroll[0].offset().y;
+            assert!(gone < px(-10.), "{gone:?}");
+            click(from, window, cx);
+            let rest = view.read(cx).scroll[0].offset().y;
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).scroll[0].offset().y, rest);
+        })
+        .unwrap();
+    }
+
+    trait Rows {
+        fn within_row(&self, row: usize) -> gpui_kit::Bounds<gpui_kit::Pixels>;
+    }
+
+    impl Rows for gpui_kit::Window {
+        fn within_row(&self, row: usize) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+            self.find(row).bounds()
+        }
+    }
+
+    #[gpui_kit::test]
     fn enter_looks_for_groups_instead_of_closing(cx: &mut TestAppContext) {
         // SAFETY: as below.
         unsafe {
@@ -1241,6 +1321,28 @@ mod tests {
             };
             assert_eq!(names(true), "Bill, Api");
             assert_eq!(names(false), "Bill +1");
+
+            // A ticked group makes room for the next search.
+            form.update(cx, |f, cx| {
+                f.groups.clear();
+                f.busy = false;
+                f.tick("Shop-Bill-LOGS".into(), window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(form.read(cx).find.read(cx).value(), "");
+            assert!(form.read(cx).find.focus_handle(cx).is_focused(window));
+
+            // The box for a query grows with it.
+            let query = form.read(cx).query.clone();
+            form.update(cx, |f, _| f.live = false);
+            let mut high = |text: String| {
+                query.update(cx, |q, cx| q.set_value(text, window, cx));
+                (0..3).for_each(|_| window.render_frame(cx));
+                window.find("query").bounds().size.height
+            };
+            let small = high("fields @message".into());
+            let large = high("| limit 1\n".repeat(12));
+            assert!(large > small * 1.3 && high("| limit 1\n".repeat(99)) < px(400.), "{small:?} {large:?}");
         })
         .unwrap();
     }
@@ -1266,11 +1368,13 @@ mod tests {
             cx.update_window(w.into(), |_, window, cx| {
                 form.update(cx, |f, cx| {
                     f.mfa = locked;
+                    f.next = locked.then(|| f.code.clone());
                     cx.notify();
                 });
                 window.render_frame(cx);
                 assert_eq!(window.try_find_by_label("Unlock").is_some(), locked);
                 assert_eq!(window.try_find_by_label("6 digits").is_some(), locked);
+                assert_eq!(form.read(cx).code.focus_handle(cx).is_focused(window), locked);
             })
             .unwrap();
         }

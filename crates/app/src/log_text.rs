@@ -7,11 +7,15 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::input::{TextDecoration, TextDecorationCollection};
 use std::ops::Range;
 
+/// How much of a line is drawn: payloads can be huge, and opening it shows the rest.
+pub const LINE: usize = 2000;
+pub const DETAIL: usize = 64 * 1024;
+
 /// Text further in than this stays plain, so huge logs open fast.
 const COLOURED: usize = 256 * 1024;
 
 /// The first `max` bytes, cut between letters.
-fn head(text: &str, max: usize) -> &str {
+pub fn head(text: &str, max: usize) -> &str {
     let mut to = text.len().min(max);
     while !text.is_char_boundary(to) {
         to -= 1;
@@ -47,17 +51,24 @@ fn colours(text: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
         .collect()
 }
 
-/// A piece of a log, coloured. Only the first `max` bytes are drawn.
-pub fn coloured(text: &str, max: usize, cx: &App) -> StyledText {
+/// A line of a log, coloured, of which the first `max` bytes are drawn. Over that come `hits`
+/// and what is selected. `flat` puts it on one row, one byte for another, so places stay.
+pub fn line(
+    text: &str,
+    max: usize,
+    flat: bool,
+    hits: Vec<(Range<usize>, HighlightStyle)>,
+    selected: Option<Range<usize>>,
+    cx: &App,
+) -> StyledText {
     let text = head(text, max);
-    StyledText::new(text.to_owned()).with_highlights(colours(text, cx))
-}
-
-/// The same on one line, for lists.
-pub fn coloured_row(text: &str, max: usize, cx: &App) -> StyledText {
-    let text = head(text, max);
-    // One byte for another, so the colours stay in place.
-    StyledText::new(text.replace(['\n', '\r'], " ")).with_highlights(colours(text, cx))
+    let selected = selected.map(|r| r.start.min(text.len())..r.end.min(text.len()));
+    let color = Theme::global(cx).selection;
+    let style = HighlightStyle { background_color: Some(color), ..Default::default() };
+    let all = combine_highlights(colours(text, cx), hits);
+    let all: Vec<_> = combine_highlights(all, selected.map(|r| (r, style))).collect();
+    let text = if flat { text.replace(['\n', '\r'], " ") } else { text.to_owned() };
+    StyledText::new(text).with_highlights(all)
 }
 
 /// A full log to read and copy from.
@@ -104,7 +115,7 @@ impl LogText {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogText, coloured, colours};
+    use super::{LogText, colours, line as drawn};
     use crate::theme::skin;
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -122,7 +133,7 @@ mod tests {
             assert!(of("\"id\"").is_some() && of("7}").is_some());
             assert_ne!(of("\"id\""), of("7}"));
             // Cut in the middle of a letter.
-            coloured("é", 1, cx);
+            drawn("é", 1, true, vec![], Some(0..2), cx);
             let log = LogText::new(line, window, cx);
             assert_eq!(log.text(cx), line);
         })

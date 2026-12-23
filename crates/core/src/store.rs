@@ -108,6 +108,8 @@ pub struct Settings {
     pub redact_logs: bool,
     /// The eye beside each variable that makes it a secret. Secrets always have theirs.
     pub secret_buttons: bool,
+    /// Closing the window hides it, and an icon beside the clock brings it back.
+    pub tray: bool,
     pub active_env: Option<Id>,
     pub sidebar_open: bool,
     /// The variables pane on the right.
@@ -140,6 +142,7 @@ impl Default for Settings {
             history_limit: 200,
             redact_logs: true,
             secret_buttons: false,
+            tray: false,
             active_env: None,
             sidebar_open: true,
             vars_open: false,

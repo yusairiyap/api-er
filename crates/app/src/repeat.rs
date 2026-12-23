@@ -297,7 +297,8 @@ mod tests {
     use api_er_core::runner::Event;
     use api_er_core::send::Progress;
     use api_er_core::{Exchange, Request, Timing};
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, ParentElement as _, Styled as _, TestAppContext, px, size};
     use std::rc::Rc;
 
     #[gpui_kit::test]
@@ -332,5 +333,30 @@ mod tests {
             assert_eq!((s.read(cx).console.len(), s.read(cx).history.len()), (2, 1));
         });
         assert_eq!(*seen.borrow(), [10., 30., 10.]);
+
+        // Both parts draw, and a row picks its answer.
+        struct Both(gpui_kit::Entity<Repeat>);
+        impl gpui_kit::Render for Both {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let top = self.0.update(cx, |r, cx| r.summary(cx));
+                gpui_kit::component::v_flex().size_full().child(top).child(self.0.clone())
+            }
+        }
+        let both = r.clone();
+        let w = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let both = cx.new(|_| Both(both));
+            gpui_kit::base::Root::new(both, window, cx)
+        });
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find("repeat");
+            window.click(("send", 1usize), cx);
+        })
+        .unwrap();
+        assert_eq!(*seen.borrow(), [10., 30., 10., 30.]);
     }
 }

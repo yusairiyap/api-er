@@ -4,6 +4,7 @@ use crate::state::{Go, settings, state};
 use crate::theme::ACCENTS;
 use crate::ui::*;
 use api_er_core::store::{Look, Mode, Settings, Tools};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 
@@ -57,6 +58,27 @@ pub fn accent_picker(cx: &App) -> Div {
             .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(*name).build(w, cx))
             .on_click(move |_, _, cx| edit(cx, |s| s.accent = (*name).into()))
     }))
+}
+
+fn hex(c: Hsla) -> String {
+    let c = c.to_rgb();
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+}
+
+/// Any other colour: a swatch that opens a picker.
+fn custom_accent(e: &Entity<ColorPickerState>, cx: &App) -> impl IntoElement + use<> {
+    let k = skin(cx);
+    let own = settings(cx).accent.starts_with('#');
+    let named = ACCENTS.iter().map(|(_, d, l)| rgb(if k.dark { *d } else { *l }).into()).collect();
+    h_flex()
+        .p(px(3.))
+        .rounded(px(9.))
+        .border_2()
+        .border_color(if own { k.accent } else { k.accent.opacity(0.) })
+        .child(ColorPicker::new(e).icon(icon(IconName::Palette)).featured_colors(named))
+        .id("own-accent")
+        .test_support()
 }
 
 /// Two cards with a tiny drawing of the window each mode gives you.
@@ -174,7 +196,7 @@ pub struct SettingsView {
     timeout: Entity<InputState>,
     proxy: Entity<InputState>,
     history: Entity<InputState>,
-    accent: Entity<InputState>,
+    accent: Entity<ColorPickerState>,
     _subs: Vec<Subscription>,
 }
 
@@ -186,8 +208,8 @@ impl SettingsView {
         let timeout = input(&(s.timeout_ms / 1000).to_string(), "0 waits forever", window, cx);
         let proxy = input(&s.proxy, "System default", window, cx);
         let history = input(&s.history_limit.to_string(), "200", window, cx);
-        let custom = if s.accent.starts_with('#') { s.accent.as_str() } else { "" };
-        let accent = input(custom, "#rrggbb", window, cx);
+        let now = skin(cx).accent;
+        let accent = cx.new(|cx| ColorPickerState::new(window, cx).default_value(now));
         let on = |e: &Entity<InputState>, cx: &mut Context<Self>, f: fn(&mut Settings, &str)| {
             cx.subscribe(e, move |_, e, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -208,10 +230,9 @@ impl SettingsView {
                     s.history_limit = n;
                 }
             }),
-            on(&accent, cx, |s, v| {
-                let hex = v.trim_start_matches('#');
-                if hex.len() == 6 && u32::from_str_radix(hex, 16).is_ok() {
-                    s.accent = format!("#{hex}");
+            cx.subscribe(&accent, |_, _, ColorPickerEvent::Change(c): &ColorPickerEvent, cx| {
+                if let Some(c) = *c {
+                    edit(cx, |s| s.accent = hex(c));
                 }
             }),
             // Scaling while dragging would move the slider under the pointer.
@@ -231,6 +252,12 @@ impl SettingsView {
                 let now = settings(cx).scale * 100.;
                 if (this.scale.read(cx).value().start() - now).abs() > 0.5 {
                     this.scale.update(cx, |s, cx| s.set_value(now, w, cx));
+                }
+                // One of the named ones was clicked. The picker's own colour comes back a
+                // little rounded, and setting that would fight the drag.
+                let now = skin(cx).accent;
+                if !settings(cx).accent.starts_with('#') && this.accent.read(cx).value() != Some(now) {
+                    this.accent.update(cx, |a, cx| a.set_value(now, w, cx));
                 }
                 cx.notify();
             }),
@@ -293,12 +320,27 @@ impl Render for SettingsView {
                         .gap_3()
                         .flex_wrap()
                         .child(accent_picker(cx))
-                        .child(div().w(rems(6.5)).child(Input::new(&self.accent).small()))
+                        .child(custom_accent(&self.accent, cx))
                         .into_any_element(),
                 ))
                 .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
                 .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
-                .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v))),
+                .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v)))
+                .when(crate::tray::THERE, |d| {
+                    d.child(row(
+                        "Keep running when closed",
+                        h_flex()
+                            .gap_3()
+                            .child(toggle("tray", s.tray, |s, v| s.tray = v))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(k.muted)
+                                    .child("With an icon beside the clock to open or quit it"),
+                            )
+                            .into_any_element(),
+                    ))
+                }),
             Group::Editor => page
                 .child(row("Code size", slider(&self.code, format!("{:.0} px", s.code_size))))
                 .child(row("Wrap long lines", toggle("wrap", s.wrap_lines, |s, v| s.wrap_lines = v)))

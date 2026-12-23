@@ -16,7 +16,8 @@ crates/core   the engine, no UI. Tested without a window.
   telnet.rs     steps, expected replies, negotiation
   script.rs     pm.* in QuickJS; the JS half is prelude.js, bundled libraries are in vendor/
   runner.rs     functional runs and load tests, histogram
-  logs.rs       following files, what to colour in a log; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
+  logs.rs       following files, what to colour in a log, filters; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
+  insights.rs   the CloudWatch query language: colours and suggestions
   history.rs    undo and redo for lists
   postman.rs    import and export, v2.1 format; api-er's extras sit under "_apier"
   curl.rs codegen.rs transcript.rs   cURL in, cURL/C# out, the copyable full log
@@ -30,8 +31,11 @@ crates/app    the window
   mood.rs       the dash that smiles
   suggest.rs    suggestions on screen and coloured {{variables}}: `line` + `field` for one-line inputs, `text`/`script` + `code` for editors
   peek.rs       the value of a variable under the pointer, for every field drawn by suggest.rs
-  request_view.rs response_view.rs   a request tab
+  request_view.rs response_view.rs   a request tab; repeat.rs sends it many times
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
+  log_lines.rs  the lines inside logs_view.rs: opened in place, selected like text, panned
+  soft.rs       text that does not fit a field: faded where it is cut, glides under the pointer
+  tray.rs       the icon beside the clock, and waking the api-er that waits there
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing
   sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
 ```

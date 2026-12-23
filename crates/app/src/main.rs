@@ -20,10 +20,12 @@ mod save_dialog;
 mod settings_view;
 mod shell;
 mod sidebar;
+mod soft;
 mod state;
 mod suggest;
 mod theme;
 mod transfer;
+mod tray;
 mod ui;
 #[cfg(test)]
 mod window_tests;
@@ -52,12 +54,14 @@ icon_assets!(
         FolderPlus,
         Gauge,
         Group,
+        Highlighter,
         KeyRound,
         Layers,
         Library,
         ListChecks,
         ListFilter,
         ListX,
+        Move,
         PackageOpen,
         Palette,
         Pencil,
@@ -128,6 +132,9 @@ fn unsnapped(font: &[u8]) -> Vec<u8> {
 
 fn main() {
     let dir = Store::default_dir();
+    if tray::wake(&dir) {
+        return;
+    }
     let store = match Store::open(&dir) {
         Ok(s) => s,
         Err(e) => {
@@ -161,6 +168,10 @@ fn main() {
             frost::smooth(window);
             frost::backdrop(window, theme::skin(cx).bg, true);
             let shell = cx.new(|cx| shell::Shell::new(window, cx));
+            let all = shell.downgrade();
+            tray::install(window, cx, move |cx| {
+                let _ = all.update(cx, |s, cx| s.keep_all(cx));
+            });
             // The shell paints the backdrop itself. A second one under it would block the glass.
             cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx).bg(transparent_black()))
         })

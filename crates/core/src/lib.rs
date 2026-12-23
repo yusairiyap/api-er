@@ -7,6 +7,7 @@ pub mod complete;
 pub mod curl;
 pub mod history;
 pub mod http;
+pub mod insights;
 pub mod logs;
 pub mod model;
 pub mod postman;

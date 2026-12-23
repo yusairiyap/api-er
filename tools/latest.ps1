@@ -59,7 +59,7 @@ git --no-pager -C $tree log -3 --format='  %h  %s  (%cr)'
 
 # Windows keeps a running exe locked, so the build could not replace it.
 while (Get-Process api-er -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
-    Read-Host "`nClose api-er, then press Enter" | Out-Null
+    Read-Host "`nQuit api-er, also from its icon beside the clock, then press Enter" | Out-Null
 }
 
 Write-Host "`nBuilding, a few minutes when something changed..."
