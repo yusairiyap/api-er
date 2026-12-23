@@ -1136,6 +1136,10 @@ impl Render for RequestView {
             self.response.clone().into_any_element()
         };
         let side = settings(cx).side_by_side;
+        // Nothing sent yet, nothing to show: the request gets all the room.
+        if m != Mood::Busy && self.response.read(cx).is_empty() {
+            return div().size_full().child(top);
+        }
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));
         let group = if side { h_resizable(id) } else { v_resizable(id) };
         div().size_full().child(

@@ -294,11 +294,42 @@ impl Render for KvTable {
                         Input::new(&r.key).small().appearance(false),
                         cx,
                     )))
-                    .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(suggest::field(
-                        &r.value,
-                        Input::new(&r.value).small().appearance(false),
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(CODE_FONT)
+                            .child(suggest::field(
+                                &r.value,
+                                Input::new(&r.value).small().appearance(false),
+                                cx,
+                            ))
+                            // Over the end of the value, so it takes no room until it is needed.
+                            .when(!spare, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .invisible()
+                                        .group_hover("kv", |d| d.visible())
+                                        .child(div().rounded(px(6.)).bg(k.raised).child(
+                                            tool(("del", ix), IconName::X, "Remove").on_click(cx.listener(
+                                                move |this, _, w, cx| {
+                                                    this.rows.remove(ix);
+                                                    this.pad(w, cx);
+                                                    cx.emit(Changed);
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )),
+                                )
+                            }),
+                    )
                     .when(kind == KvKind::Form && r.file, |d| {
                         d.child(
                             tool(("pick", ix), IconName::FolderOpen, "Choose file")
@@ -329,18 +360,6 @@ impl Render for KvTable {
                             cx.notify();
                         })))
                     })
-                    .child(div().flex_none().w(rems(1.8)).when(!spare, |d| {
-                        d.invisible().group_hover("kv", |d| d.visible()).child(
-                            tool(("del", ix), IconName::X, "Remove").on_click(cx.listener(
-                                move |this, _, w, cx| {
-                                    this.rows.remove(ix);
-                                    this.pad(w, cx);
-                                    cx.emit(Changed);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }))
             }))
             .into_any_element()
     }

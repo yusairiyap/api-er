@@ -322,8 +322,10 @@ impl Render for EnvView {
             )
             .child(div().text_sm().text_color(k.muted).child(if self.id.is_none() {
                 "Available everywhere as {{name}}. An environment with the same name wins."
-            } else {
+            } else if settings(cx).secret_buttons {
                 "Write {{name}} in a URL, header or body. The eye hides a value."
+            } else {
+                "Write {{name}} in a URL, header or body."
             }))
             .child(scroll("vars", self.vars.clone()))
     }

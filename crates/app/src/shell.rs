@@ -1439,7 +1439,8 @@ impl Render for Shell {
             .when_some(vars, |d, v| {
                 d.child(
                     resizable_panel()
-                        .size(px(360. * s.scale))
+                        // Wide enough to read values, without squeezing the request in a small window.
+                        .size(px(440. * s.scale).min(window.viewport_size().width * 0.32))
                         .size_range(px(240.)..px(760.))
                         .child(div().size_full().p(px(GUTTER)).child(v)),
                 )

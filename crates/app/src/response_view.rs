@@ -53,6 +53,10 @@ impl ResponseView {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.x.is_none()
+    }
+
     pub fn show(&mut self, x: Rc<Exchange>, cx: &mut Context<Self>) {
         self.example = false;
         self.x = Some(x);
@@ -519,23 +523,8 @@ pub fn save_file(name: &str, data: Vec<u8>, window: &mut Window, cx: &mut App) {
 
 impl Render for ResponseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let k = skin(cx);
         let Some(x) = self.x.clone() else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .child(mood("rest", Mood::Idle, 4., cx))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(k.muted)
-                        .child(gpui_kit::component::kbd::Kbd::new(Keystroke::parse("ctrl-enter").unwrap()))
-                        .child("to send"),
-                )
-                .into_any_element();
+            return div().into_any_element();
         };
         if self.stale {
             self.fill(window, cx);
