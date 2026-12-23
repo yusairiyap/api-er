@@ -209,6 +209,8 @@ impl RunnerView {
         if plan.items.is_empty() {
             return toast_err("Tick at least one request to run", window, cx);
         }
+        let sent = plan.items.iter().map(|i| &i.0);
+        state(cx).update(cx, |s, cx| s.note_past(&self.folder, sent, cx));
         if self.load {
             // Load on someone's live server is worth one extra click.
             let hosts = plan
@@ -437,7 +439,7 @@ impl RunnerView {
                 .gap_1()
                 .flex_1()
                 .child(div().text_xs().text_color(k.muted).child(label))
-                .child(Input::new(e).small())
+                .child(entry(e).small())
         };
         let toggle = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Self, bool)| {
             let this = cx.entity();

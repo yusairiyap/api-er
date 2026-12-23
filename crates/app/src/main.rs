@@ -5,6 +5,8 @@
 mod auth;
 mod console;
 mod details;
+mod env_menu;
+mod float;
 mod frost;
 mod jump;
 mod kv;
@@ -27,6 +29,7 @@ mod theme;
 mod transfer;
 mod tray;
 mod ui;
+mod usage;
 #[cfg(test)]
 mod window_tests;
 mod wizard;
@@ -42,11 +45,13 @@ use std::borrow::Cow;
 icon_assets!(
     ExtraIcons,
     [
+        AppWindow,
         ArrowDownToLine,
         ArrowUpToLine,
         Braces,
         ChevronsDownUp,
         Circle,
+        ClipboardPaste,
         Clock,
         Code,
         Columns2,
@@ -73,9 +78,11 @@ icon_assets!(
         Repeat,
         Rows2,
         Save,
+        Scissors,
         ScrollText,
         Send,
         Sparkles,
+        SquareDashed,
         SunMoon,
         Timer,
         Trash,

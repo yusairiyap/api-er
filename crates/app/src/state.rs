@@ -2,10 +2,11 @@
 
 use crate::ui::*;
 use api_er_core::complete::{Known, known};
+use api_er_core::past::Past;
 use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 struct Handle(Entity<AppState>);
 impl Global for Handle {}
@@ -48,6 +49,10 @@ pub struct AppState {
     pub history: Vec<HistoryEntry>,
     /// What the runner did, newest first.
     pub runs: Vec<Rc<RunEntry>>,
+    /// Values sent before, to pick again.
+    pub past: Past,
+    /// Variables as scripts left them, by name. They are not worth offering again.
+    scripted: HashMap<String, String>,
     pub logs: Vec<LogSource>,
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
@@ -73,6 +78,8 @@ pub fn init(store: Store, cx: &mut App) {
         globals: store.load("globals"),
         history: store.load("history"),
         runs: store.load::<Vec<RunEntry>>("runs").into_iter().map(Rc::new).collect(),
+        past: store.load("past"),
+        scripted: HashMap::new(),
         logs: store.load("logs"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
@@ -121,7 +128,7 @@ impl AppState {
         }
         let looks = |s: &Settings| {
             let sizes = (s.scale.to_bits(), s.code_size.to_bits());
-            (s.look, s.accent.clone(), s.frosted, sizes, s.animations)
+            (s.look, s.accent.clone(), s.base.clone(), s.frosted, sizes, s.animations)
         };
         if looks(&s) != looks(&before) {
             cx.defer(move |cx| crate::theme::apply(&s, cx));
@@ -308,6 +315,15 @@ impl AppState {
 
     /// Keep variables a script changed.
     pub fn apply_scope(&mut self, id: &str, before: &Scope, after: &Scope, cx: &mut Context<Self>) {
+        let maps = [
+            (&before.globals, &after.globals),
+            (&before.env, &after.env),
+            (&before.collection, &after.collection),
+        ];
+        for (was, is) in maps {
+            let new = is.iter().filter(|(k, v)| was.get(*k) != Some(*v));
+            self.scripted.extend(new.map(|(k, v)| (k.to_string(), v.to_string())));
+        }
         let mut g = self.globals.clone();
         if merge_back(&mut g, &before.globals, &after.globals) {
             self.save_globals(g, cx);
@@ -343,6 +359,47 @@ impl AppState {
         self.console.push(x);
         let extra = self.console.len().saturating_sub(CONSOLE_LIMIT);
         self.console.drain(..extra);
+        cx.notify();
+    }
+
+    /// Remember what is about to be sent, and the variables in use.
+    pub fn note_past<'a>(
+        &mut self,
+        id: &str,
+        requests: impl IntoIterator<Item = &'a Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.past_values {
+            return;
+        }
+        let mut past = std::mem::take(&mut self.past);
+        let mut new = false;
+        for r in requests {
+            new |= past.note_request(r);
+        }
+        let env = self.active_env().map(|e| e.vars.as_slice()).unwrap_or_default();
+        let collection = self.collection_of(id).map(|c| c.vars.as_slice()).unwrap_or_default();
+        for vars in [&self.globals, collection, env] {
+            new |= past.note_vars(vars, |v| self.scripted.get(&v.key) == Some(&v.value));
+        }
+        self.past = past;
+        if new {
+            self.save_past(cx);
+        }
+    }
+
+    /// Forget one value of a name, or everything.
+    pub fn forget_past(&mut self, one: Option<(&str, &str)>, cx: &mut Context<Self>) {
+        match one {
+            Some((name, value)) => self.past.forget(name, value),
+            None => self.past = Past::default(),
+        }
+        self.save_past(cx);
+    }
+
+    fn save_past(&mut self, cx: &mut Context<Self>) {
+        let r = self.store.save("past", &self.past);
+        self.check(r, cx);
         cx.notify();
     }
 

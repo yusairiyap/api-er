@@ -33,7 +33,7 @@ pub struct Closed;
 impl EventEmitter<Closed> for Jump {}
 
 /// Letters in order, with a bonus for runs and word starts. `None` when missing.
-fn score(find: &str, text: &str) -> Option<i32> {
+pub fn score(find: &str, text: &str) -> Option<i32> {
     let text = text.to_lowercase();
     if let Some(at) = text.find(find) {
         return Some(1000 - at.min(500) as i32 - (text.len().min(400) / 4) as i32);
@@ -57,9 +57,9 @@ impl Jump {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let text = input("", "Jump to a request, environment or setting", window, cx);
         text.focus_handle(cx).focus(window, cx);
-        let _sub = cx.subscribe(&text, |this, _, e: &InputEvent, cx| match e {
+        let _sub = cx.subscribe(&text, |this, t, e: &InputEvent, cx| match e {
             InputEvent::Change => this.search(cx),
-            InputEvent::Blur => cx.emit(Closed),
+            InputEvent::Blur if !crate::float::holds(&t.focus_handle(cx), cx) => cx.emit(Closed),
             _ => {}
         });
         let mut j = Self { text, hits: vec![], at: 0, scroll: UniformListScrollHandle::new(), _sub };
@@ -189,9 +189,7 @@ impl Render for Jump {
                 cx.emit(Closed);
                 cx.stop_propagation();
             }))
-            .child(
-                Input::new(&self.text).appearance(false).prefix(icon(IconName::Search).text_color(k.muted)),
-            )
+            .child(entry(&self.text).appearance(false).prefix(icon(IconName::Search).text_color(k.muted)))
             .when(n == 0, |d| {
                 d.child(div().p_4().text_sm().text_color(k.muted).child("Nothing by that name"))
             })

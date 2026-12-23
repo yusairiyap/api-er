@@ -8,7 +8,7 @@ use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::{Environment, Folder, Id, Var};
-use gpui_kit::component::{tooltip::Tooltip, v_resizable};
+use gpui_kit::component::v_resizable;
 
 const SETTLE: Duration = Duration::from_millis(300);
 
@@ -137,7 +137,7 @@ impl Render for FolderView {
         let content = match self.section {
             Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
             Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
-            Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Docs => area(&self.docs).h(relative(1.)).into_any_element(),
             Section::Scripts => v_flex()
                 .size_full()
                 .gap_2()
@@ -294,7 +294,7 @@ impl Render for EnvView {
                 .underline()
                 .cursor_pointer()
                 .hover(|d| d.text_color(k.accent))
-                .tooltip(|w, cx| Tooltip::new("Open in a tab").build(w, cx))
+                .tip("Open in a tab")
                 .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(go.clone(), cx)))
                 .test_support();
             return v_flex()

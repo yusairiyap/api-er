@@ -4,7 +4,7 @@
 
 use crate::peek;
 use crate::soft;
-use crate::state::state;
+use crate::state::{settings, state};
 use crate::theme::Skin;
 use crate::ui::*;
 use api_er_core::Id;
@@ -17,6 +17,8 @@ use gpui_kit::component::input::{
     highlight_contains,
 };
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, TextEdit};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// How far around the caret a `{{name}}` is looked for. Bodies can be megabytes.
@@ -216,7 +218,7 @@ fn painted(
 pub fn code(e: &Entity<EditorState>, cx: &App) -> Stateful<Div> {
     let open = e.read(cx).completion_menu_state().open;
     let target = e.clone();
-    let base = div().size_full().child(Editor::new(e).h(relative(1.)));
+    let base = div().size_full().child(area(e).h(relative(1.)));
     peek::under(e, base, !open, cx).when(open, |d| {
         d.capture_action(move |_: &IndentInline, window, cx| {
             let enter = Box::new(Enter { secondary: false, shift: false });
@@ -229,21 +231,39 @@ pub fn code(e: &Entity<EditorState>, cx: &App) -> Stateful<Div> {
 
 // ---- single-line fields ------------------------------------------------------------
 
-/// The one open list. Only the focused field can have it.
-#[derive(Default)]
 struct List {
-    field: Option<EntityId>,
+    id: usize,
+    field: EntityId,
     offer: Offer,
+    /// The offer is values sent before under this name.
+    past: Option<String>,
     /// Caret position the offer was made for; once it moves on, the list is stale.
     caret: usize,
-    at: usize,
+    /// Past values start with none picked, so Enter and Tab do what they always do.
+    at: Option<usize>,
+    /// Where it was last drawn.
+    left: Cell<Pixels>,
     scroll: UniformListScrollHandle,
 }
 
-impl Global for List {}
+#[derive(Default)]
+struct Lists {
+    /// The one open list. Only the focused field can have it.
+    open: Option<List>,
+    /// The last one, while it fades.
+    gone: Option<List>,
+    count: usize,
+    /// For fields that remember their values: the field that names them.
+    names: HashMap<EntityId, WeakEntity<InputState>>,
+    /// What was just picked, which needs no suggestions.
+    picked: Option<(EntityId, String)>,
+}
+
+impl Global for Lists {}
 
 pub fn init(cx: &mut App) {
-    cx.set_global(List::default());
+    cx.set_global(Lists::default());
+    crate::float::init(cx);
     soft::init(cx);
     peek::init(cx);
 }
@@ -268,14 +288,19 @@ pub fn line(
             InputEvent::Change if e.focus_handle(cx).is_focused(window) => {
                 let known = state(cx).read(cx).known(&owner);
                 let i = e.read(cx);
-                let caret = i.cursor();
-                let offer = variables(&i.value(), caret, &known);
-                if offer.is_some() || is_open(&e, cx) {
-                    let field = offer.is_some().then(|| e.entity_id());
-                    let offer = offer.unwrap_or_default();
-                    cx.set_global(List { field, offer, caret, ..Default::default() });
-                    e.update(cx, |_, cx| cx.notify());
+                let value = i.value();
+                let picked = cx.global_mut::<Lists>().picked.take();
+                if picked.is_some_and(|p| p.0 == e.entity_id() && p.1 == value.as_str()) {
+                    return;
                 }
+                match variables(&value, e.read(cx).cursor(), &known) {
+                    Some(offer) => open(&e, offer, None, cx),
+                    None if open_past(&e, false, cx) => {}
+                    None => close(&e, cx),
+                }
+            }
+            InputEvent::Focus if e.read(cx).text().len() == 0 => {
+                open_past(&e, true, cx);
             }
             InputEvent::Blur => close(&e, cx),
             _ => {}
@@ -284,35 +309,120 @@ pub fn line(
     e
 }
 
+/// Offer in `value` what was sent before under the name in the field `name`.
+pub fn remembers(value: &Entity<InputState>, name: &Entity<InputState>, cx: &mut App) {
+    let id = value.entity_id();
+    cx.global_mut::<Lists>().names.insert(id, name.downgrade());
+    cx.observe_release(value, move |_, cx| {
+        cx.global_mut::<Lists>().names.remove(&id);
+    })
+    .detach();
+}
+
+fn open(e: &Entity<InputState>, offer: Offer, past: Option<String>, cx: &mut App) {
+    let (field, caret) = (e.entity_id(), e.read(cx).cursor());
+    let l = cx.global_mut::<Lists>();
+    // The same one goes on while typing, so it does not play its entrance again.
+    let same = l.open.as_ref().filter(|o| o.field == field && o.past.is_some() == past.is_some());
+    let id = same.map(|o| o.id).unwrap_or_else(|| {
+        l.count += 1;
+        l.count
+    });
+    let at = past.is_none().then_some(0);
+    let (left, scroll) = Default::default();
+    l.open = Some(List { id, field, offer, past, caret, at, left, scroll });
+    e.update(cx, |_, cx| cx.notify());
+}
+
+/// Offer the values sent before that fit what is typed, or `all`. `false` if there is none.
+fn open_past(e: &Entity<InputState>, all: bool, cx: &mut App) -> bool {
+    let i = e.read(cx);
+    if !settings(cx).past_values || i.presentation().is_masked() {
+        return false;
+    }
+    let name = cx.global::<Lists>().names.get(&e.entity_id()).and_then(|n| n.upgrade());
+    let Some(name) = name.map(|n| n.read(cx).value().to_string()) else { return false };
+    let value = i.value();
+    let mut found = state(cx).read(cx).past.offer(&name, if all { "" } else { &value });
+    found.retain(|v| v != value.as_str());
+    if found.is_empty() {
+        return false;
+    }
+    let hint =
+        |v: String| Hint { label: short(&v, 200), detail: String::new(), note: String::new(), insert: v };
+    let hints = found.into_iter().map(hint).collect();
+    open(e, Offer { range: 0..value.len(), query: String::new(), hints }, Some(name), cx);
+    true
+}
+
 fn is_open(e: &Entity<InputState>, cx: &App) -> bool {
-    let l = cx.global::<List>();
-    l.field == Some(e.entity_id()) && l.caret == e.read(cx).cursor()
+    let l = &cx.global::<Lists>().open;
+    l.as_ref().is_some_and(|l| l.field == e.entity_id() && l.caret == e.read(cx).cursor())
 }
 
 fn close(e: &Entity<InputState>, cx: &mut App) {
-    if cx.global::<List>().field == Some(e.entity_id()) {
-        cx.set_global(List::default());
-        e.update(cx, |_, cx| cx.notify());
+    let fades = settings(cx).animations;
+    let l = cx.global_mut::<Lists>();
+    let Some(gone) = l.open.take_if(|l| l.field == e.entity_id()) else { return };
+    e.update(cx, |_, cx| cx.notify());
+    if !fades {
+        return;
     }
+    let id = gone.id;
+    cx.global_mut::<Lists>().gone = Some(gone);
+    let e = e.downgrade();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LEAVE).await;
+        cx.update(|cx| {
+            if cx.global_mut::<Lists>().gone.take_if(|g| g.id == id).is_some() {
+                let _ = e.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
 }
 
 fn step(e: &Entity<InputState>, by: isize, cx: &mut App) {
-    let l = cx.global_mut::<List>();
-    l.at = (l.at as isize + by).rem_euclid(l.offer.hints.len().max(1) as isize) as usize;
-    l.scroll.scroll_to_item(l.at, ScrollStrategy::Nearest);
+    let Some(l) = &mut cx.global_mut::<Lists>().open else { return };
+    let from = l.at.map_or(if by > 0 { -1 } else { 0 }, |at| at as isize);
+    let at = (from + by).rem_euclid(l.offer.hints.len().max(1) as isize) as usize;
+    l.at = Some(at);
+    l.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
     e.update(cx, |_, cx| cx.notify());
     cx.stop_propagation();
 }
 
-fn accept(e: &Entity<InputState>, at: usize, window: &mut Window, cx: &mut App) {
-    let l = std::mem::take(cx.global_mut::<List>());
-    if let Some(h) = l.offer.hints.into_iter().nth(at) {
-        e.update(cx, |i, cx| {
-            i.set_selected_range(l.offer.range, cx);
-            i.replace(h.insert, window, cx);
-        });
-    }
+/// Take the one picked. With none picked the key does what it always does.
+fn accept(e: &Entity<InputState>, at: Option<usize>, window: &mut Window, cx: &mut App) {
+    let l = &cx.global::<Lists>().open;
+    let picked =
+        l.as_ref().and_then(|l| Some((l.offer.range.clone(), l.offer.hints.get(at?)?.insert.clone())));
+    close(e, cx);
+    let Some((range, new)) = picked else { return };
+    e.update(cx, |i, cx| {
+        i.set_selected_range(range, cx);
+        i.replace(new, window, cx);
+    });
+    let value = e.read(cx).value().to_string();
+    cx.global_mut::<Lists>().picked = Some((e.entity_id(), value));
     cx.stop_propagation();
+}
+
+fn at(cx: &App) -> Option<usize> {
+    cx.global::<Lists>().open.as_ref()?.at
+}
+
+/// Never offer the `ix`th value again.
+fn forget(e: &Entity<InputState>, ix: usize, cx: &mut App) {
+    let Some(l) = &mut cx.global_mut::<Lists>().open else { return };
+    let Some(name) = l.past.clone().filter(|_| ix < l.offer.hints.len()) else { return };
+    let value = l.offer.hints.remove(ix).insert;
+    l.at = None;
+    if l.offer.hints.is_empty() {
+        close(e, cx);
+    }
+    state(cx).update(cx, |s, cx| s.forget_past(Some((&name, &value)), cx));
+    e.update(cx, |_, cx| cx.notify());
 }
 
 /// `el` is the drawn field for `e`; this adds the list under it while there is one.
@@ -333,68 +443,88 @@ pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
         .child(canvas(ends, |_, _, _, _| {}).absolute().size_full())
         .child(soft::soft(e, el, spans));
     let base = peek::under(e, base, !open, cx);
+    let l = cx.global::<Lists>();
     if !open {
-        return base;
+        let down = e.clone();
+        let gone = l.gone.as_ref().filter(|g| g.field == e.entity_id());
+        return base
+            .when(l.names.contains_key(&e.entity_id()), |d| {
+                d.capture_action(move |_: &MoveDown, _, cx| {
+                    if open_past(&down, true, cx) {
+                        cx.stop_propagation()
+                    }
+                })
+            })
+            .children(gone.map(|g| list(e, g, true, cx)));
     }
     let (up, down, enter, tab, escape) = (e.clone(), e.clone(), e.clone(), e.clone(), e.clone());
     base.capture_action(move |_: &MoveUp, _, cx| step(&up, -1, cx))
         .capture_action(move |_: &MoveDown, _, cx| step(&down, 1, cx))
-        .capture_action(move |_: &Enter, w, cx| accept(&enter, cx.global::<List>().at, w, cx))
-        .capture_action(move |_: &IndentInline, w, cx| accept(&tab, cx.global::<List>().at, w, cx))
+        .capture_action(move |_: &Enter, w, cx| accept(&enter, at(cx), w, cx))
+        .capture_action(move |_: &IndentInline, w, cx| accept(&tab, at(cx), w, cx))
         .capture_action(move |_: &Escape, _, cx| {
             close(&escape, cx);
             cx.stop_propagation();
         })
-        .child(list(e, cx))
+        .children(l.open.as_ref().map(|l| list(e, l, false, cx)))
 }
 
-fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
+fn list(e: &Entity<InputState>, l: &List, leaving: bool, cx: &App) -> impl IntoElement + use<> {
     let k = skin(cx);
-    let l = cx.global::<List>();
     let i = e.read(cx);
     let area = i.input_bounds();
     // Under the first letter of the name, so the list stays put while typing.
     let start = l.offer.range.start;
-    let x = i
-        .range_to_bounds(&(start..start))
-        .map(|b| b.left())
-        .or_else(|| i.cursor_layout().map(|c| c.0.left()))
-        .unwrap_or(area.left())
-        .clamp(area.left(), area.right().max(area.left()));
+    let known = leaving.then(|| l.left.get());
+    let x = known.unwrap_or_else(|| {
+        i.range_to_bounds(&(start..start))
+            .map(|b| b.left())
+            .or_else(|| i.cursor_layout().map(|c| c.0.left()))
+            .unwrap_or(area.left())
+            .clamp(area.left(), area.right().max(area.left()))
+    });
+    l.left.set(x);
     let hints: Rc<[Hint]> = l.offer.hints.clone().into();
     let (n, at, target) = (hints.len(), l.at, e.clone());
-    let note = hints.get(at).map(|h| short(&h.note, 160)).filter(|n| !n.is_empty());
-    let rows =
-        uniform_list("suggestions", n, move |range: Range<usize>, _, _| {
-            range
-                .filter_map(|ix| {
-                    let h = hints.get(ix)?;
-                    let target = target.clone();
-                    Some(
-                        h_flex()
-                            .id(ix)
-                            .w_full()
-                            .h(rems(ROW))
-                            .px_2()
-                            .gap_4()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .map(|d| {
-                                if ix == at {
-                                    d.bg(k.accent.opacity(0.2))
-                                } else {
-                                    d.hover(|d| d.bg(k.raised))
-                                }
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(relative(0.5))
-                                    .truncate()
-                                    .font_family(CODE_FONT)
-                                    .child(h.label.clone()),
-                            )
-                            .child(
+    let past = l.past.is_some();
+    let note = at.and_then(|at| hints.get(at)).map(|h| short(&h.note, 160)).filter(|n| !n.is_empty());
+    let rows = uniform_list("suggestions", n, move |range: Range<usize>, _, _| {
+        range
+            .filter_map(|ix| {
+                let h = hints.get(ix)?;
+                let (target, gone) = (target.clone(), target.clone());
+                Some(
+                    h_flex()
+                        .id(("offer", ix))
+                        .group("offer")
+                        .w_full()
+                        .h(rems(ROW))
+                        .px_2()
+                        .gap_4()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .map(|d| {
+                            if Some(ix) == at {
+                                d.bg(k.accent.opacity(0.2))
+                            } else {
+                                d.hover(|d| d.bg(k.raised))
+                            }
+                        })
+                        .child(
+                            div()
+                                .map(|d| {
+                                    if past {
+                                        d.flex_1().min_w_0()
+                                    } else {
+                                        d.flex_none().max_w(relative(0.5))
+                                    }
+                                })
+                                .truncate()
+                                .font_family(CODE_FONT)
+                                .child(h.label.clone()),
+                        )
+                        .when(!past, |d| {
+                            d.child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -405,19 +535,39 @@ fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
                                     .child(short(&h.note, 60)),
                             )
                             .child(div().flex_none().text_xs().text_color(k.muted).child(h.detail.clone()))
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                // Keep the focus in the field.
-                                window.prevent_default();
-                                accept(&target, ix, window, cx);
-                            }),
-                    )
-                })
-                .collect()
-        })
-        .track_scroll(&l.scroll)
-        .h(rems(ROW * n.min(8) as f32));
+                        })
+                        .when(past, |d| {
+                            d.child(
+                                div()
+                                    .id("forget")
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .text_color(k.muted)
+                                    .invisible()
+                                    .group_hover("offer", |d| d.visible())
+                                    .hover(|d| d.text_color(k.text))
+                                    .child(icon(IconName::X).xsmall())
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        forget(&gone, ix, cx);
+                                    }),
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            // Keep the focus in the field.
+                            window.prevent_default();
+                            accept(&target, Some(ix), window, cx);
+                        })
+                        .test_support(),
+                )
+            })
+            .collect()
+    })
+    .track_scroll(&l.scroll)
+    .h(rems(ROW * n.min(8) as f32));
     let card = v_flex()
-        .occlude()
+        .when(!leaving, |d| d.occlude())
         .w(rems(32.))
         .p_1()
         .rounded(px(9.))
@@ -443,7 +593,7 @@ fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
                     .child(note),
             )
         });
-    let card = pop(("list", e.entity_id()), card, cx);
+    let card = if leaving { unpop(("unlist", l.id), card, cx) } else { pop(("list", l.id), card, cx) };
     deferred(
         anchored().position(point(x, area.bottom() + px(12.))).snap_to_window_with_margin(px(8.)).child(card),
     )

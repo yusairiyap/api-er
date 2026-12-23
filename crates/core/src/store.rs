@@ -90,6 +90,8 @@ pub struct Settings {
     pub look: Look,
     /// Accent name from the app's palette, or `#rrggbb`.
     pub accent: String,
+    /// What the greys lean towards: a name from the app's palette, or `#rrggbb`.
+    pub base: String,
     /// What is behind the window shows through its frame, blurred.
     pub frosted: bool,
     /// 1.0 is 100%.
@@ -107,11 +109,15 @@ pub struct Settings {
     pub timeout_ms: u64,
     pub proxy: String,
     pub history_limit: usize,
+    /// Offer values sent before in the fields for headers and variables.
+    pub past_values: bool,
     pub redact_logs: bool,
     /// The eye beside each variable that makes it a secret. Secrets always have theirs.
     pub secret_buttons: bool,
     /// Closing the window hides it, and an icon beside the clock brings it back.
     pub tray: bool,
+    /// What api-er takes of processor and memory, in the status bar.
+    pub usage: bool,
     pub active_env: Option<Id>,
     pub sidebar_open: bool,
     /// The variables pane on the right.
@@ -129,6 +135,7 @@ impl Default for Settings {
             onboarded: false,
             look: Look::System,
             accent: "Lagoon".into(),
+            base: "Slate".into(),
             frosted: false,
             scale: 1.0,
             code_size: 13.0,
@@ -143,9 +150,11 @@ impl Default for Settings {
             timeout_ms: d.timeout_ms,
             proxy: d.proxy,
             history_limit: 200,
+            past_values: true,
             redact_logs: true,
             secret_buttons: false,
             tray: false,
+            usage: false,
             active_env: None,
             sidebar_open: true,
             vars_open: false,

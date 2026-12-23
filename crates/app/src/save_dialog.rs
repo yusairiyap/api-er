@@ -65,7 +65,7 @@ impl Render for Picker {
         for c in &state(cx).read(cx).collections {
             folders(&c.root, 0, &mut rows);
         }
-        v_flex().gap_3().child(Input::new(&self.name)).child(
+        v_flex().gap_3().child(entry(&self.name)).child(
             v_flex()
                 .id("folders")
                 .h(rems(16.))

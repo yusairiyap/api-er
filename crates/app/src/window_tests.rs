@@ -738,3 +738,199 @@ fn a_name_opens_its_tab(cx: &mut TestAppContext) {
         .unwrap();
     }
 }
+
+/// The value of the first header row, with the keyboard in it.
+fn in_header(w: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(w, |_, window, _| window.activate_window()).unwrap();
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.vars_open = false)));
+    let mut r = api_er_core::Request { name: "h".into(), url: "http://x".into(), ..Default::default() };
+    r.headers = vec![api_er_core::Param::new("X-Shop", "north")];
+    go(state::Go::Request(Box::new(r)), cx);
+    after(w, cx, |w, cx| click(w.find_all("Headers")[0].bounds().center(), w, cx));
+    after(w, cx, |w, cx| click(w.find_all_by_label("Value")[0].bounds().center(), w, cx));
+}
+
+fn header(s: &Session) -> String {
+    let p = &s.panes[0];
+    p.tabs[p.active].request.as_ref().unwrap().headers[0].value.clone()
+}
+
+#[gpui_kit::test]
+fn past_values_are_offered_and_forgotten(cx: &mut TestAppContext) {
+    let w = open("past", cx);
+    let sent = |v: &str| api_er_core::Request {
+        headers: vec![api_er_core::Param::new("x-shop", v)],
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        state(cx)
+            .update(cx, |s, cx| s.note_past("", [&sent("south"), &sent("north"), &sent("north east")], cx))
+    });
+    // The variables in use were kept as well.
+    assert_eq!(cx.update(|cx| state(cx).read(cx).past.count()), 6);
+    in_header(w, cx);
+    let offered = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, _| (0..9usize).filter(|i| w.try_find(("offer", *i)).is_some()).count())
+            .unwrap()
+    };
+    assert_eq!(offered(cx), 0, "only when asked");
+    after(w, cx, |w, cx| w.press("down", cx));
+    assert_eq!(offered(cx), 2);
+    after(w, cx, |w, cx| w.press("down", cx));
+    let s = after(w, cx, |w, cx| w.press("enter", cx));
+    assert_eq!((header(&s).as_str(), offered(cx)), ("north east", 0));
+    // Typing narrows it, and with none picked Enter only closes it.
+    after(w, cx, |w, cx| {
+        w.press("ctrl-a", cx);
+        w.input("so", cx)
+    });
+    assert_eq!(offered(cx), 1);
+    let s = after(w, cx, |w, cx| w.press("enter", cx));
+    assert_eq!((header(&s).as_str(), offered(cx)), ("so", 0));
+    after(w, cx, |w, cx| w.press("down", cx));
+    let s = after(w, cx, |w, cx| click(w.find(("offer", 2usize)).bounds().center(), w, cx));
+    assert_eq!(header(&s), "south");
+    after(w, cx, |w, cx| w.press("down", cx));
+    after(w, cx, |w, cx| {
+        let b = w.find(("offer", 0usize)).bounds();
+        click(point(b.right() - px(14.), b.center().y), w, cx)
+    });
+    assert_eq!(offered(cx), 1, "one is forgotten");
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.forget_past(None, cx)));
+    let kept: api_er_core::past::Past = cx.update(|cx| state(cx).read(cx).store.load("past"));
+    assert_eq!(kept.count(), 0);
+}
+
+#[gpui_kit::test]
+fn a_right_click_edits_the_text(cx: &mut TestAppContext) {
+    let w = open("edit-menu", cx);
+    in_header(w, cx);
+    let menu = |cx: &mut TestAppContext| {
+        after(w, cx, |w, cx| {
+            // On the text: beside it a click drops the selection.
+            let b = w.find_all_by_label("Value")[0].bounds();
+            let at = point(b.left() + px(16.), b.center().y);
+            w.pointer_move(at, None, cx);
+            w.pointer_down(at, MouseButton::Right, cx);
+            w.pointer_up(at, MouseButton::Right, cx);
+        });
+        assert!(cx.update_window(w, |_, w, _| w.try_find("popup-menu").is_some()).unwrap());
+    };
+    after(w, cx, |w, cx| w.press("ctrl-a", cx));
+    menu(cx);
+    // Cut, by the keyboard. The field gets it back.
+    after(w, cx, |w, cx| w.press("down", cx));
+    let s = after(w, cx, |w, cx| w.press("enter", cx));
+    assert_eq!(header(&s), "");
+    let text = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(text.as_deref(), Some("north"));
+    let s = after(w, cx, |w, cx| w.input("a", cx));
+    assert_eq!(header(&s), "a");
+    // Nothing is selected, so the first that can be picked is Paste.
+    menu(cx);
+    after(w, cx, |w, cx| w.press("down", cx));
+    let s = after(w, cx, |w, cx| w.press("enter", cx));
+    assert!(["northa", "anorth"].contains(&header(&s).as_str()), "{}", header(&s));
+    assert!(cx.update_window(w, |_, w, _| w.try_find("popup-menu").is_none()).unwrap());
+}
+
+#[gpui_kit::test]
+fn an_environment_is_found_by_a_part_of_its_name(cx: &mut TestAppContext) {
+    let w = open("environments", cx);
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            for n in ["Shop north", "Shop south", "Bank"] {
+                s.save_environment(Environment::new(n), cx)
+            }
+        })
+    });
+    let used = |cx: &mut TestAppContext| {
+        cx.update(|cx| state(cx).read(cx).active_env().map(|e| e.name.clone())).unwrap_or_default()
+    };
+    let rows = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, _| (0..9usize).filter(|i| w.try_find(("env-row", *i)).is_some()).count())
+            .unwrap()
+    };
+    after(w, cx, |w, cx| w.click("env", cx));
+    // None, four, and the one that edits.
+    assert_eq!(rows(cx), 6);
+    after(w, cx, |w, cx| w.input("sou", cx));
+    assert_eq!(rows(cx), 1);
+    after(w, cx, |w, cx| w.press("enter", cx));
+    assert_eq!((used(cx).as_str(), rows(cx)), ("Shop south", 0));
+    after(w, cx, |w, cx| w.click("env", cx));
+    after(w, cx, |w, cx| w.click(("env-row", 1usize), cx));
+    assert_eq!((used(cx).as_str(), rows(cx)), ("Bank", 0));
+    // The button closes what it opened.
+    for open in [6, 0, 6] {
+        after(w, cx, |w, cx| w.click("env", cx));
+        assert_eq!(rows(cx), open);
+    }
+    after(w, cx, |w, cx| w.press("escape", cx));
+    assert_eq!(rows(cx), 0);
+}
+
+#[gpui_kit::test]
+fn menus_and_lists_fade_before_they_go(cx: &mut TestAppContext) {
+    let w = open("fade", cx);
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.animations = true)));
+    let there = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find("env-menu").is_some()
+        })
+        .unwrap()
+    };
+    after(w, cx, |w, cx| w.click("env", cx));
+    cx.update_window(w, |_, w, cx| w.press("escape", cx)).unwrap();
+    cx.run_until_parked();
+    assert!(there(cx), "on its way out");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(!there(cx));
+}
+
+#[gpui_kit::test]
+fn the_status_bar_counts_and_measures(cx: &mut TestAppContext) {
+    let w = open("status", cx);
+    let there = |id: &'static str, cx: &mut TestAppContext| {
+        after(w, cx, |_, _| {});
+        cx.update_window(w, |_, w, _| w.try_find(id).is_some()).unwrap()
+    };
+    assert!(!there("sent", cx) && !there("usage", cx));
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            s.edit_settings(cx, |s| {
+                s.usage = true;
+                s.tools.console = true;
+            });
+            let x = api_er_core::Exchange {
+                id: "x".into(),
+                request_id: "r".into(),
+                name: "x".into(),
+                protocol: Default::default(),
+                at: chrono::Local::now(),
+                sent: Default::default(),
+                response: None,
+                timing: Default::default(),
+                error: None,
+                tests: vec![],
+                console: vec![],
+                steps: vec![],
+            };
+            s.record(std::rc::Rc::new(x), None, cx);
+        })
+    });
+    assert!(there("sent", cx) && there("usage", cx));
+}
+
+#[gpui_kit::test]
+fn the_greys_take_another_base(cx: &mut TestAppContext) {
+    let w = open("base", cx);
+    go(state::Go::Settings, cx);
+    let before = cx.update(|cx| crate::theme::skin(cx));
+    after(w, cx, |w, cx| w.click(("base", 6usize), cx));
+    let (base, now) = cx.update(|cx| (state(cx).read(cx).settings.base.clone(), crate::theme::skin(cx)));
+    assert_eq!(base, "Cocoa");
+    assert!(now.surface != before.surface && now.accent == before.accent);
+}

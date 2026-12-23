@@ -87,7 +87,7 @@ impl Render for AuthEditor {
                 .gap_3()
                 .max_w(rems(36.))
                 .child(div().w(rems(6.)).flex_none().text_sm().text_color(k.muted).child(label))
-                .child(suggest::field(e, Input::new(e).mask_toggle(), cx))
+                .child(suggest::field(e, entry(e).mask_toggle(), cx))
         };
         v_flex()
             .gap_4()

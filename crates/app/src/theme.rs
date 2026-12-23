@@ -24,6 +24,18 @@ pub const ACCENTS: [(&str, u32, u32); 7] = [
     ("Pebble", 0x9fb0cc, 0x4b5a75),
 ];
 
+/// What the greys lean towards: name, a card on dark, a card on light. The first is the palette
+/// as it is written below.
+pub const BASES: [(&str, u32, u32); 7] = [
+    ("Slate", 0x212939, 0xfafbfd),
+    ("Graphite", 0x262626, 0xfafafa),
+    ("Ink", 0x14161b, 0xffffff),
+    ("Tide", 0x18303a, 0xf3fafc),
+    ("Moss", 0x1e2d26, 0xf4faf6),
+    ("Plum", 0x2c2339, 0xfaf6fd),
+    ("Cocoa", 0x312823, 0xfdf9f4),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Skin {
     /// Window backdrop, between the cards. See-through when the window is frosted.
@@ -56,21 +68,69 @@ fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// Relative luminance, 0 to 1: how bright a colour looks.
+fn light(x: Hsla) -> f32 {
+    let c = x.to_rgb();
+    let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+
 fn accent_of(name: &str, dark: bool) -> Hsla {
-    if let Some((_, d, l)) = ACCENTS.iter().find(|a| a.0 == name) {
-        return c(if dark { *d } else { *l });
+    named(&ACCENTS, name, dark).unwrap_or(c(0x35b6d1))
+}
+
+/// A colour of a palette, or any as `#rrggbb`.
+fn named(all: &[(&str, u32, u32)], name: &str, dark: bool) -> Option<Hsla> {
+    if let Some((_, d, l)) = all.iter().find(|a| a.0 == name) {
+        return Some(c(if dark { *d } else { *l }));
     }
-    let hex = name.trim_start_matches('#');
-    u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6).map(c).unwrap_or(c(0x35b6d1))
+    let hex = name.strip_prefix('#').filter(|h| h.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok().map(c)
 }
 
 impl Skin {
-    pub fn new(dark: bool, accent: &str) -> Self {
+    pub fn new(dark: bool, accent: &str, base: &str) -> Self {
+        let k = Self::slate(dark, accent);
+        match named(&BASES, base, dark).filter(|_| base != BASES[0].0) {
+            Some(b) => k.lean(b),
+            None => k,
+        }
+    }
+
+    /// Give the greys the hue of `base`, and cards its lightness as far as text on them stays
+    /// easy to read. The steps between the shades stay the same.
+    fn lean(self, base: Hsla) -> Self {
+        let (low, high, most) = if self.dark { (0.07, 0.2, 0.45) } else { (0.95, 1., 0.7) };
+        let shift = base.l.clamp(low, high) - self.surface.l;
+        let strength = base.s.min(most) / self.surface.s;
+        let shade = |x: Hsla, shift: f32| {
+            let as_bright = light(Hsla { l: (x.l + shift).clamp(0.02, 1.), ..x });
+            // Yellow looks far brighter than blue of the same lightness, so look for the
+            // lightness that is as bright. Contrast then stays what it was.
+            let mut new = Hsla { h: base.h, s: (x.s * strength).min(most), ..x };
+            let (mut low, mut high) = (0., 1.);
+            for _ in 0..12 {
+                new.l = (low + high) / 2.;
+                if light(new) < as_bright { low = new.l } else { high = new.l }
+            }
+            new
+        };
+        Self {
+            bg: shade(self.bg, shift),
+            glass: shade(self.glass, shift),
+            surface: shade(self.surface, shift),
+            well: shade(self.well, shift),
+            raised: shade(self.raised, shift),
+            border: shade(self.border, shift),
+            text: shade(self.text, 0.),
+            muted: shade(self.muted, 0.),
+            ..self
+        }
+    }
+
+    fn slate(dark: bool, accent: &str) -> Self {
         let accent = accent_of(accent, dark);
-        // Relative luminance decides between dark and light text on the accent.
-        let a = accent.to_rgb();
-        let lum = 0.2126 * a.r.powf(2.2) + 0.7152 * a.g.powf(2.2) + 0.0722 * a.b.powf(2.2);
-        let on_accent = if lum > 0.3 { c(0x101624) } else { c(0xffffff) };
+        let on_accent = if light(accent) > 0.3 { c(0x101624) } else { c(0xffffff) };
         if dark {
             Self {
                 bg: c(0x10151f),
@@ -126,7 +186,7 @@ impl Skin {
 
     fn of(s: &Settings, cx: &App) -> Self {
         let dark = wants_dark(s.look, cx);
-        let k = Self::new(dark, &s.accent);
+        let k = Self::new(dark, &s.accent, &s.base);
         if s.frosted { k.frost(dark != wants_dark(Look::System, cx)) } else { k }
     }
 
@@ -369,21 +429,45 @@ fn install(k: Skin, s: &Settings, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Skin, syntax};
+    use super::{BASES, Skin, light, syntax};
+    use gpui_kit::Hsla;
 
     #[test]
     fn frost_leaves_the_work_solid() {
         for dark in [true, false] {
-            let k = Skin::new(dark, "Lagoon").frost(false);
+            let k = Skin::new(dark, "Lagoon", "Slate").frost(false);
             assert!(k.bg.a < 1. && k.glass.a < 1.);
             assert_eq!((k.surface.a, k.well.a, k.raised.a, k.text.a), (1., 1., 1., 1.));
         }
     }
 
+    /// Whatever base someone picks, text stays readable on every shade it is put on.
+    #[test]
+    fn text_reads_on_any_base() {
+        let ratio = |a: Hsla, b: Hsla| {
+            let (a, b) = (light(a), light(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let own = ["#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#808080", "#nope"];
+        for base in BASES.iter().map(|b| b.0).chain(own) {
+            for dark in [true, false] {
+                let k = Skin::new(dark, "Lagoon", base);
+                for (name, on) in
+                    [("bg", k.bg), ("surface", k.surface), ("well", k.well), ("raised", k.raised)]
+                {
+                    let (text, muted) = (ratio(k.text, on), ratio(k.muted, on));
+                    assert!(text > 7. && muted > 3.5, "{base} dark {dark} on {name}: {text:.1} {muted:.1}");
+                }
+                assert_ne!(k.surface, k.well);
+            }
+        }
+        assert_eq!(Skin::new(true, "Lagoon", "#nope"), Skin::new(true, "Lagoon", "Slate"));
+    }
+
     #[test]
     fn code_colours_are_accepted() {
         for dark in [true, false] {
-            assert!(syntax(&Skin::new(dark, "Lagoon")).is_some());
+            assert!(syntax(&Skin::new(dark, "Lagoon", "Slate")).is_some());
         }
     }
 }

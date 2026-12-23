@@ -1,11 +1,12 @@
 //! Shared imports and small building blocks.
 
+pub use crate::float::{ContextMenuExt as _, DropdownMenu as _, Spot, Tip as _};
 pub use crate::theme::{CODE_FONT, skin};
 pub use gpui_kit::assets::IconName;
 use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
 pub use gpui_kit::component::button::{Button, ButtonVariants as _};
 pub use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-pub use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+pub use gpui_kit::component::menu::PopupMenuItem;
 pub use gpui_kit::component::scroll::ScrollableElement as _;
 pub use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -29,7 +30,18 @@ pub fn icon(i: IconName) -> Icon {
 
 /// Icon-only button with a tooltip.
 pub fn tool(id: impl Into<ElementId>, i: IconName, tip: impl Into<SharedString>) -> Button {
-    Button::new(id).icon(icon(i)).ghost().small().tooltip(tip)
+    let tip = tip.into();
+    Button::new(id).icon(icon(i)).ghost().small().accessibility_label(tip.clone()).tip(tip)
+}
+
+/// A drawn single-line field, with our own menu on a right click.
+pub fn entry(e: &Entity<InputState>) -> Input {
+    Input::new(e).context_menu(crate::float::edit_menu(e))
+}
+
+/// The same for text of many lines.
+pub fn area(e: &Entity<EditorState>) -> Editor {
+    Editor::new(e).context_menu(crate::float::edit_menu(e))
 }
 
 /// GET, POST, TCP… in the method's colour.
@@ -222,6 +234,14 @@ pub fn pop<E: IntoElement + Styled + 'static>(key: impl Into<ElementId>, el: E, 
     animate(key, 150, el, cx, |d, t| d.opacity(t).mt(px(-6. * (1. - t))))
 }
 
+/// How long what closes takes to go.
+pub const LEAVE: Duration = Duration::from_millis(120);
+
+/// The way back of [`pop`]. Whoever draws it drops the card after [`LEAVE`].
+pub fn unpop<E: IntoElement + Styled + 'static>(key: impl Into<ElementId>, el: E, cx: &App) -> AnyElement {
+    animate(key, LEAVE.as_millis() as u64, el, cx, |d, t| d.opacity(1. - t).mt(px(-4. * t)))
+}
+
 /// The `i`th of several that follow each other, out of the time of all.
 pub fn stagger(t: f32, i: usize) -> f32 {
     let late = 0.06 * i.min(8) as f32;
@@ -248,7 +268,7 @@ pub fn input(value: &str, placeholder: &str, window: &mut Window, cx: &mut App) 
         })
         .detach();
     let left = |e: Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut App| {
-        if matches!(event, InputEvent::Blur) {
+        if matches!(event, InputEvent::Blur) && !crate::float::holds(&e.focus_handle(cx), cx) {
             show_end(&e, cx);
         }
     };
@@ -330,7 +350,7 @@ pub fn ask_for(
         let (on, f) = (on.clone(), field.clone());
         d.title(title)
             .w(px(420.))
-            .child(Input::new(&field))
+            .child(entry(&field))
             .button_props(
                 gpui_kit::component::dialog::DialogButtonProps::default().ok_text(action).show_cancel(true),
             )

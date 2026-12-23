@@ -20,7 +20,10 @@ const MOST: usize = 600;
 #[derive(Default)]
 struct Peek {
     fields: HashMap<EntityId, Field>,
+    count: usize,
     now: Option<Now>,
+    /// The last card, while it fades.
+    gone: Option<Now>,
 }
 
 impl Global for Peek {}
@@ -34,6 +37,7 @@ struct Field {
 }
 
 struct Now {
+    id: usize,
     field: EntityId,
     /// Range and name are of the whole text.
     what: Mention,
@@ -56,6 +60,7 @@ pub fn register<M: InputModeKind>(e: &InputOf<M>, owner: &str, script: bool, cx:
         let p = cx.global_mut::<Peek>();
         p.fields.remove(&id);
         p.now.take_if(|n| n.field == id);
+        p.gone.take_if(|n| n.field == id);
     })
     .detach();
 }
@@ -66,9 +71,24 @@ pub fn resized(field: EntityId, to: Pixels, cx: &App) -> bool {
 }
 
 fn close<M: InputModeKind>(e: &InputOf<M>, cx: &mut App) {
-    if cx.global_mut::<Peek>().now.take_if(|n| n.field == e.entity_id()).is_some() {
-        e.update(cx, |_, cx| cx.notify());
+    let fades = crate::state::settings(cx).animations;
+    let p = cx.global_mut::<Peek>();
+    let Some(n) = p.now.take_if(|n| n.field == e.entity_id()) else { return };
+    let id = n.id;
+    p.gone = Some(n).filter(|n| n.shown && fades);
+    if p.gone.is_some() {
+        let e = e.downgrade();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(LEAVE).await;
+            cx.update(|cx| {
+                if cx.global_mut::<Peek>().gone.take_if(|n| n.id == id).is_some() {
+                    let _ = e.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
     }
+    e.update(cx, |_, cx| cx.notify());
 }
 
 /// The variable at a place in the window.
@@ -141,15 +161,19 @@ fn moved<M: InputModeKind>(e: &InputOf<M>, ev: &MouseMoveEvent, window: &mut Win
             });
         })
     });
-    cx.global_mut::<Peek>().now = Some(Now { field, what, at, shown, _rest });
+    let p = cx.global_mut::<Peek>();
+    p.count += 1;
+    p.now = Some(Now { id: p.count, field, what, at, shown, _rest });
     e.update(cx, |_, cx| cx.notify());
 }
 
 /// `el` holds the drawn field `e`; this adds the card. `free`: nothing else is open there.
 pub fn under<M: InputModeKind>(e: &InputOf<M>, el: Div, free: bool, cx: &App) -> Stateful<Div> {
     let (over, out, press, key, wheel) = (e.clone(), e.clone(), e.clone(), e.clone(), e.clone());
-    let now = cx.global::<Peek>().now.as_ref();
-    let now = now.filter(|n| free && n.shown && n.field == e.entity_id());
+    let p = cx.global::<Peek>();
+    let here = |n: &&Now| free && n.shown && n.field == e.entity_id();
+    let now = p.now.as_ref().filter(here);
+    let gone = p.gone.as_ref().filter(here);
     el.id(("peek", e.entity_id()))
         .on_mouse_move(move |ev, window, cx| moved(&over, ev, window, cx))
         .on_hover(move |on, _, cx| {
@@ -160,10 +184,11 @@ pub fn under<M: InputModeKind>(e: &InputOf<M>, el: Div, free: bool, cx: &App) ->
         .capture_any_mouse_down(move |_, _, cx| close(&press, cx))
         .capture_key_down(move |_, _, cx| close(&key, cx))
         .on_scroll(move |_, _, cx| close(&wheel, cx))
-        .when_some(now, |d, n| d.child(card(n, cx)))
+        .when_some(gone, |d, n| d.child(card(n, true, cx)))
+        .when_some(now, |d, n| d.child(card(n, false, cx)))
 }
 
-fn card(n: &Now, cx: &App) -> impl IntoElement + use<> {
+fn card(n: &Now, leaving: bool, cx: &App) -> impl IntoElement + use<> {
     let k = skin(cx);
     let quiet = |s: &str| (s.to_owned(), false);
     let (from, dot, (value, code)) = match &n.what.is {
@@ -230,7 +255,6 @@ fn card(n: &Now, cx: &App) -> impl IntoElement + use<> {
                 .child(value),
         );
     let below = n.at.bottom_left() + point(px(0.), px(6.));
-    let key = SharedString::from(format!("peek-{:?}-{}", n.field, n.what.range.start));
-    let card = pop(key, card, cx);
+    let card = if leaving { unpop(("peeked", n.id), card, cx) } else { pop(("peek", n.id), card, cx) };
     deferred(anchored().position(below).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1)
 }

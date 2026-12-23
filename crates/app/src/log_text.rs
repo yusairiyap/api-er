@@ -109,7 +109,7 @@ impl LogText {
     }
 
     pub fn view(&self) -> Editor {
-        Editor::new(&self.ed).readonly(true).h(relative(1.))
+        area(&self.ed).readonly(true).h(relative(1.))
     }
 }
 

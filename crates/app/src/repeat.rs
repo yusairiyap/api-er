@@ -170,7 +170,7 @@ impl Repeat {
                 .w(rems(wide))
                 .gap_0p5()
                 .child(div().text_xs().text_color(k.muted).child(label))
-                .child(Input::new(e).xsmall())
+                .child(entry(e).xsmall())
         };
         let done = self.results.len();
         h_flex()

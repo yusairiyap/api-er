@@ -231,6 +231,9 @@ pub struct Shell {
     vars: Option<Entity<VarsPane>>,
     wizard: Option<Entity<Wizard>>,
     jump: Option<(Entity<Jump>, Subscription)>,
+    /// The one just closed, while it fades.
+    jumped: Option<Entity<Jump>>,
+    usage: Option<Entity<crate::usage::Usage>>,
     panes: Vec<Pane>,
     /// Index of the pane that last had attention.
     at: usize,
@@ -284,6 +287,8 @@ impl Shell {
             vars: None,
             wizard: None,
             jump: None,
+            jumped: None,
+            usage: None,
             panes: vec![],
             at: 0,
             hint: None,
@@ -1064,10 +1069,8 @@ impl Shell {
             Some(Content::Request(v)) => v.read(cx).mood.clone(),
             _ => ("idle".into(), Mood::Idle),
         };
-        let envs: Vec<(Id, String)> = s.environments.iter().map(|e| (e.id.clone(), e.name.clone())).collect();
-        let active = s.active_env().map(|e| (e.id.clone(), e.name.clone()));
-        let label = active.as_ref().map_or("No environment".to_owned(), |e| e.1.clone());
-        let on = active.map(|e| e.0);
+        let on = s.active_env();
+        let label = on.map_or("No environment".to_owned(), |e| e.name.clone());
         // Windows draws its three buttons right of this row. The same room on the left
         // keeps the search box in the middle of the window.
         let balance = if cfg!(windows) { px(3. * 34. - 12. - 8.) } else { px(0.) };
@@ -1119,39 +1122,7 @@ impl Shell {
                                     }))
                                     .label(label)
                                     .dropdown_caret(true)
-                                    .dropdown_menu(move |mut m, _, _| {
-                                        let none = on.is_none();
-                                        m = m.item(
-                                            PopupMenuItem::new("No environment")
-                                                .checked(none)
-                                                .on_click(|_, _, cx| edit(cx, |s| s.active_env = None)),
-                                        );
-                                        for (id, name) in envs.clone() {
-                                            let checked = on.as_ref() == Some(&id);
-                                            m = m.item(PopupMenuItem::new(name).checked(checked).on_click(
-                                                move |_, _, cx| {
-                                                    let id = Some(id.clone());
-                                                    edit(cx, |s| s.active_env = id)
-                                                },
-                                            ));
-                                        }
-                                        m.separator().item(
-                                            PopupMenuItem::new(if none {
-                                                "New environment"
-                                            } else {
-                                                "Edit variables"
-                                            })
-                                            .on_click(
-                                                move |_, w, cx| {
-                                                    if none {
-                                                        crate::sidebar::new_environment(w, cx)
-                                                    } else {
-                                                        edit(cx, |s| s.vars_open = true)
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                    }),
+                                    .dropdown(crate::env_menu::open),
                             ),
                         )
                         .child(
@@ -1840,7 +1811,23 @@ impl Shell {
                         .ghost()
                         .small()
                         .icon(icon(IconName::SquareTerminal))
-                        .label(if sent > 0 { format!("Console {sent}") } else { "Console".into() })
+                        .label("Console")
+                        .when(sent > 0, |b| {
+                            b.child(
+                                div()
+                                    .id("sent")
+                                    .min_w(rems(1.15))
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(k.accent.opacity(0.18))
+                                    .text_xs()
+                                    .text_center()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(k.accent)
+                                    .child(sent.to_string())
+                                    .test_support(),
+                            )
+                        })
                         .selected(self.console.is_some())
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_console(w, cx))),
                 )
@@ -1852,10 +1839,11 @@ impl Shell {
                         .ghost()
                         .small()
                         .label(format!("{:.0}%", s.scale * 100.))
-                        .tooltip("Back to 100%")
+                        .tip("Back to 100%")
                         .on_click(|_, _, cx| edit(cx, |s| s.scale = 1.)),
                 )
             })
+            .children(self.usage.clone())
     }
 
     fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1880,17 +1868,32 @@ impl Shell {
     }
 
     fn toggle_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jump.take().is_none() {
+        if self.jump.is_some() {
+            self.end_jump(cx);
+        } else {
             let j = cx.new(|cx| Jump::new(window, cx));
             let sub = cx.subscribe_in(&j, window, |this, _, _: &Closed, w, cx| {
-                if this.jump.take().is_some() {
+                if this.jump.is_some() {
                     this.focus.focus(w, cx);
-                    cx.notify();
+                    this.end_jump(cx);
                 }
             });
             self.jump = Some((j, sub));
         }
         cx.notify();
+    }
+
+    fn end_jump(&mut self, cx: &mut Context<Self>) {
+        self.jumped = self.jump.take().map(|j| j.0).filter(|_| settings(cx).animations);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LEAVE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.jumped = None;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
@@ -1928,12 +1931,16 @@ impl Render for Shell {
         if !s.tools.console {
             self.console = None;
         }
+        if s.usage != self.usage.is_some() {
+            self.usage = s.usage.then(|| cx.new(crate::usage::Usage::new));
+        }
         let base =
             v_flex().size_full().bg(k.backdrop()).text_color(k.text).font_family(crate::theme::UI_FONT);
         if let Some(w) = &self.wizard {
             return base
                 .child(TitleBar::new().bg(transparent_black()).border_b_0())
                 .child(div().flex_1().min_h_0().child(w.clone()))
+                .child(crate::float::float(cx))
                 .into_any_element();
         }
         let columns = self.panes.iter().map(|p| p.column).max().unwrap_or(0) + 1;
@@ -2124,6 +2131,12 @@ impl Render for Shell {
                     .child(slide("jump-in", 0., -16., div().child(j), cx));
                 d.child(animate("shade", 180, back, cx, move |d, t| d.bg(black().opacity(shade * t))))
             })
+            .when_some(self.jumped.clone().filter(|_| self.jump.is_none()), |d, j| {
+                let el =
+                    div().absolute().inset_0().flex().justify_center().items_start().pt(rems(5.)).child(j);
+                d.child(unpop("jump-out", el, cx))
+            })
+            .child(crate::float::float(cx))
             .into_any_element()
     }
 }

@@ -121,7 +121,7 @@ impl Render for Console {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(icon(IconName::Copy))
-                                                .tooltip("Copy full log")
+                                                .tip("Copy full log")
                                                 .on_click(move |_, w, cx| {
                                                     cx.stop_propagation();
                                                     copy(Self::text(&x1, cx), "Full log", w, cx)

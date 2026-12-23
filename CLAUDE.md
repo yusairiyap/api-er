@@ -19,6 +19,7 @@ crates/core   the engine, no UI. Tested without a window.
   logs.rs       following files, what to colour in a log, filters; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
   insights.rs   the CloudWatch query language: colours and suggestions
   history.rs    undo and redo for lists
+  past.rs       values sent before, per name, never secrets
   postman.rs    import and export, v2.1 format; api-er's extras sit under "_apier"
   curl.rs codegen.rs transcript.rs   cURL in, cURL/C# out, the copyable full log
   store.rs      settings, session, JSON files on disk
@@ -34,8 +35,11 @@ crates/app    the window
   request_view.rs response_view.rs   a request tab; repeat.rs sends it many times
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
   log_lines.rs  the lines inside logs_view.rs: opened in place, selected like text, panned
+  float.rs      menus and tooltips: ours, so they are themed and fade out too
+  env_menu.rs   the environment picker with its search
+  usage.rs      processor and memory in the status bar
   soft.rs       text that does not fit a field: faded where it is cut, glides under the pointer
-  tray.rs       the icon beside the clock, and waking the api-er that waits there
+  tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing
   sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
 ```
@@ -69,6 +73,8 @@ cargo fmt --all
 - Pre-request scripts see the request as written, with `{{variables}}` unresolved, like Postman. Variables go in after the last one.
 - Colours come from `skin(cx)`, never hex in views. Shades go from `bg` (behind everything) to `well` (tab strips, code, response, sidebar), `surface` (cards), `raised` (inputs, hover). `glass` is `well` for the side panes: it and `bg` turn see-through when the window is frosted, so never put a second fill of `bg` on top.
 - A drag hint must show the space the drop will really take: `landing()` in shell.rs mirrors `place()`.
+- Draw fields with `entry` and `area`, menus with `.dropdown_menu`/`.context_menu` and tooltips with `.tip`, all from ui.rs. The library's own menus are the system's and do not fade.
+- What pops up also fades out: keep it for `LEAVE` and draw it with `unpop`.
 - Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
 - Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.
 - Motion answers something the person did, is under 300 ms, and respects `settings.animations`. Use `animate`, `reveal`, `slide` or `pop` from ui.rs. Never on rows of a list that scrolls or on incoming log lines.

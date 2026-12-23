@@ -6,6 +6,7 @@ mod log_lines;
 
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
+use crate::mood::{Mood, mood};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::logs::{Filter, Level, LogEvent, LogLine, Term, Use, follow, newest_first};
@@ -423,11 +424,7 @@ impl LogsView {
                         div().size(rems(0.5)).rounded_full().bg(self.color(&s.id, cx)).into_any_element()
                     })
                     .child(s.name.clone())
-                    .when(!tip.is_empty(), |d| {
-                        d.tooltip(move |w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                        })
-                    })
+                    .when(!tip.is_empty(), |d| d.tip(tip))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match this.hidden.iter().position(|h| *h == id) {
                             Some(i) => drop(this.hidden.remove(i)),
@@ -507,7 +504,7 @@ impl Render for LogsView {
                     .flex_wrap()
                     .child(
                         div().flex_1().min_w(rems(12.)).child(
-                            Input::new(&self.typed)
+                            entry(&self.typed)
                                 .small()
                                 .cleanable(true)
                                 .prefix(icon(IconName::ListFilter).xsmall().text_color(k.muted)),
@@ -592,11 +589,37 @@ impl Render for LogsView {
                     format!("Paused, {} new lines waiting", self.held.len())
                 } else if self.lines.is_empty() {
                     let why = self.status.values().find(|s| !s.ok).map(|s| s.text.clone());
-                    why.unwrap_or("Waiting for new lines".into())
+                    why.unwrap_or_else(|| {
+                        let answered = self.sources.iter().all(|s| self.status.contains_key(&s.id));
+                        if answered { "Waiting for new lines" } else { "Opening the logs" }.into()
+                    })
                 } else {
                     "Nothing matches the filter".into()
                 };
-                div().flex_1().min_h_0().child(empty(IconName::ScrollText, held, cx)).into_any_element()
+                let bad = self.status.values().any(|s| !s.ok);
+                let look = match (self.lines.is_empty(), self.paused) {
+                    (true, false) => Some(if bad { Mood::Sad } else { Mood::Busy }),
+                    _ => None,
+                };
+                let picture = match look {
+                    Some(m) => v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(mood("log-lines", m, 5., cx))
+                        .child(
+                            div()
+                                .max_w(rems(44.))
+                                .px_4()
+                                .text_sm()
+                                .text_center()
+                                .text_color(k.muted)
+                                .child(held),
+                        ),
+                    None => empty(IconName::ScrollText, held, cx),
+                };
+                div().id("no-lines").flex_1().min_h_0().child(picture).test_support().into_any_element()
             } else {
                 self.columns(window, cx)
             })
@@ -875,12 +898,10 @@ fn enters(
     cx: &mut Context<SourceForm>,
     on: fn(&mut SourceForm, &mut Context<SourceForm>),
 ) -> Div {
-    div().flex_1().min_w_0().child(Input::new(e)).capture_action(cx.listener(
-        move |this, _: &Enter, _, cx| {
-            cx.stop_propagation();
-            on(this, cx);
-        },
-    ))
+    div().flex_1().min_w_0().child(entry(e)).capture_action(cx.listener(move |this, _: &Enter, _, cx| {
+        cx.stop_propagation();
+        on(this, cx);
+    }))
 }
 
 /// More log groups than this are not drawn at once.
@@ -929,172 +950,180 @@ impl Render for SourceForm {
                     })
                 },
             )))
-            .child(row("Name", Input::new(&self.name).into_any_element()));
-        let base = if !self.cloud {
-            let browse = |id: &'static str, i, tip: &'static str, what| {
-                tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
-                    let p = this.path.clone();
-                    pick(what, w, cx, move |f, w, cx| {
-                        if let Some(f) = f.first() {
-                            let f = f.display().to_string();
-                            p.update(cx, |p, cx| p.replace_all(f, w, cx));
-                        }
-                    })
-                }))
-            };
-            base.child(row(
-                "Where",
-                h_flex()
-                    .gap_1()
-                    .child(Input::new(&self.path))
-                    .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
-                    .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
-                    .into_any_element(),
-            ))
-            .child(row("Files", Input::new(&self.pattern).into_any_element()))
-        } else {
-            let (t, profiles) = (this.clone(), self.profiles.clone());
-            let profile = Button::new("profile")
-                .outline()
-                .label(if self.profile.is_empty() {
-                    "No AWS profile found".to_owned()
-                } else {
-                    self.profile.clone()
-                })
-                .dropdown_caret(true)
-                .dropdown_menu(move |mut m, _, _| {
-                    m = m.max_h(px(320.)).scrollable(true);
-                    for (n, r) in profiles.clone() {
-                        let t = t.clone();
-                        m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
-                            t.update(cx, |t, cx| {
-                                t.profile = n.clone();
-                                if !r.is_empty() {
-                                    t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
-                                }
-                                t.found = None;
-                                (t.mfa, t.error) = (false, None);
-                                t.code.update(cx, |i, cx| i.set_value("", w, cx));
-                                cx.notify();
-                            })
-                        }));
-                    }
-                    m
-                });
-            let hits =
-                cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
-            let note = match (&self.found, hits.len()) {
-                (Some(all), 0) if all.is_empty() => {
-                    Some("This account has no log groups in this region".into())
-                }
-                (Some(_), 0) => Some("No log group matches".into()),
-                (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
-                _ => None,
-            };
-            let mut list: Vec<String> = self.groups.clone();
-            list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
-            let t = this.clone();
-            base.child(row(
-                "Account",
-                h_flex()
-                    .gap_2()
-                    .child(profile)
-                    .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
-                    .into_any_element(),
-            ))
-            .when(self.mfa, |d| {
-                d.child(row(
-                    "MFA code",
+            .child(row("Name", entry(&self.name).into_any_element()));
+        let base =
+            if !self.cloud {
+                let browse = |id: &'static str, i, tip: &'static str, what| {
+                    tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
+                        let p = this.path.clone();
+                        pick(what, w, cx, move |f, w, cx| {
+                            if let Some(f) = f.first() {
+                                let f = f.display().to_string();
+                                p.update(cx, |p, cx| p.replace_all(f, w, cx));
+                            }
+                        })
+                    }))
+                };
+                base.child(row(
+                    "Where",
                     h_flex()
-                        .gap_2()
-                        .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
-                        .child(
-                            Button::new("unlock")
-                                .primary()
-                                .label("Unlock")
-                                .loading(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
-                        )
+                        .gap_1()
+                        .child(entry(&self.path))
+                        .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
+                        .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
                         .into_any_element(),
                 ))
-            })
-            .child(row(
-                "Log groups",
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
-                            Button::new("find")
-                                .label("Find")
-                                .loading(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                        ),
-                    )
-                    .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
-                        list.into_iter().enumerate().map(|(i, g)| {
-                            let on = self.groups.contains(&g);
-                            h_flex()
-                                .id(i)
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(k.raised))
-                                .child(
-                                    icon(if on { IconName::Check } else { IconName::Plus })
-                                        .xsmall()
-                                        .text_color(if on { k.good } else { k.muted }),
-                                )
-                                .child(div().truncate().child(g.clone()))
-                                .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
-                        }),
+                .child(row("Files", entry(&self.pattern).into_any_element()))
+            } else {
+                let (t, profiles) = (this.clone(), self.profiles.clone());
+                let profile = Button::new("profile")
+                    .outline()
+                    .label(if self.profile.is_empty() {
+                        "No AWS profile found".to_owned()
+                    } else {
+                        self.profile.clone()
+                    })
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut m, _, _| {
+                        m = m.max_h(px(320.)).scrollable(true);
+                        for (n, r) in profiles.clone() {
+                            let t = t.clone();
+                            m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
+                                t.update(cx, |t, cx| {
+                                    t.profile = n.clone();
+                                    if !r.is_empty() {
+                                        t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
+                                    }
+                                    t.found = None;
+                                    (t.mfa, t.error) = (false, None);
+                                    t.code.update(cx, |i, cx| i.set_value("", w, cx));
+                                    cx.notify();
+                                })
+                            }));
+                        }
+                        m
+                    });
+                let hits =
+                    cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
+                let note = match (&self.found, hits.len()) {
+                    (Some(all), 0) if all.is_empty() => {
+                        Some("This account has no log groups in this region".into())
+                    }
+                    (Some(_), 0) => Some("No log group matches".into()),
+                    (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
+                    _ => None,
+                };
+                let mut list: Vec<String> = self.groups.clone();
+                list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
+                let t = this.clone();
+                base.child(row(
+                    "Account",
+                    h_flex()
+                        .gap_2()
+                        .child(profile)
+                        .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
+                        .into_any_element(),
+                ))
+                .when(self.mfa, |d| {
+                    d.child(row(
+                        "MFA code",
+                        h_flex()
+                            .gap_2()
+                            .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
+                            .child(
+                                Button::new("unlock")
+                                    .primary()
+                                    .label("Unlock")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+                            )
+                            .into_any_element(),
                     ))
-                    .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
-                    .into_any_element(),
-            ))
-            .child(row(
-                "Show",
-                h_flex()
-                    .gap_3()
-                    .child(segmented(
-                        "live",
-                        [(true, "Live tail".into()), (false, "Insights query".into())],
-                        self.live,
-                        cx,
-                        move |v, _, cx| {
-                            t.update(cx, |t, cx| {
-                                t.live = v;
-                                cx.notify();
-                            })
-                        },
-                    ))
-                    .child(div().text_sm().text_color(k.muted).child("last"))
-                    .child(div().w(rems(4.)).child(Input::new(&self.minutes).small()))
-                    .child(div().text_sm().text_color(k.muted).child("minutes"))
-                    .into_any_element(),
-            ))
-            .when(!self.live, |d| {
-                d.child(row(
-                    "Query",
-                    div()
-                        .id("query")
-                        .test_support()
-                        .h(high)
-                        .child(suggest::code(&self.query, cx))
+                })
+                .child(row(
+                    "Log groups",
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
+                                Button::new("find")
+                                    .label("Find")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                            ),
+                        )
+                        .when(self.busy && self.found.is_none(), |d| {
+                            d.child(
+                                h_flex().gap_3().py_2().child(mood("log-groups", Mood::Busy, 2., cx)).child(
+                                    div().text_sm().text_color(k.muted).child("Looking for log groups"),
+                                ),
+                            )
+                        })
+                        .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
+                            list.into_iter().enumerate().map(|(i, g)| {
+                                let on = self.groups.contains(&g);
+                                h_flex()
+                                    .id(i)
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(k.raised))
+                                    .child(
+                                        icon(if on { IconName::Check } else { IconName::Plus })
+                                            .xsmall()
+                                            .text_color(if on { k.good } else { k.muted }),
+                                    )
+                                    .child(div().truncate().child(g.clone()))
+                                    .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
+                            }),
+                        ))
+                        .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
                         .into_any_element(),
                 ))
                 .child(row(
-                    "",
-                    div()
-                        .text_xs()
-                        .text_color(k.muted)
-                        .child("Runs every 30 seconds while open. AWS charges per GB scanned.")
+                    "Show",
+                    h_flex()
+                        .gap_3()
+                        .child(segmented(
+                            "live",
+                            [(true, "Live tail".into()), (false, "Insights query".into())],
+                            self.live,
+                            cx,
+                            move |v, _, cx| {
+                                t.update(cx, |t, cx| {
+                                    t.live = v;
+                                    cx.notify();
+                                })
+                            },
+                        ))
+                        .child(div().text_sm().text_color(k.muted).child("last"))
+                        .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
+                        .child(div().text_sm().text_color(k.muted).child("minutes"))
                         .into_any_element(),
                 ))
-            })
-        };
+                .when(!self.live, |d| {
+                    d.child(row(
+                        "Query",
+                        div()
+                            .id("query")
+                            .test_support()
+                            .h(high)
+                            .child(suggest::code(&self.query, cx))
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "",
+                        div()
+                            .text_xs()
+                            .text_color(k.muted)
+                            .child("Runs every 30 seconds while open. AWS charges per GB scanned.")
+                            .into_any_element(),
+                    ))
+                })
+            };
         base.when_some(self.error.clone(), |d, e| d.child(div().text_sm().text_color(k.bad).child(e)))
     }
 }

@@ -1,7 +1,7 @@
 //! Everything adjustable, one group at a time. Changes apply at once.
 
 use crate::state::{Go, settings, state};
-use crate::theme::ACCENTS;
+use crate::theme::{ACCENTS, BASES, Skin};
 use crate::ui::*;
 use api_er_core::store::{Look, Mode, Settings, Tools};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
@@ -41,23 +41,50 @@ pub fn window_picker(cx: &App) -> Div {
     )
 }
 
-pub fn accent_picker(cx: &App) -> Div {
+/// Round samples to pick one of: name and colour.
+fn swatches(
+    id: &'static str,
+    now: String,
+    all: Vec<(&'static str, Hsla)>,
+    cx: &App,
+    set: fn(&mut Settings, String),
+) -> Div {
     let k = skin(cx);
-    let now = settings(cx).accent.clone();
-    h_flex().gap_2().flex_wrap().children(ACCENTS.iter().enumerate().map(move |(i, (name, d, l))| {
-        let on = now == *name;
-        let c: Hsla = rgb(if k.dark { *d } else { *l }).into();
+    h_flex().gap_2().flex_wrap().children(all.into_iter().enumerate().map(move |(i, (name, c))| {
+        let on = now == name;
         div()
-            .id(("accent", i))
+            .id((id, i))
             .p(px(3.))
             .rounded_full()
             .border_2()
-            .border_color(if on { c } else { c.opacity(0.) })
+            .border_color(if on { k.accent } else { k.accent.opacity(0.) })
             .cursor_pointer()
-            .child(div().size(rems(1.5)).rounded_full().bg(c))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(*name).build(w, cx))
-            .on_click(move |_, _, cx| edit(cx, |s| s.accent = (*name).into()))
+            .child(div().size(rems(1.5)).rounded_full().bg(c).border_1().border_color(k.muted.opacity(0.35)))
+            .tip(name)
+            .on_click(move |_, _, cx| edit(cx, |s| set(s, name.into())))
+            .test_support()
     }))
+}
+
+pub fn accent_picker(cx: &App) -> Div {
+    let dark = skin(cx).dark;
+    let all = ACCENTS.iter().map(|(name, d, l)| (*name, rgb(if dark { *d } else { *l }).into())).collect();
+    swatches("accent", settings(cx).accent.clone(), all, cx, |s, v| s.accent = v)
+}
+
+/// On light all cards are nearly white, so the backdrop tells more.
+fn base_samples(cx: &App) -> Vec<(&'static str, Hsla)> {
+    let dark = skin(cx).dark;
+    let sample = |name| {
+        let k = Skin::new(dark, "", name);
+        (name, if dark { k.surface } else { k.bg })
+    };
+    BASES.iter().map(|b| sample(b.0)).collect()
+}
+
+/// What the greys lean towards.
+pub fn base_picker(cx: &App) -> Div {
+    swatches("base", settings(cx).base.clone(), base_samples(cx), cx, |s, v| s.base = v)
 }
 
 fn hex(c: Hsla) -> String {
@@ -66,18 +93,22 @@ fn hex(c: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
 }
 
-/// Any other colour: a swatch that opens a picker.
-fn custom_accent(e: &Entity<ColorPickerState>, cx: &App) -> impl IntoElement + use<> {
+/// Any other colour: a palette that opens a picker.
+fn custom(
+    id: &'static str,
+    now: &str,
+    e: &Entity<ColorPickerState>,
+    named: Vec<Hsla>,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let k = skin(cx);
-    let own = settings(cx).accent.starts_with('#');
-    let named = ACCENTS.iter().map(|(_, d, l)| rgb(if k.dark { *d } else { *l }).into()).collect();
     h_flex()
         .p(px(3.))
         .rounded(px(9.))
         .border_2()
-        .border_color(if own { k.accent } else { k.accent.opacity(0.) })
+        .border_color(if now.starts_with('#') { k.accent } else { k.accent.opacity(0.) })
         .child(ColorPicker::new(e).icon(icon(IconName::Palette)).featured_colors(named))
-        .id("own-accent")
+        .id(id)
         .test_support()
 }
 
@@ -197,6 +228,7 @@ pub struct SettingsView {
     proxy: Entity<InputState>,
     history: Entity<InputState>,
     accent: Entity<ColorPickerState>,
+    base: Entity<ColorPickerState>,
     _subs: Vec<Subscription>,
 }
 
@@ -210,6 +242,8 @@ impl SettingsView {
         let history = input(&s.history_limit.to_string(), "200", window, cx);
         let now = skin(cx).accent;
         let accent = cx.new(|cx| ColorPickerState::new(window, cx).default_value(now));
+        let now = skin(cx).surface;
+        let base = cx.new(|cx| ColorPickerState::new(window, cx).default_value(now));
         let on = |e: &Entity<InputState>, cx: &mut Context<Self>, f: fn(&mut Settings, &str)| {
             cx.subscribe(e, move |_, e, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -233,6 +267,11 @@ impl SettingsView {
             cx.subscribe(&accent, |_, _, ColorPickerEvent::Change(c): &ColorPickerEvent, cx| {
                 if let Some(c) = *c {
                     edit(cx, |s| s.accent = hex(c));
+                }
+            }),
+            cx.subscribe(&base, |_, _, ColorPickerEvent::Change(c): &ColorPickerEvent, cx| {
+                if let Some(c) = *c {
+                    edit(cx, |s| s.base = hex(c));
                 }
             }),
             // Scaling while dragging would move the slider under the pointer.
@@ -259,10 +298,14 @@ impl SettingsView {
                 if !settings(cx).accent.starts_with('#') && this.accent.read(cx).value() != Some(now) {
                     this.accent.update(cx, |a, cx| a.set_value(now, w, cx));
                 }
+                let now = skin(cx).surface;
+                if !settings(cx).base.starts_with('#') && this.base.read(cx).value() != Some(now) {
+                    this.base.update(cx, |b, cx| b.set_value(now, w, cx));
+                }
                 cx.notify();
             }),
         ];
-        Self { group: Group::Look, scale, code, timeout, proxy, history, accent, _subs }
+        Self { group: Group::Look, scale, code, timeout, proxy, history, accent, base, _subs }
     }
 }
 
@@ -284,7 +327,7 @@ impl Render for SettingsView {
         let small = |e: &Entity<InputState>, unit: &'static str| {
             h_flex()
                 .gap_2()
-                .child(div().w(rems(6.)).child(Input::new(e).small()))
+                .child(div().w(rems(6.)).child(entry(e).small()))
                 .child(div().text_sm().text_color(k.muted).child(unit))
                 .into_any_element()
         };
@@ -310,6 +353,7 @@ impl Render for SettingsView {
             ("Request options", IconName::Settings2, t.request_options, |t, v| t.request_options = v),
         ];
         let dir = state(cx).read(cx).store.dir().to_path_buf();
+        let past = state(cx).read(cx).past.count();
         let page = v_flex().w_full().gap_3();
         let page = match self.group {
             Group::Look => page
@@ -320,7 +364,31 @@ impl Render for SettingsView {
                         .gap_3()
                         .flex_wrap()
                         .child(accent_picker(cx))
-                        .child(custom_accent(&self.accent, cx))
+                        .child(custom(
+                            "own-accent",
+                            &s.accent,
+                            &self.accent,
+                            ACCENTS
+                                .iter()
+                                .map(|(_, d, l)| rgb(if k.dark { *d } else { *l }).into())
+                                .collect(),
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(row(
+                    "Base",
+                    h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(base_picker(cx))
+                        .child(custom(
+                            "own-base",
+                            &s.base,
+                            &self.base,
+                            base_samples(cx).into_iter().map(|b| b.1).collect(),
+                            cx,
+                        ))
                         .into_any_element(),
                 ))
                 .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
@@ -336,6 +404,19 @@ impl Render for SettingsView {
                                 .text_sm()
                                 .text_color(k.muted)
                                 .child("Long text moves with the mouse over it"),
+                        )
+                        .into_any_element(),
+                ))
+                .child(row(
+                    "Processor and memory",
+                    h_flex()
+                        .gap_3()
+                        .child(toggle("usage", s.usage, |s, v| s.usage = v))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(k.muted)
+                                .child("What api-er uses, in the bottom right corner"),
                         )
                         .into_any_element(),
                 ))
@@ -386,7 +467,7 @@ impl Render for SettingsView {
                     "Follow redirects",
                     toggle("redir", s.follow_redirects, |s, v| s.follow_redirects = v),
                 ))
-                .child(row("Proxy", Input::new(&self.proxy).small().into_any_element())),
+                .child(row("Proxy", entry(&self.proxy).small().into_any_element())),
             Group::Secrets => page
                 .child(row(
                     "Eye beside variables",
@@ -401,6 +482,30 @@ impl Render for SettingsView {
                 .child(row("Hide in copied logs", toggle("redact", s.redact_logs, |s, v| s.redact_logs = v))),
             Group::Data => page
                 .child(row("Keep in history", small(&self.history, "requests")))
+                .child(row(
+                    "Suggest past values",
+                    h_flex()
+                        .gap_3()
+                        .child(toggle("past", s.past_values, |s, v| s.past_values = v))
+                        .child(div().flex_1().text_sm().text_color(k.muted).child(match past {
+                            0 => "What you send in headers, fields and variables. Never secrets".to_owned(),
+                            1 => "1 value kept".to_owned(),
+                            n => format!("{n} values kept"),
+                        }))
+                        .when(past > 0, |d| {
+                            d.child(Button::new("forget").small().label("Clear").on_click(|_, w, cx| {
+                                confirm(
+                                    "Clear all past values?".into(),
+                                    "They are no longer suggested. Your requests and variables stay.",
+                                    "Clear",
+                                    w,
+                                    cx,
+                                    |_, cx| state(cx).update(cx, |s, cx| s.forget_past(None, cx)),
+                                )
+                            }))
+                        })
+                        .into_any_element(),
+                ))
                 .child(row(
                     "Your files",
                     h_flex()

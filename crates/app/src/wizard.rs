@@ -82,16 +82,12 @@ impl Wizard {
         let new = state(cx).read(cx).collections.len().saturating_sub(self.had);
         card("Start with a request", cx)
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.paste)))
-                    .child(
-                        Button::new("open")
-                            .primary()
-                            .label("Open")
-                            .on_click(cx.listener(|this, _, w, cx| this.open(w, cx))),
-                    ),
+                h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(entry(&self.paste))).child(
+                    Button::new("open")
+                        .primary()
+                        .label("Open")
+                        .on_click(cx.listener(|this, _, w, cx| this.open(w, cx))),
+                ),
             )
             .child(
                 v_flex()

@@ -10,6 +10,7 @@ pub mod http;
 pub mod insights;
 pub mod logs;
 pub mod model;
+pub mod past;
 pub mod postman;
 pub mod runner;
 pub mod script;

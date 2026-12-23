@@ -5,7 +5,6 @@ use crate::ui::*;
 use api_er_core::store::{HistoryEntry, RunEntry, RunLine};
 use api_er_core::{Collection, Environment, Folder, Id, Item, Request, new_id};
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::tooltip::Tooltip;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
@@ -560,7 +559,8 @@ impl Sidebar {
                                         icon(if on { IconName::CircleCheck } else { IconName::Circle })
                                             .text_color(if on { k.good } else { k.muted }),
                                     )
-                                    .tooltip(if on { "In use" } else { "Use this" })
+                                    .accessibility_label(if on { "In use" } else { "Use this" })
+                                    .tip(if on { "In use" } else { "Use this" })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         let id = (!on).then(|| pick.clone());
@@ -768,7 +768,7 @@ impl Sidebar {
                 if let Some(a) = r.average_ms {
                     words += &format!(", {} on average", ms(a));
                 }
-                let folder = r.folder.clone();
+                let (folder, words) = (r.folder.clone(), SharedString::from(words));
                 line(1.)
                     .child(arrow(*open))
                     .child(dot(r.failed == 0))
@@ -780,7 +780,7 @@ impl Sidebar {
                     .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
                     .child(small(format!("{}/{}", r.sent - r.failed.min(r.sent), r.sent)))
                     .child(small(when(&r.at)))
-                    .tooltip(move |w, cx| Tooltip::new(words.clone()).build(w, cx))
+                    .on_hover(move |on, w, cx| crate::float::hover(*on, &words, w, cx))
                     .on_click(turn(r.id.clone()))
                     .context_menu(move |m, _, cx| {
                         let folder = folder.clone();
@@ -898,7 +898,7 @@ impl Render for Sidebar {
                 h_flex()
                     .gap_1()
                     .child(
-                        Input::new(&self.filter)
+                        entry(&self.filter)
                             .small()
                             .cleanable(true)
                             .prefix(icon(IconName::Search).xsmall().text_color(k.muted)),

@@ -240,7 +240,7 @@ impl ResponseView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(Editor::new(&self.body).readonly(true).bordered(false).h(relative(1.))),
+                    .child(area(&self.body).readonly(true).bordered(false).h(relative(1.))),
             )
             .child(
                 h_flex()
@@ -318,7 +318,7 @@ impl ResponseView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(Editor::new(&self.sent).readonly(true).bordered(false).h(relative(1.)))
+                    .child(area(&self.sent).readonly(true).bordered(false).h(relative(1.)))
                     .into_any_element()
             })
             .into_any_element()

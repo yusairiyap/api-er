@@ -9,6 +9,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ask {
     Show,
+    Menu,
     Quit,
 }
 
@@ -28,6 +29,7 @@ pub fn install(window: &mut Window, cx: &mut App, keep: impl Fn(&mut App) + 'sta
             while let Some(ask) = rx.recv().await {
                 let _ = cx.update(|window, cx| match ask {
                     Ask::Show => sys::show(window),
+                    Ask::Menu => cx.defer(open_menu),
                     Ask::Quit => cx.quit(),
                 });
             }
@@ -65,6 +67,166 @@ pub fn wake(home: &Path) -> bool {
     sys::wake(home)
 }
 
+// ---- its menu ----------------------------------------------------------------------
+
+/// The menu of the icon, a small window of its own: the main one is usually hidden then.
+struct TrayMenu {
+    at: Option<usize>,
+    focus: FocusHandle,
+    pick: fn(Ask),
+}
+
+const ITEMS: [(&str, IconName, Ask); 2] =
+    [("Open api-er", IconName::AppWindow, Ask::Show), ("Quit", IconName::X, Ask::Quit)];
+const WIDE: f32 = 11.;
+const ROW: f32 = 2.;
+
+/// The one that is open.
+struct Open(AnyWindowHandle);
+impl Global for Open {}
+
+fn open_menu(cx: &mut App) {
+    if let Some(Open(old)) = cx.try_global::<Open>() {
+        let _ = old.update(cx, |_, window, _| window.remove_window());
+    }
+    let rem = 16. * settings(cx).scale;
+    let size = size(px(WIDE * rem), px((ROW * ITEMS.len() as f32 + 0.5) * rem + 2.));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(Point::default(), size))),
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        // Shown once it is in its place.
+        show: false,
+        focus: false,
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        cx.set_global(Open(window.window_handle()));
+        window.set_rem_size(px(16. * settings(cx).scale));
+        let m = cx.new(|cx| TrayMenu { at: None, focus: cx.focus_handle(), pick: sys::ask });
+        m.read(cx).focus.clone().focus(window, cx);
+        sys::beside_pointer(window);
+        // Gone as soon as the person turns to something else.
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                    let gone = cx.update(|window, _| {
+                        let gone = !sys::in_front(window);
+                        if gone {
+                            window.remove_window();
+                        }
+                        gone
+                    });
+                    if gone.unwrap_or(true) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        m
+    })
+    .detach_and_log_err(cx);
+}
+
+impl TrayMenu {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let n = ITEMS.len();
+        match e.keystroke.key.as_str() {
+            "down" => self.at = Some(self.at.map_or(0, |a| (a + 1) % n)),
+            "up" => self.at = Some(self.at.map_or(n - 1, |a| (a + n - 1) % n)),
+            "escape" => window.remove_window(),
+            "enter" => {
+                if let Some(i) = self.at {
+                    self.pick(i, window)
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn pick(&self, i: usize, window: &mut Window) {
+        window.remove_window();
+        (self.pick)(ITEMS[i].2);
+    }
+}
+
+impl Render for TrayMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let rows = ITEMS.into_iter().enumerate().map(|(i, (name, picture, _))| {
+            h_flex()
+                .id(("tray", i))
+                .h(rems(ROW))
+                .px_2()
+                .gap_2p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(self.at == Some(i), |d| d.bg(k.accent.opacity(0.18)))
+                .hover(|d| d.bg(k.accent.opacity(0.18)))
+                .child(icon(picture).small().text_color(k.muted))
+                .child(name)
+                .on_click(cx.listener(move |this, _, window, _| this.pick(i, window)))
+                .test_support()
+        });
+        let card = v_flex()
+            .size_full()
+            .p_1()
+            // Solid also when the main window is frosted.
+            .bg(k.surface)
+            .border_1()
+            .border_color(k.border)
+            .text_sm()
+            .text_color(k.text)
+            .font_family(crate::theme::UI_FONT)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .children(rows);
+        animate("tray-menu", 150, card, cx, |d, t| d.opacity(0.4 + 0.6 * t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ask, ITEMS, TrayMenu};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use std::sync::Mutex;
+
+    static PICKED: Mutex<Vec<Ask>> = Mutex::new(vec![]);
+
+    #[gpui_kit::test]
+    fn the_menu_of_the_icon_works_by_mouse_and_keys(cx: &mut TestAppContext) {
+        crate::window_tests::open("tray", cx);
+        for keys in [false, true] {
+            let w = cx.open_window(size(px(180.), px(80.)), |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                TrayMenu { at: None, focus, pick: |a| PICKED.lock().unwrap().push(a) }
+            });
+            cx.update_window(w.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find(("tray", 1usize)).bounds().bottom() <= px(80.));
+                if keys {
+                    window.press("down", cx);
+                    window.press("down", cx);
+                    window.press("enter", cx);
+                } else {
+                    window.click(("tray", 0usize), cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.update_window(w.into(), |_, _, _| ()).is_err(), "closed again");
+        }
+        assert_eq!(*PICKED.lock().unwrap(), [ITEMS[0].2, ITEMS[1].2]);
+    }
+}
+
 #[cfg(not(windows))]
 mod sys {
     use super::*;
@@ -73,6 +235,11 @@ mod sys {
     pub fn show(_: &Window) {}
     pub fn hide(_: &Window) {}
     pub fn gone() {}
+    pub fn beside_pointer(_: &Window) {}
+    pub fn in_front(_: &Window) -> bool {
+        false
+    }
+    pub fn ask(_: Ask) {}
     pub fn wake(_: &Path) -> bool {
         false
     }
@@ -87,7 +254,11 @@ mod sys {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
     use std::time::Instant;
     use tokio::sync::mpsc::UnboundedSender;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::*;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -208,7 +379,7 @@ mod sys {
         }
     }
 
-    fn ask(a: Ask) {
+    pub fn ask(a: Ask) {
         if let Some(tx) = ASK.get() {
             let _ = tx.send(a);
         }
@@ -221,7 +392,7 @@ mod sys {
                 ICON => {
                     match l as u32 {
                         WM_LBUTTONUP | NIN_BALLOONUSERCLICK => ask(Ask::Show),
-                        WM_RBUTTONUP => menu(h),
+                        WM_RBUTTONUP => ask(Ask::Menu),
                         _ => {}
                     }
                     return 0;
@@ -237,28 +408,34 @@ mod sys {
         }
     }
 
-    unsafe fn menu(h: HWND) {
-        // SAFETY: plain calls on a menu made and freed here.
+    /// Put the menu's window beside the pointer, inside the screen, and in front.
+    pub fn beside_pointer(window: &Window) {
+        let Some(h) = handle(window) else { return };
+        // SAFETY: plain calls on a live window of this thread, with structures made here.
         unsafe {
-            let m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, 1, w!("Open api-er"));
-            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(m, MF_STRING, 2, w!("Quit"));
-            SetMenuDefaultItem(m, 1, 0);
+            let round = DWMWCP_ROUND;
+            DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &raw const round as _, 4);
             let mut at = POINT { x: 0, y: 0 };
             GetCursorPos(&mut at);
-            // Or the menu stays when one clicks elsewhere.
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut m);
+            // Onto that screen first: its scale may be another, which changes the size.
+            let quiet = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+            SetWindowPos(h, std::ptr::null_mut(), at.x, at.y, 0, 0, quiet);
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r);
+            let (wide, high) = (r.right - r.left, r.bottom - r.top);
+            let left = at.x.min(m.rcWork.right - wide).max(m.rcWork.left);
+            let top = (at.y - high).max(m.rcWork.top);
+            SetWindowPos(h, HWND_TOPMOST, left, top, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
             SetForegroundWindow(h);
-            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-            let picked = TrackPopupMenu(m, flags, at.x, at.y, 0, h, std::ptr::null());
-            PostMessageW(h, WM_NULL, 0, 0);
-            DestroyMenu(m);
-            match picked {
-                1 => ask(Ask::Show),
-                2 => ask(Ask::Quit),
-                _ => {}
-            }
         }
+    }
+
+    /// Whether the person is still at this window.
+    pub fn in_front(window: &Window) -> bool {
+        // SAFETY: takes nothing.
+        handle(window).is_some_and(|h| h == unsafe { GetForegroundWindow() })
     }
 
     /// Looks for a hidden window with the same data. `l` points to the mark and the answer.

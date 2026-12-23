@@ -372,6 +372,10 @@ impl RequestView {
         self.many.as_ref().map(|m| m.read(cx)).filter(|m| m.running)
     }
 
+    fn note_past(&self, cx: &mut App) {
+        state(cx).update(cx, |s, cx| s.note_past(&self.req.id, [&self.req], cx))
+    }
+
     fn job(&self, cx: &App) -> Job {
         let st = state(cx);
         let s = st.read(cx);
@@ -392,6 +396,7 @@ impl RequestView {
         }
         self.many = None;
         self.pull(cx);
+        self.note_past(cx);
         let job = self.job(cx);
         self.progress = job.progress.clone();
         let (before, req) = (job.scope.clone(), self.req.clone());
@@ -451,6 +456,7 @@ impl RequestView {
             m.update(cx, |m, cx| m.set_times(n, window, cx));
         }
         self.pull(cx);
+        self.note_past(cx);
         let j = self.job(cx);
         let plan = Plan { items: vec![(j.request, j.inherited)], scope: j.scope, defaults: j.defaults };
         m.update(cx, |m, cx| m.start(plan, cx));
@@ -645,7 +651,7 @@ impl RequestView {
                             .flex_1()
                             .min_w_0()
                             .font_family(CODE_FONT)
-                            .child(suggest::field(&self.url, Input::new(&self.url).appearance(false), cx)),
+                            .child(suggest::field(&self.url, entry(&self.url).appearance(false), cx)),
                     ),
             )
             .child(
@@ -656,7 +662,7 @@ impl RequestView {
                     .rounded(px(10.))
                     .icon(icon(if busy { IconName::Square } else { IconName::Send }))
                     .label(if busy { "Stop" } else { "Send" })
-                    .tooltip("Ctrl+Enter")
+                    .tip("Ctrl+Enter")
                     .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
             )
             .child(
@@ -667,7 +673,8 @@ impl RequestView {
                     .rounded(px(10.))
                     .icon(icon(IconName::Repeat))
                     .disabled(busy)
-                    .tooltip("Send many times")
+                    .accessibility_label("Send many times")
+                    .tip("Send many times")
                     .dropdown_menu(move |mut m, _, _| {
                         let item = |label: String, n: Option<usize>| {
                             let this = this.clone();
@@ -887,7 +894,7 @@ impl RequestView {
                 h_flex()
                     .gap_2()
                     .max_w(rems(36.))
-                    .child(suggest::field(&self.file, Input::new(&self.file), cx))
+                    .child(suggest::field(&self.file, entry(&self.file), cx))
                     .child(Button::new("choose").label("Choose file").on_click(cx.listener(
                         |this, _, w, cx| {
                             let f = this.file.clone();
@@ -975,7 +982,7 @@ impl RequestView {
                         .small()
                         .icon(icon(IconName::Folder))
                         .label(name)
-                        .tooltip("Open to see or edit its script")
+                        .tip("Open to see or edit its script")
                         .on_click(move |_, _, cx| {
                             let id = id.clone();
                             state(cx).update(cx, |s, cx| s.go(Go::Folder(id), cx))
@@ -1038,12 +1045,12 @@ impl RequestView {
                 .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
                 .child(div().flex_1().font_family(CODE_FONT).child(suggest::field(
                     &s.send,
-                    Input::new(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
+                    entry(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
                     cx,
                 )))
                 .child(div().w(relative(0.36)).font_family(CODE_FONT).child(suggest::field(
                     &s.expect,
-                    Input::new(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
+                    entry(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
                     cx,
                 )))
                 .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
@@ -1111,7 +1118,7 @@ impl RequestView {
                         h_flex()
                             .gap_2()
                             .child("Reply ends after")
-                            .child(div().w(rems(5.)).child(Input::new(&self.quiet).small()))
+                            .child(div().w(rems(5.)).child(entry(&self.quiet).small()))
                             .child("ms of silence"),
                     ),
             )
@@ -1150,7 +1157,7 @@ impl RequestView {
         let timeout = h_flex()
             .gap_2()
             .text_sm()
-            .child(div().w(rems(6.)).child(Input::new(&self.timeout).small()))
+            .child(div().w(rems(6.)).child(entry(&self.timeout).small()))
             .child("ms")
             .into_any_element();
         let base = v_flex().id("options").size_full().overflow_y_scroll().gap_3();
@@ -1251,7 +1258,7 @@ impl RequestView {
                     .small()
                     .icon(icon(IconName::Save))
                     .label("Save")
-                    .tooltip("Ctrl+S")
+                    .tip("Ctrl+S")
                     .disabled(saved && !self.dirty)
                     .on_click(cx.listener(|this, _, w, cx| this.save(w, cx))),
             )
@@ -1287,7 +1294,7 @@ impl Render for RequestView {
             Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
             Section::Body => self.body_section(cx),
             Section::Scripts => self.scripts_section(cx),
-            Section::Docs => Editor::new(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Docs => area(&self.docs).h(relative(1.)).into_any_element(),
             Section::Options => self.options_section(cx),
             Section::Steps => self.steps_section(cx),
             Section::Logs => match &self.logs {

@@ -158,6 +158,7 @@ impl KvTable {
     fn row(&self, i: Kv, window: &mut Window, cx: &mut Context<Self>) -> Row {
         let key = suggest::line(&i.key, "Name", &self.owner, window, cx);
         let value = suggest::line(&i.value, "Value", &self.owner, window, cx);
+        suggest::remembers(&value, &key, cx);
         if i.secret {
             value.update(cx, |v, cx| v.set_masked(true, window, cx));
         }
@@ -183,7 +184,10 @@ impl KvTable {
         let (before, last) = (self.rows.len(), self.rows.len().saturating_sub(1));
         let mut ix = 0;
         self.rows.retain(|r| {
-            let typing = [&r.key, &r.value].iter().any(|e| e.focus_handle(cx).is_focused(window));
+            let typing = [&r.key, &r.value].iter().any(|e| {
+                let h = e.focus_handle(cx);
+                h.is_focused(window) || crate::float::holds(&h, cx)
+            });
             ix += 1;
             ix > last || typing || !blank(r, cx)
         });
@@ -499,7 +503,7 @@ impl Render for KvTable {
                             .w(relative(names))
                             .flex_none()
                             .font_family(CODE_FONT)
-                            .child(suggest::field(&r.key, Input::new(&r.key).small().appearance(false), cx))
+                            .child(suggest::field(&r.key, entry(&r.key).small().appearance(false), cx))
                             .child(handle),
                     )
                     .child(
@@ -508,11 +512,7 @@ impl Render for KvTable {
                             .flex_1()
                             .min_w_0()
                             .font_family(CODE_FONT)
-                            .child(suggest::field(
-                                &r.value,
-                                Input::new(&r.value).small().appearance(false),
-                                cx,
-                            ))
+                            .child(suggest::field(&r.value, entry(&r.value).small().appearance(false), cx))
                             // Over the end of the value, so it takes no room until it is needed.
                             .when(!spare && !self.bare, |d| {
                                 d.child(
