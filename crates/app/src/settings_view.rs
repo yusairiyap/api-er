@@ -431,7 +431,7 @@ impl Render for SettingsView {
                         .p_6()
                         .gap_5()
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(name))
-                        .child(page),
+                        .child(reveal(("page", self.group as usize), page, cx)),
                 ),
         )
     }

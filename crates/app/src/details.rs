@@ -199,7 +199,11 @@ impl Render for FolderView {
                 Section::Scripts => "Runs for every request inside.",
                 Section::Docs => "Notes for whoever opens this next.",
             }))
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_h_0().child(reveal(
+                ("part", self.section as usize),
+                div().size_full().child(content),
+                cx,
+            )))
     }
 }
 
@@ -378,6 +382,7 @@ impl VarsPane {
 impl Render for VarsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
+        let used = self.env.as_ref().map_or(0, |v| v.entity_id().as_u64());
         let env = match &self.env {
             Some(v) => v.clone().into_any_element(),
             None => empty(IconName::Layers, "Pick an environment at the top right", cx).into_any_element(),
@@ -398,7 +403,7 @@ impl Render for VarsPane {
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("vars-split")
-                        .child(half().child(div().size_full().pb_2().child(env)))
+                        .child(half().child(reveal(("env", used), div().size_full().pb_2().child(env), cx)))
                         .child(half().child(div().size_full().pt_3().child(self.globals.clone()))),
                 ),
             )

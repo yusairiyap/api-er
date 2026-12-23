@@ -381,6 +381,7 @@ fn list(e: &Entity<InputState>, cx: &App) -> impl IntoElement + use<> {
                     .child(note),
             )
         });
+    let card = pop(("list", e.entity_id()), card, cx);
     deferred(
         anchored().position(point(x, area.bottom() + px(12.))).snap_to_window_with_margin(px(8.)).child(card),
     )

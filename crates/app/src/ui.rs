@@ -59,7 +59,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
     h_flex().flex_none().p_0p5().gap_0p5().rounded(px(9.)).bg(k.raised).children(
         options.into_iter().enumerate().map(move |(i, (v, label))| {
             let (on, active) = (on.clone(), v == current);
-            div()
+            let el = div()
                 .id((id, i))
                 .px_2p5()
                 .py_1()
@@ -74,7 +74,12 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                     }
                 })
                 .child(label)
-                .on_click(move |_, w, cx| on(v.clone(), w, cx))
+                .on_click(move |_, w, cx| on(v.clone(), w, cx));
+            if !active {
+                return el.into_any_element();
+            }
+            let key = SharedString::from(format!("on-{id}-{i}"));
+            animate(key, 200, el, cx, move |d, t| d.bg(k.surface.opacity(t)))
         }),
     )
 }
@@ -122,17 +127,43 @@ pub fn empty(i: IconName, line: impl Into<SharedString>, cx: &App) -> Div {
         .child(div().text_sm().text_center().px_4().child(line.into()))
 }
 
-/// Content that eases in when `key` changes.
-pub fn reveal(key: impl Into<ElementId>, el: Div, cx: &App) -> AnyElement {
-    if !crate::state::state(cx).read(cx).settings.animations {
+/// Plays once when `key` is first drawn: `f` gets the element and 0 to 1, easing out. Without
+/// animations it is the plain element, so `f` at 1 must change nothing.
+pub fn animate<E: IntoElement + 'static>(
+    key: impl Into<ElementId>,
+    millis: u64,
+    el: E,
+    cx: &App,
+    f: impl Fn(E, f32) -> E + 'static,
+) -> AnyElement {
+    if !crate::state::settings(cx).animations {
         return el.into_any_element();
     }
-    el.with_animation(
-        key,
-        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-        |d, t| d.opacity(0.25 + 0.75 * t).mt(px(6. * (1. - t))),
-    )
-    .into_any_element()
+    let a = Animation::new(Duration::from_millis(millis)).with_easing(ease_out_quint());
+    el.with_animation(key, a, f).into_any_element()
+}
+
+/// Content that rises into place when `key` changes.
+pub fn reveal(key: impl Into<ElementId>, el: Div, cx: &App) -> AnyElement {
+    slide(key, 0., 12., el, cx)
+}
+
+/// Fades in while moving from `x`, `y` pixels away. The layout around it stays still.
+pub fn slide(key: impl Into<ElementId>, x: f32, y: f32, el: Div, cx: &App) -> AnyElement {
+    animate(key, 260, el.relative(), cx, move |d, t| {
+        d.opacity(t).left(px(x * (1. - t))).top(px(y * (1. - t)))
+    })
+}
+
+/// A card that opens over the rest, such as a list of suggestions.
+pub fn pop<E: IntoElement + Styled + 'static>(key: impl Into<ElementId>, el: E, cx: &App) -> AnyElement {
+    animate(key, 150, el, cx, |d, t| d.opacity(t).mt(px(-6. * (1. - t))))
+}
+
+/// The `i`th of several that follow each other, out of the time of all.
+pub fn stagger(t: f32, i: usize) -> f32 {
+    let late = 0.06 * i.min(8) as f32;
+    ((t - late) / (1. - late)).clamp(0., 1.)
 }
 
 /// A single-line field. Text that does not fit shows its end, where the differences are.

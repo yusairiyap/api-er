@@ -272,6 +272,10 @@ fn syntax(k: &Skin) -> Option<gpui_kit::component::highlighter::SyntaxColors> {
 
 /// Project a skin onto the component library.
 fn install(k: Skin, s: &Settings, cx: &mut App) {
+    // Dialogs, menus and messages move by themselves, unless told otherwise.
+    use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
+    let motion = if s.animations { ReduceMotionPreference::System } else { ReduceMotionPreference::Reduce };
+    set_reduce_motion_preference(motion, cx);
     let mode = if k.dark { ThemeMode::Dark } else { ThemeMode::Light };
     if Theme::global(cx).mode != mode {
         Theme::change(mode, None, cx);

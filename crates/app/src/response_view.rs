@@ -157,19 +157,20 @@ impl ResponseView {
             .px_4()
             .py_2()
             .flex_wrap()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(mood(x.id.clone(), m, 1.8, cx))
-                    .child(div().font_weight(FontWeight::BOLD).text_color(color).child(label)),
-            )
+            .child(h_flex().gap_2().child(mood(x.id.clone(), m, 1.8, cx)).child(slide(
+                SharedString::from(format!("status-{}", x.id)),
+                -14.,
+                0.,
+                div().font_weight(FontWeight::BOLD).text_color(color).child(label),
+                cx,
+            )))
             .when(self.example, |d| d.child(fact(IconName::BookOpen, "Example".into())))
             .when(!self.example, |d| d.child(fact(IconName::Timer, ms(x.timing.total_ms))))
             .child(fact(IconName::ArrowDownToLine, bytes(x.bytes())))
             .child(div().flex_1())
             .child(h_flex().gap_3().children(tabs.into_iter().map(|(t, label, n)| {
                 let on = t == self.tab;
-                h_flex()
+                let el = h_flex()
                     .id(label)
                     .gap_1()
                     .text_sm()
@@ -188,7 +189,12 @@ impl ResponseView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = t;
                         cx.notify();
-                    }))
+                    }));
+                if !on {
+                    return el.into_any_element();
+                }
+                let key = SharedString::from(format!("on-{label}"));
+                animate(key, 200, el, cx, |d, t| d.opacity(0.4 + 0.6 * t))
             })))
     }
 
@@ -308,9 +314,10 @@ impl ResponseView {
             .px_4()
             .pb_4()
             .gap_1()
-            .children(x.tests.iter().map(|t| {
+            .children(x.tests.iter().enumerate().map(|(ix, t)| {
                 let (i, c) = if t.passed { (IconName::Check, k.good) } else { (IconName::X, k.bad) };
-                h_flex()
+                let line = h_flex()
+                    .relative()
                     .items_start()
                     .gap_2()
                     .p_2()
@@ -326,7 +333,12 @@ impl ResponseView {
                                 .text_color(k.muted)
                                 .child(t.message.clone()),
                         )
-                    }))
+                    }));
+                let key = SharedString::from(format!("test-{}-{ix}", x.id));
+                animate(key, 290, line, cx, move |d, t| {
+                    let t = stagger(t, ix);
+                    d.opacity(t).left(px(-12. * (1. - t)))
+                })
             }))
             .children(x.console.iter().map(|l| {
                 let c = match l.level.as_str() {
@@ -418,24 +430,18 @@ fn waterfall(x: &Exchange, cx: &App) -> Div {
     v_flex()
         .w_full()
         .gap_2()
-        .children(phases.into_iter().map(|(name, v, c)| {
-            let start = (at / total).min(1.0) as f32;
+        .children(phases.into_iter().enumerate().map(|(i, (name, v, c))| {
+            let start = ((at / total).min(1.0) as f32).min(0.995);
+            let wide = ((v / total) as f32).clamp(0.004, 1.0 - start);
+            let bar = div().absolute().h_full().left(relative(start)).w(relative(wide)).rounded(px(4.)).bg(c);
+            let key = SharedString::from(format!("phase-{}-{i}", x.id));
+            let bar = animate(key, 290, bar, cx, move |d, t| d.w(relative(wide * stagger(t, i))));
             at += v;
             h_flex()
                 .gap_3()
                 .text_sm()
                 .child(div().w(rems(8.)).flex_none().truncate().text_color(k.muted).child(name))
-                .child(
-                    div().flex_1().h(rems(0.7)).relative().rounded(px(4.)).bg(k.raised).child(
-                        div()
-                            .absolute()
-                            .h_full()
-                            .left(relative(start.min(0.995)))
-                            .w(relative(((v / total) as f32).clamp(0.004, 1.0 - start.min(0.995))))
-                            .rounded(px(4.))
-                            .bg(c),
-                    ),
-                )
+                .child(div().flex_1().h(rems(0.7)).relative().rounded(px(4.)).bg(k.raised).child(bar))
                 .child(div().w(rems(5.)).flex_none().text_right().child(ms(v)))
         }))
         .when_some(x.response.as_ref().filter(|r| !r.remote.is_empty()), |d, r| {
@@ -561,6 +567,8 @@ impl Render for ResponseView {
         };
         let key = SharedString::from(format!("{}-{:?}", x.id, self.tab));
         v_flex()
+            .id("answer")
+            .test_support()
             .size_full()
             .child(self.strip(&x, cx))
             .child(div().flex_1().min_h_0().child(reveal(key, v_flex().size_full().child(content), cx)))

@@ -636,7 +636,11 @@ impl Render for LogsView {
             })
             .when_some(detail, |d, l| {
                 let text = l.text.clone();
-                d.child(
+                let key = SharedString::from(format!("line-{:p}", Rc::as_ptr(&l)));
+                d.child(slide(
+                    key,
+                    0.,
+                    14.,
                     h_flex()
                         .items_start()
                         .gap_2()
@@ -663,7 +667,8 @@ impl Render for LogsView {
                             tool("copy-line", IconName::Copy, "Copy line")
                                 .on_click(move |_, w, cx| copy(text.clone(), "Line", w, cx)),
                         ),
-                )
+                    cx,
+                ))
             })
             .into_any_element()
     }

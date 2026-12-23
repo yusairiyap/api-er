@@ -143,20 +143,17 @@ impl Render for Console {
                 }
                 Some(x) => {
                     let x = x.clone();
-                    div()
-                        .relative()
-                        .size_full()
-                        .child(self.log.view().bordered(false))
-                        .child(
-                            div().absolute().top_1().right_3().child(
-                                Button::new("copy-log")
-                                    .small()
-                                    .icon(icon(IconName::Copy))
-                                    .label("Copy")
-                                    .on_click(move |_, w, cx| copy(Self::text(&x, cx), "Full log", w, cx)),
-                            ),
-                        )
-                        .into_any_element()
+                    let key = SharedString::from(format!("log-{}", x.id));
+                    let el = div().size_full().child(self.log.view().bordered(false)).child(
+                        div().absolute().top_1().right_3().child(
+                            Button::new("copy-log")
+                                .small()
+                                .icon(icon(IconName::Copy))
+                                .label("Copy")
+                                .on_click(move |_, w, cx| copy(Self::text(&x, cx), "Full log", w, cx)),
+                        ),
+                    );
+                    reveal(key, el, cx)
                 }
             };
             h_resizable("console")

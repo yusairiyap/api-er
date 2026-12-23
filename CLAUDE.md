@@ -67,7 +67,7 @@ cargo fmt --all
 - A drag hint must show the space the drop will really take: `landing()` in shell.rs mirrors `place()`.
 - Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
 - Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.
-- Motion answers something the person did, is under 300 ms, and respects `settings.animations`.
+- Motion answers something the person did, is under 300 ms, and respects `settings.animations`. Use `animate`, `reveal`, `slide` or `pop` from ui.rs. Never on rows of a list that scrolls or on incoming log lines.
 - Simple mode only hides. A tool toggle never removes data, and anything a request already uses stays visible.
 - Files on disk must keep loading: new fields get `#[serde(default)]`, renamed ones an alias.
 - New icon: use `IconName::X`. If the `icons_are_embedded` test complains, add it to `icon_assets!` in `main.rs`.

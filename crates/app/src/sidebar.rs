@@ -19,6 +19,10 @@ pub struct Sidebar {
     filter: Entity<InputState>,
     /// The request open in the focused tab.
     pub current: Option<Id>,
+    /// What was open when last drawn, to notice a folder being opened.
+    open: Option<std::collections::HashSet<Id>>,
+    /// The rows that brought, and when.
+    fresh: Option<(std::ops::Range<usize>, std::time::Instant)>,
     _subs: [Subscription; 2],
 }
 
@@ -293,14 +297,14 @@ impl Sidebar {
                 }
             }),
         ];
-        Self { side: Side::Collections, filter, current: None, _subs }
+        Self { side: Side::Collections, filter, current: None, open: None, fresh: None, _subs }
     }
 
     fn find(&self, cx: &App) -> String {
         self.filter.read(cx).value().trim().to_lowercase()
     }
 
-    fn tree(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let st = state(cx);
         let s = st.read(cx);
         if s.collections.is_empty() {
@@ -346,6 +350,16 @@ impl Sidebar {
         }
         if rows.is_empty() {
             return empty(IconName::Search, "Nothing found", cx).into_any_element();
+        }
+        // What a folder that was just opened holds slides in, once.
+        let expanded = &state(cx).read(cx).expanded;
+        if self.open.as_ref() != Some(expanded) {
+            let old = self.open.replace(expanded.clone());
+            let new = old.and_then(|old| rows.iter().position(|r| r.open && !old.contains(&r.id)));
+            self.fresh = new.map(|at| {
+                let inside = rows[at + 1..].iter().take_while(|r| r.depth > rows[at].depth).count();
+                (at + 1..at + 1 + inside, std::time::Instant::now())
+            });
         }
         let rows = Rc::new(rows);
         uniform_list(
@@ -479,7 +493,17 @@ impl Sidebar {
                     state(cx).update(cx, |s, cx| s.move_item(&id, &target, cx))
                 })
         };
-        body.context_menu(move |m, _, cx| row_menu(m, &menu_row, cx)).into_any_element()
+        let body = body.context_menu(move |m, _, cx| row_menu(m, &menu_row, cx));
+        match &self.fresh {
+            Some((new, at)) if new.contains(&ix) && at.elapsed() < Duration::from_millis(320) => {
+                let i = ix - new.start;
+                animate(("opened", ix), 260, div().relative().w_full().child(body), cx, move |d, t| {
+                    let t = stagger(t, i);
+                    d.opacity(t).left(px(-10. * (1. - t)))
+                })
+            }
+            _ => body.into_any_element(),
+        }
     }
 
     fn environments(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -766,6 +790,10 @@ impl Render for Sidebar {
                         )
                     }),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().child(reveal(
+                ("side", side as usize),
+                div().size_full().child(body),
+                cx,
+            )))
     }
 }

@@ -909,8 +909,16 @@ impl Shell {
                 .child(icon(i).size(rems(1.15)).text_color(if on { k.accent } else { k.muted }))
                 .child(id)
         };
+        let lit = |id: &'static str, on: bool, el: Stateful<Div>, cx: &App| {
+            if !on {
+                return el.into_any_element();
+            }
+            let key = SharedString::from(format!("lit-{id}"));
+            animate(key, 220, el, cx, move |d, t| d.bg(k.accent.opacity(0.16 * t)))
+        };
         let pick = |id: &'static str, i: IconName, to: Side| {
-            button(id, i, s.sidebar_open && side == to).on_click(cx.listener(move |this, _, _, cx| {
+            let on = s.sidebar_open && side == to;
+            let el = button(id, i, on).on_click(cx.listener(move |this, _, _, cx| {
                 let open = settings(cx).sidebar_open;
                 let same = this.sidebar.read(cx).side == to;
                 this.sidebar.update(cx, |s, cx| {
@@ -919,10 +927,13 @@ impl Shell {
                 });
                 edit(cx, |s| s.sidebar_open = !(open && same));
                 cx.notify();
-            }))
+            }));
+            lit(id, on, el, cx)
         };
         let go = |id: &'static str, i: IconName, on: bool, g: Go| {
-            button(id, i, on).on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(g.clone(), cx)))
+            let el =
+                button(id, i, on).on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(g.clone(), cx)));
+            lit(id, on, el, cx)
         };
         let here = self.active();
         v_flex()
@@ -1012,7 +1023,7 @@ impl Shell {
                     .group_hover(group.clone(), |d| d.visible())
                     .child(close),
             );
-        h_flex()
+        let el = h_flex()
             .id(("tab", id))
             .group(group)
             .flex_none()
@@ -1101,8 +1112,11 @@ impl Shell {
                             .collect();
                         this.close_many(ids, w, cx)
                     }))
-            })
-            .into_any_element()
+            });
+        // A new tab makes room for itself.
+        animate(("tab-in", id), 240, div().flex_none().overflow_hidden().child(el), cx, |d, t| {
+            d.opacity(t).max_w(rems(15. * t))
+        })
     }
 
     fn strip(&self, pane: &Pane, pinned: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1470,21 +1484,25 @@ impl Render for Shell {
                     .child(div().relative().size_full().child(body).children(self.drop_tint(None, cx))),
             )
             .when_some(self.console.clone(), |d, c| {
-                d.child(
-                    resizable_panel()
-                        .size(px(260.))
-                        .size_range(px(120.)..px(900.))
-                        .child(div().size_full().p(px(GUTTER)).child(c)),
-                )
+                d.child(resizable_panel().size(px(260.)).size_range(px(120.)..px(900.)).child(slide(
+                    "console-in",
+                    0.,
+                    28.,
+                    div().size_full().p(px(GUTTER)).child(c),
+                    cx,
+                )))
             });
         let main = h_resizable("main")
             .when(s.sidebar_open, |d| {
-                d.child(
-                    resizable_panel()
-                        .size(px(280. * s.scale))
-                        .size_range(px(180.)..px(640.))
-                        .child(div().size_full().p(px(GUTTER)).child(self.sidebar.clone())),
-                )
+                d.child(resizable_panel().size(px(280. * s.scale)).size_range(px(180.)..px(640.)).child(
+                    slide(
+                        "sidebar-in",
+                        -28.,
+                        0.,
+                        div().size_full().p(px(GUTTER)).child(self.sidebar.clone()),
+                        cx,
+                    ),
+                ))
             })
             .child(resizable_panel().child(work))
             .when_some(vars, |d, v| {
@@ -1493,7 +1511,7 @@ impl Render for Shell {
                         // Wide enough to read values, without squeezing the request in a small window.
                         .size(px(440. * s.scale).min(window.viewport_size().width * 0.32))
                         .size_range(px(240.)..px(760.))
-                        .child(div().size_full().p(px(GUTTER)).child(v)),
+                        .child(slide("vars-in", 28., 0., div().size_full().p(px(GUTTER)).child(v), cx)),
                 )
             });
         base.key_context("Shell")
@@ -1562,17 +1580,17 @@ impl Render for Shell {
             .child(self.status_bar(cx))
             .relative()
             .when_some(self.jump.as_ref().map(|j| j.0.clone()), |d, j| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .justify_center()
-                        .items_start()
-                        .pt(rems(5.))
-                        .bg(black().opacity(if k.dark { 0.35 } else { 0.18 }))
-                        .child(j),
-                )
+                let shade = if k.dark { 0.35 } else { 0.18 };
+                let back = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(rems(5.))
+                    .bg(black().opacity(shade))
+                    .child(slide("jump-in", 0., -16., div().child(j), cx));
+                d.child(animate("shade", 180, back, cx, move |d, t| d.bg(black().opacity(shade * t))))
             })
             .into_any_element()
     }

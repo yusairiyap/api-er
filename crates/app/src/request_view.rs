@@ -11,6 +11,7 @@ use crate::ui::*;
 use api_er_core::send::{Job, send};
 use api_er_core::vars::{sync_params_from_url, url_with_params};
 use api_er_core::*;
+use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_resizable, resizable_panel, v_resizable};
 
@@ -83,6 +84,8 @@ pub struct RequestView {
     response: Entity<ResponseView>,
     sending: Option<tokio::task::AbortHandle>,
     pub mood: (SharedString, Mood),
+    /// When the request on its way was sent.
+    since: std::time::Instant,
     _subs: Vec<Subscription>,
 }
 
@@ -222,6 +225,7 @@ impl RequestView {
             response,
             sending: None,
             mood: ("idle".into(), Mood::Idle),
+            since: std::time::Instant::now(),
             _subs: subs,
             req,
         };
@@ -355,6 +359,7 @@ impl RequestView {
         let task = RT.spawn(send(job));
         self.sending = Some(task.abort_handle());
         self.mood = (new_id().into(), Mood::Busy);
+        self.since = std::time::Instant::now();
         cx.emit(DraftChanged);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -592,13 +597,55 @@ impl RequestView {
         })
     }
 
+    /// Over the last answer while the next one is on its way.
+    fn waiting(&self, cx: &App) -> Vec<AnyElement> {
+        let k = skin(cx);
+        let (id, m) = self.mood.clone();
+        let moves = settings(cx).animations;
+        let card = v_flex()
+            .items_center()
+            .min_w(rems(9.))
+            .px_6()
+            .pt_2()
+            .pb_4()
+            .rounded(px(14.))
+            .bg(k.surface)
+            .child(mood(id, m, 5., cx))
+            .child(div().text_sm().text_color(k.muted).child(if moves {
+                format!("{:.1} s", self.since.elapsed().as_secs_f32())
+            } else {
+                "Waiting for the answer".into()
+            }));
+        // Not in the first moments: a quick answer would only make it flash. The dash draws the frames.
+        let card = div()
+            .id("waiting")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card);
+        let since = self.since.elapsed().as_secs_f32();
+        let seen = if moves { ((since - 0.12) / 0.2).clamp(0., 1.) } else { 1. };
+        let mut out = vec![card.opacity(seen).into_any_element()];
+        if moves {
+            let run = Animation::new(Duration::from_millis(1100)).repeat().with_easing(ease_in_out);
+            let bar = div().absolute().h_full().w(relative(0.35)).rounded_full().bg(k.accent);
+            let bar = bar.with_animation("run", run, |d, t| d.left(relative(-0.35 + 1.35 * t)));
+            let line = div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(bar);
+            out.push(line.into_any_element());
+        }
+        out
+    }
+
     fn section_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
         let cur = self.section;
         h_flex().id("sections").gap_4().px_1().overflow_x_scroll().children(
             self.sections(cx).into_iter().map(|(s, label, n)| {
                 let active = s == cur;
-                h_flex()
+                let el = h_flex()
                     .id(label)
                     .flex_none()
                     .gap_1()
@@ -629,7 +676,12 @@ impl RequestView {
                             this.ensure_logs(w, cx);
                         }
                         cx.notify();
-                    }))
+                    }));
+                if !active {
+                    return el.into_any_element();
+                }
+                let key = SharedString::from(format!("on-{label}"));
+                animate(key, 220, el, cx, move |d, t| d.border_color(k.accent.opacity(t)))
             }),
         )
     }
@@ -1095,7 +1147,7 @@ pub fn scroll(id: &'static str, v: impl IntoElement) -> Stateful<Div> {
 }
 
 impl Render for RequestView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.sections(cx).iter().any(|s| s.0 == self.section) {
             self.section = self.sections(cx)[0].0;
         }
@@ -1129,15 +1181,18 @@ impl Render for RequestView {
                 v_flex().size_full().child(content),
                 cx,
             )));
-        let (id, m) = self.mood.clone();
-        let bottom = if m == Mood::Busy {
-            v_flex().size_full().items_center().justify_center().child(mood(id, m, 6., cx)).into_any_element()
-        } else {
-            self.response.clone().into_any_element()
-        };
+        let busy = self.mood.1 == Mood::Busy;
+        // The last answer stays readable until the next one is there.
+        let fade = Transition::new(Duration::from_millis(if settings(cx).animations { 180 } else { 0 }));
+        let there = transition("there", if busy { 0.35 } else { 1. }, fade, window, cx);
+        let bottom = div()
+            .relative()
+            .size_full()
+            .child(div().size_full().opacity(there).child(self.response.clone()))
+            .when(busy, |d| d.children(self.waiting(cx)));
         let side = settings(cx).side_by_side;
         // Nothing sent yet, nothing to show: the request gets all the room.
-        if m != Mood::Busy && self.response.read(cx).is_empty() {
+        if !busy && self.response.read(cx).is_empty() {
             return div().size_full().child(top);
         }
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));
@@ -1149,5 +1204,59 @@ impl Render for RequestView {
                     .child(div().size_full().bg(skin(cx).well).child(bottom)),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mood, RequestView};
+    use crate::state::state;
+    use api_er_core::{Exchange, Request};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    #[gpui_kit::test]
+    fn waits_and_then_shows_the_answer(cx: &mut TestAppContext) {
+        crate::window_tests::open("answer", cx);
+        cx.update(|cx| state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.animations = true)));
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+            let v = cx.new(|cx| RequestView::new(Request::default(), false, window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let mut waits = |mood: Mood, x: Option<Rc<Exchange>>| {
+            view.update(cx, |v, cx| {
+                v.mood = (format!("{mood:?}").into(), mood);
+                if let Some(x) = x {
+                    v.response.update(cx, |r, cx| r.show(x, cx));
+                }
+                cx.notify();
+            });
+            for _ in 0..30 {
+                cx.run_until_parked();
+                cx.update_window(w.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+                cx.executor().advance_clock(Duration::from_millis(20));
+            }
+            cx.update_window(w.into(), |_, window, _| {
+                (window.try_find("waiting").is_some(), window.try_find("answer").is_some())
+            })
+            .unwrap()
+        };
+        assert_eq!(waits(Mood::Idle, None), (false, false));
+        assert_eq!(waits(Mood::Busy, None), (true, false));
+        let x: Exchange = serde_json::from_value(serde_json::json!({
+            "id": "x", "request_id": "r", "name": "", "protocol": "http", "at": chrono::Local::now(),
+            "sent": api_er_core::Sent::default(), "timing": api_er_core::Timing::default(), "error": null,
+            "response": api_er_core::Response { status: 200, body: b"{}".to_vec(), ..Default::default() },
+        }))
+        .unwrap();
+        assert_eq!(waits(Mood::Happy, Some(Rc::new(x))), (false, true));
+        // Sent again: the last answer stays until the next one.
+        assert_eq!(waits(Mood::Busy, None), (true, true));
     }
 }

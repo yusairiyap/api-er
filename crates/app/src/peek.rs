@@ -229,5 +229,7 @@ fn card(n: &Now, cx: &App) -> impl IntoElement + use<> {
                 .child(value),
         );
     let below = n.at.bottom_left() + point(px(0.), px(6.));
+    let key = SharedString::from(format!("peek-{:?}-{}", n.field, n.what.range.start));
+    let card = pop(key, card, cx);
     deferred(anchored().position(below).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1)
 }

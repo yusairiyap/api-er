@@ -244,6 +244,46 @@ fn long_text_shows_its_end(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn everything_settles_where_it_would_without_animations(cx: &mut TestAppContext) {
+    let w = open("motion", cx);
+    let frames = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx)
+        })
+        .unwrap();
+        for _ in 0..30 {
+            cx.run_until_parked();
+            cx.update_window(w, |_, window, cx| window.render_frame(cx)).unwrap();
+            cx.executor().advance_clock(Duration::from_millis(20));
+        }
+        cx.update_window(w, |_, window, _| {
+            let of = |l: &str| window.find_all_by_label(l).iter().map(|e| e.bounds()).collect::<Vec<_>>();
+            [of("Value"), of("Name"), of("Remove")].concat()
+        })
+        .unwrap()
+    };
+    let still = frames(cx, &|_, _| {});
+    let on = |yes: bool| {
+        move |_: &mut Window, cx: &mut App| {
+            state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.animations = yes))
+        }
+    };
+    let again = |cx: &mut TestAppContext| {
+        frames(cx, &|w, cx| w.press("ctrl-e", cx));
+        frames(cx, &|w, cx| w.press("ctrl-e", cx))
+    };
+    assert_eq!(frames(cx, &on(true)), still);
+    frames(cx, &on(false));
+    // Reopening shares the width out anew, so compare like with like.
+    again(cx);
+    let reopened = again(cx);
+    frames(cx, &on(true));
+    // Away and back: the pane slides in and ends in the same place.
+    assert_eq!(again(cx), reopened);
+}
+
+#[gpui_kit::test]
 fn a_name_opens_its_tab(cx: &mut TestAppContext) {
     let w = open("names", cx);
     for (ix, hint) in [(0, "Write {{name}}"), (1, "Available everywhere")] {
