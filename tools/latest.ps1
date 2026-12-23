@@ -38,7 +38,8 @@ if (-not $Branch) {
     foreach ($b in git for-each-ref --sort=-committerdate --format='%(refname:lstrip=3)' refs/remotes/origin) {
         if ($b -in 'HEAD', 'main') { continue }
         # Open means: merging it would still change main. Holds for squash merges too.
-        $merged = git merge-tree --write-tree origin/main "origin/$b" | Select-Object -First 1
+        # All of its output, then the first line: `Select-Object -First` stops git early, which looks like a failure.
+        $merged = @(git merge-tree --write-tree origin/main "origin/$b")[0]
         if ($LASTEXITCODE -or $merged -ne $main) { $Branch = $b; break }
     }
 }
