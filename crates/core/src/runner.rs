@@ -1,7 +1,7 @@
 //! Runs many requests: once through in order (functional) or under load
 //! (performance). Progress goes out through a callback so the UI can draw live.
 
-use crate::send::{Job, send};
+use crate::send::{Job, Progress, send};
 use crate::vars::{Scope, VarMap};
 use crate::{Exchange, Inherited, Request};
 use anyhow::{Context as _, Result};
@@ -78,12 +78,18 @@ pub fn read_data(name: &str, bytes: &[u8]) -> Result<Vec<VarMap>> {
     Ok(out)
 }
 
+/// What happens during a run. `item` counts within the plan.
+pub enum Event {
+    Started { iteration: usize, item: usize, progress: Progress },
+    Done { iteration: usize, item: usize, exchange: Box<Exchange> },
+}
+
 /// Returns the scope after the run, with changes made by scripts.
 pub async fn functional(
     plan: Plan,
     spec: FunctionalSpec,
     cancel: Cancel,
-    on: impl Fn(usize, Exchange) + Send + Sync + 'static,
+    on: impl Fn(Event) + Send + Sync + 'static,
 ) -> Scope {
     let mut scope = plan.scope.clone();
     let total = spec.iterations.max(1);
@@ -98,7 +104,7 @@ pub async fn functional(
 
     'all: for iter in 0..total {
         let data = spec.data.get(iter).or(spec.data.last()).cloned().unwrap_or_default();
-        for (req, inh) in &plan.items {
+        for (item, (req, inh)) in plan.items.iter().enumerate() {
             if stop() {
                 break 'all;
             }
@@ -106,25 +112,33 @@ pub async fn functional(
             let mut job = Job::new(req.clone(), inh.clone(), scope.clone(), plan.defaults.clone());
             job.info.iteration = iter;
             job.info.iterations = total;
+            let started = Event::Started { iteration: iter, item, progress: job.progress.clone() };
+            let done = move |x: Exchange| Event::Done { iteration: iter, item, exchange: Box::new(x) };
             if spec.parallel > 1 {
                 let permit = gate.clone().acquire_owned().await.expect("gate stays open");
+                // The wait may have been for the one that failed.
+                if stop() {
+                    break 'all;
+                }
+                on(started);
                 let (on, failed, cancel) = (on.clone(), failed.clone(), cancel.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
                     tokio::select! {
                         (x, _) = send(job) => {
                             if !x.ok() { failed.store(true, Ordering::Relaxed); }
-                            on(iter, x);
+                            on(done(x));
                         }
                         _ = cancel.cancelled() => {}
                     }
                 });
             } else {
+                on(started);
                 tokio::select! {
                     (x, after) = send(job) => {
                         if !x.ok() { failed.store(true, Ordering::Relaxed); }
                         scope = after;
-                        on(iter, x);
+                        on(done(x));
                     }
                     _ = cancel.cancelled() => break 'all,
                 }
@@ -138,6 +152,25 @@ pub async fn functional(
     while tasks.join_next().await.is_some() {}
     scope.data.clear();
     scope
+}
+
+/// The numbers worth knowing about a handful of response times.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spread {
+    pub average: f64,
+    pub median: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// `None` without any times.
+pub fn spread(times: &[f64]) -> Option<Spread> {
+    let mut t = times.to_vec();
+    t.sort_by(f64::total_cmp);
+    let (min, max) = (*t.first()?, *t.last()?);
+    let mid = t.len() / 2;
+    let median = if t.len() % 2 == 1 { t[mid] } else { (t[mid - 1] + t[mid]) / 2. };
+    Some(Spread { average: t.iter().sum::<f64>() / t.len() as f64, median, min, max })
 }
 
 // ---- performance ----------------------------------------------------------------
@@ -393,6 +426,14 @@ mod tests {
         }
         assert_eq!(h.bars(10).iter().map(|b| b.1).sum::<u64>(), 1000);
         assert_eq!(h.mean(), 500.5);
+    }
+
+    #[test]
+    fn spread_of_a_few() {
+        assert_eq!(spread(&[]), None);
+        let s = spread(&[40., 10., 100., 30.]).unwrap();
+        assert_eq!(s, Spread { average: 45., median: 35., min: 10., max: 100. });
+        assert_eq!(spread(&[7.]).unwrap().median, 7.);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::state::{Go, settings, state};
 use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
-use api_er_core::store::{Page, PaneState, Session, Splits, TabState};
+use api_er_core::store::{GroupState, Page, PaneState, Session, Splits, TabState};
 use api_er_core::{Id, Request};
 use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::{TitleBar, h_resizable, v_resizable};
@@ -96,13 +96,25 @@ struct Tab {
     id: usize,
     content: Content,
     pinned: bool,
+    /// The group in its pane that it belongs to. Pinned tabs have none.
+    group: Option<usize>,
     _subs: Vec<Subscription>,
+}
+
+/// Tabs that belong together: side by side, under one name and colour.
+struct Group {
+    id: usize,
+    name: String,
+    hue: usize,
+    /// Only the name shows, and the tab in front.
+    folded: bool,
 }
 
 struct Pane {
     id: usize,
     column: usize,
     tabs: Vec<Tab>,
+    groups: Vec<Group>,
     active: usize,
     scroll: ScrollHandle,
     /// The tab last scrolled into view.
@@ -157,6 +169,40 @@ struct Hint {
     gone: Option<usize>,
 }
 
+/// Where among the tabs of a pane a drop goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    Last,
+    Before(usize),
+    After(usize),
+    /// Into one group with this tab.
+    With(usize),
+    /// Into this group, at its end.
+    Join(usize),
+    /// In front of this group.
+    Ahead(usize),
+}
+
+impl Spot {
+    /// The tab or group under the pointer. Their ids come from one count.
+    fn over(self) -> Option<usize> {
+        match self {
+            Self::Last => None,
+            Self::Before(i) | Self::After(i) | Self::With(i) | Self::Join(i) | Self::Ahead(i) => Some(i),
+        }
+    }
+
+    /// Over a tab: its ends put the drop beside it, its middle stacks the two.
+    fn on_tab(id: usize, pinned: bool, p: Point<Pixels>, b: Bounds<Pixels>) -> Self {
+        let edge = if pinned { 0.5 } else { 0.28 };
+        match (p.x - b.left()) / b.size.width {
+            x if x < edge => Self::Before(id),
+            x if x > 1. - edge => Self::After(id),
+            _ => Self::With(id),
+        }
+    }
+}
+
 /// A tab in the air.
 #[derive(Clone)]
 struct DragTab {
@@ -190,6 +236,12 @@ pub struct Shell {
     at: usize,
     /// The pane under a dragged tab, and which part of it.
     hint: Option<Hint>,
+    /// The place among the tabs a dragged one would take.
+    spot: Option<Spot>,
+    /// The tab clicked last, so a double click means one tab and not two.
+    clicked: Option<usize>,
+    /// The section picked last in a request.
+    section: Option<String>,
     next_id: usize,
     closed: Vec<TabState>,
     /// How the panes share the space, and the layout that is for. Empty: evenly.
@@ -235,6 +287,9 @@ impl Shell {
             panes: vec![],
             at: 0,
             hint: None,
+            spot: None,
+            clicked: None,
+            section: None,
             next_id: 0,
             closed: vec![],
             splits: session.splits,
@@ -248,14 +303,20 @@ impl Shell {
         for p in session.panes {
             s.add_pane(s.panes.len(), p.column);
             let ix = s.panes.len() - 1;
+            for g in p.groups {
+                let id = s.fresh();
+                let g = Group { id, name: g.name, hue: g.hue, folded: g.folded };
+                s.panes[ix].groups.push(g);
+            }
             for (i, t) in p.tabs.into_iter().enumerate() {
                 if i == p.active {
                     s.panes[ix].active = s.panes[ix].tabs.len();
                 }
+                let group = t.group.and_then(|g| s.panes[ix].groups.get(g)).map(|g| g.id);
                 if t.page != Page::Request {
                     // Nothing when its folder or environment is gone.
                     if let Some(tab) = s.page_tab(t.page, window, cx) {
-                        s.panes[ix].tabs.push(Tab { pinned: t.pinned, ..tab });
+                        s.panes[ix].tabs.push(Tab { pinned: t.pinned, group, ..tab });
                     }
                     continue;
                 }
@@ -267,7 +328,7 @@ impl Shell {
                 if let Content::Request(v) = &tab.content {
                     v.update(cx, |v, cx| v.open_section(&t.section, window, cx));
                 }
-                s.panes[ix].tabs.push(tab);
+                s.panes[ix].tabs.push(Tab { group, ..tab });
             }
             let n = s.panes[ix].tabs.len();
             s.panes[ix].active = s.panes[ix].active.min(n.saturating_sub(1));
@@ -321,6 +382,7 @@ impl Shell {
                 id,
                 column,
                 tabs: vec![],
+                groups: vec![],
                 active: 0,
                 scroll: ScrollHandle::new(),
                 seen: Default::default(),
@@ -341,7 +403,7 @@ impl Shell {
             this.changed(cx);
             cx.notify();
         })];
-        Tab { id: self.fresh(), content: Content::Request(v), pinned, _subs }
+        Tab { id: self.fresh(), content: Content::Request(v), pinned, group: None, _subs }
     }
 
     /// Show a tab that already exists, else build it.
@@ -364,6 +426,9 @@ impl Shell {
         } else if let Some(tab) = make(self, window, cx) {
             let p = &mut self.panes[self.at];
             let ix = if p.tabs.is_empty() { 0 } else { (p.active + 1).min(p.tabs.len()) };
+            // Opened from a tab in a group, it stays outside: the group is what someone put in it.
+            let next = p.tabs.get(p.active).and_then(|t| t.group);
+            let ix = next.and_then(|g| p.tabs.iter().rposition(|t| t.group == Some(g))).map_or(ix, |i| i + 1);
             p.tabs.insert(ix, tab);
             p.active = ix;
             // Pinned tabs live in front.
@@ -380,8 +445,17 @@ impl Shell {
             |this, w, cx| {
                 let dirty = state(cx).read(cx).saved(&r.id).is_none() && !r.url.is_empty();
                 let blank = r.url.is_empty();
+                // Someone going through the headers of one request wants those of the next.
+                let section = match this.active() {
+                    Some(Content::Request(v)) => v.read(cx).picked(),
+                    _ => this.section.clone(),
+                };
                 let tab = this.request_tab(r, dirty, false, w, cx);
-                if let (true, Content::Request(v)) = (blank, &tab.content) {
+                let Content::Request(v) = &tab.content else { return Some(tab) };
+                if let Some(s) = section {
+                    v.update(cx, |v, cx| v.open_section(&s, w, cx));
+                }
+                if blank {
                     // Once it is on screen, so typing goes straight into it.
                     let v = v.clone();
                     w.defer(cx, move |w, cx| v.read(cx).url_focus(cx).focus(w, cx));
@@ -425,7 +499,7 @@ impl Shell {
             }
             Page::Settings => Content::Settings(cx.new(|cx| SettingsView::new(w, cx))),
         };
-        Some(Tab { id: self.fresh(), content, pinned: false, _subs })
+        Some(Tab { id: self.fresh(), content, pinned: false, group: None, _subs })
     }
 
     fn tab_state(t: &Tab, cx: &App) -> TabState {
@@ -437,7 +511,8 @@ impl Shell {
                     request: Some(v.req.clone()),
                     pinned: t.pinned,
                     dirty: v.dirty,
-                    section: v.section_name(),
+                    section: v.picked().unwrap_or_default(),
+                    group: None,
                 };
             }
             Content::Folder(v) => Page::Folder(v.read(cx).id.clone()),
@@ -476,7 +551,11 @@ impl Shell {
                 cx.notify();
             }
             Go::Runner(Some(id)) => {
-                // One tab per folder, so two folders can still be compared.
+                // One tab per folder, so the runs of two can be compared. One that never ran is
+                // only a choice of folder, so it shows the next instead.
+                if state(cx).read(cx).collection_of(&id).is_some() {
+                    self.reuse_runner(&id, cx);
+                }
                 self.show(
                     |c, cx| matches!(c, Content::Runner(v) if v.read(cx).folder == id),
                     |this, w, cx| this.page_tab(Page::Runner(id.clone()), w, cx),
@@ -513,6 +592,23 @@ impl Shell {
                 cx.notify();
             }
             Go::Error(m) => toast_err(m, window, cx),
+        }
+    }
+
+    /// Point a runner tab nobody ran yet at `id`, unless `id` has a tab already.
+    fn reuse_runner(&mut self, id: &Id, cx: &mut Context<Self>) {
+        let runner = |t: &Tab| match &t.content {
+            Content::Runner(v) => Some(v.clone()),
+            _ => None,
+        };
+        if self.panes.iter().flat_map(|p| &p.tabs).filter_map(runner).any(|v| v.read(cx).folder == *id) {
+            return;
+        }
+        let Some(p) = self.panes.get(self.at) else { return };
+        let front = p.tabs.get(p.active).into_iter().chain(&p.tabs);
+        let idle = front.filter(|t| !t.pinned).filter_map(runner).find(|v| v.read(cx).is_fresh());
+        if let Some(v) = idle {
+            v.update(cx, |v, cx| v.aim(id.clone(), cx));
         }
     }
 
@@ -645,7 +741,9 @@ impl Shell {
                 self.changed(cx);
                 cx.notify();
             }
-            _ => self.place(tab, pane, None, None, zone, cx),
+            _ => {
+                self.place(tab, pane, Spot::Last, None, zone, cx);
+            }
         }
     }
 
@@ -678,26 +776,27 @@ impl Shell {
         )
     }
 
-    /// Drop a tab on `pane`, before the tab `before`, or into a new split.
+    /// Drop a tab on `pane`, at `spot` among its tabs, or into a new split. Returns the group
+    /// this made, which still needs a name.
     fn place(
         &mut self,
         id: usize,
         pane: usize,
-        before: Option<usize>,
+        spot: Spot,
         pin: Option<bool>,
         zone: Zone,
         cx: &mut Context<Self>,
-    ) {
-        if before == Some(id) {
-            return;
+    ) -> Option<usize> {
+        if spot.over() == Some(id) {
+            return None;
         }
-        let Some((p, t)) = self.find_tab(id) else { return };
-        let Some(target) = self.panes.iter().position(|x| x.id == pane) else { return };
+        let (p, t) = self.find_tab(id)?;
+        let target = self.panes.iter().position(|x| x.id == pane)?;
         // Splitting a pane off its only tab would change nothing.
         if zone != Zone::Middle
             && (self.panes.len() >= MAX_PANES || (p == target && self.panes[p].tabs.len() == 1))
         {
-            return;
+            return None;
         }
         let mut tab = self.panes[p].tabs.remove(t);
         if let Some(v) = pin {
@@ -722,14 +821,133 @@ impl Shell {
                 at
             }
         };
+        let mut made = None;
+        if let Spot::With(b) = spot
+            && self.panes[target].tabs.iter().any(|t| t.id == b && t.group.is_none() && !t.pinned)
+        {
+            made = Some(self.new_group(target, b));
+        }
         let to = &mut self.panes[target];
-        let ix = before.and_then(|b| to.tabs.iter().position(|t| t.id == b)).unwrap_or(to.tabs.len());
+        let at = |b: usize| to.tabs.iter().position(|t| t.id == b);
+        let of = |b: usize| at(b).and_then(|i| to.tabs[i].group);
+        let first = |g: usize| to.tabs.iter().position(|t| t.group == Some(g));
+        let last = |g: usize| to.tabs.iter().rposition(|t| t.group == Some(g)).map(|i| i + 1);
+        let (ix, group) = match spot {
+            Spot::Last => (None, None),
+            Spot::Before(b) => (at(b), of(b)),
+            Spot::After(b) => (at(b).map(|i| i + 1), of(b)),
+            Spot::With(b) => (at(b).map(|i| i + 1), of(b)),
+            Spot::Join(g) => (last(g), Some(g)),
+            Spot::Ahead(g) => (first(g), None),
+        };
+        let ix = ix.unwrap_or(to.tabs.len());
+        tab.group = group;
         to.tabs.insert(ix, tab);
         to.active = ix;
         self.at = target;
         self.tidy(cx);
         self.changed(cx);
         cx.notify();
+        made
+    }
+
+    /// A group with only the tab `id` in it.
+    fn new_group(&mut self, pane: usize, id: usize) -> usize {
+        let group = self.fresh();
+        let p = &mut self.panes[pane];
+        // The first colour that is free, or else the one used least.
+        let used = |h: usize| p.groups.iter().filter(|g| g.hue == h).count();
+        let hue = (0..6).min_by_key(|h| used(*h)).unwrap_or(0);
+        p.groups.push(Group { id: group, name: "Group".into(), hue, folded: false });
+        if let Some(t) = p.tabs.iter_mut().find(|t| t.id == id) {
+            t.group = Some(group);
+        }
+        group
+    }
+
+    fn group(&mut self, id: usize) -> Option<&mut Group> {
+        self.panes.iter_mut().flat_map(|p| &mut p.groups).find(|g| g.id == id)
+    }
+
+    fn name_group(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(g) = self.group(id) else { return };
+        let name = g.name.clone();
+        let this = cx.entity();
+        ask("Name this group", &name, "Save", window, cx, move |name, _, cx| {
+            this.update(cx, |this, cx| {
+                if let Some(g) = this.group(id) {
+                    g.name = name;
+                    this.changed(cx);
+                    cx.notify();
+                }
+            })
+        });
+    }
+
+    /// Put a tab into a group of its pane, or take it out of the one it is in.
+    fn regroup(&mut self, id: usize, group: Option<usize>, cx: &mut Context<Self>) {
+        let Some((p, t)) = self.find_tab(id) else { return };
+        let pane = self.panes[p].id;
+        let spot = match (group, self.panes[p].tabs[t].group) {
+            (Some(g), _) => Spot::Join(g),
+            // Right behind the group, so it stays where the eye is.
+            (None, Some(g)) => {
+                let after = self.panes[p].tabs.iter().rfind(|t| t.group == Some(g) && t.id != id);
+                let Some(after) = after.map(|t| t.id) else {
+                    self.panes[p].tabs[t].group = None;
+                    self.tidy(cx);
+                    self.changed(cx);
+                    return cx.notify();
+                };
+                self.place(id, pane, Spot::After(after), None, Zone::Middle, cx);
+                if let Some((p, t)) = self.find_tab(id) {
+                    self.panes[p].tabs[t].group = None;
+                }
+                self.tidy(cx);
+                return;
+            }
+            _ => return,
+        };
+        self.place(id, pane, spot, Some(false), Zone::Middle, cx);
+    }
+
+    /// A tab is dragged over something in the strip.
+    fn aim(
+        &mut self,
+        over: usize,
+        at: Point<Pixels>,
+        area: Bounds<Pixels>,
+        spot: Spot,
+        cx: &mut Context<Self>,
+    ) {
+        let new = if area.contains(&at) {
+            Some(spot)
+        } else if self.spot.and_then(Spot::over) == Some(over) {
+            None
+        } else {
+            return;
+        };
+        if new != self.spot {
+            self.spot = new;
+            cx.notify();
+        }
+    }
+
+    /// Drop a tab on `over` in the strip, where the hint is.
+    fn drop_on(
+        &mut self,
+        tab: usize,
+        pane: usize,
+        over: usize,
+        pinned: bool,
+        usual: Spot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spot = self.spot.take().filter(|s| s.over() == Some(over)).unwrap_or(usual);
+        if let Some(g) = self.place(tab, pane, spot, Some(pinned), Zone::Middle, cx) {
+            self.name_group(g, window, cx);
+        }
     }
 
     /// Put a second copy of the current request beside it.
@@ -746,7 +964,7 @@ impl Shell {
             id = t.id;
             self.panes[self.at].tabs.push(t);
         }
-        self.place(id, pane_id, None, Some(false), zone, cx);
+        self.place(id, pane_id, Spot::Last, Some(false), zone, cx);
     }
 
     fn cycle(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -767,6 +985,11 @@ impl Shell {
             Some(Content::Runner(v)) => Some(v.read(cx).folder.clone()),
             _ => None,
         };
+        if let Some(Content::Request(v)) = self.active()
+            && let Some(s) = v.read(cx).picked()
+        {
+            self.section = Some(s);
+        }
         self.sidebar.update(cx, |s, cx| {
             if s.current != current {
                 s.current = current;
@@ -801,9 +1024,21 @@ impl Shell {
 
     fn save_session(&self, cx: &App) {
         let panes = self.panes.iter().map(|p| PaneState {
-            tabs: p.tabs.iter().map(|t| Self::tab_state(t, cx)).collect(),
+            tabs: p
+                .tabs
+                .iter()
+                .map(|t| {
+                    let group = p.groups.iter().position(|g| Some(g.id) == t.group);
+                    TabState { group, ..Self::tab_state(t, cx) }
+                })
+                .collect(),
             active: p.active,
             column: p.column,
+            groups: p
+                .groups
+                .iter()
+                .map(|g| GroupState { name: g.name.clone(), hue: g.hue, folded: g.folded })
+                .collect(),
         });
         let panes = panes.collect();
         let st = state(cx);
@@ -1021,7 +1256,10 @@ impl Shell {
         let (name, dirty, lead): (String, bool, AnyElement) = match &t.content {
             Content::Request(v) => {
                 let v = v.read(cx);
-                let lead = if v.is_sending() {
+                let lead = if v.is_repeating(cx) {
+                    let dash = mood("many", Mood::Busy, 1.2, cx);
+                    div().w(rems(2.3)).child(dash).into_any_element()
+                } else if v.is_sending() {
                     div().w(rems(2.3)).child(mood(v.mood.0.clone(), v.mood.1, 1.2, cx)).into_any_element()
                 } else {
                     badge(v.req.badge(), cx).into_any_element()
@@ -1044,9 +1282,12 @@ impl Shell {
         let group = SharedString::from(format!("tab-{id}"));
         let this = cx.entity();
         let drag = DragTab { id, name: name.clone() };
+        let hue = pane.groups.iter().find(|g| Some(g.id) == t.group).map(|g| k.hues[g.hue % 6]);
+        let spot = self.spot.filter(|s| cx.has_active_drag() && s.over() == Some(id));
         let close = Button::new(("close", id)).ghost().xsmall().icon(icon(IconName::X)).on_click(
             cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
+                this.clicked = None;
                 this.close(id, w, cx)
             }),
         );
@@ -1079,8 +1320,19 @@ impl Shell {
                     .group_hover(group.clone(), |d| d.visible())
                     .child(close),
             );
+        // Beside it a line, onto it the whole tab: the two will be one group.
+        let mark = spot.map(|s| {
+            let d = div().absolute().top_0().bottom_0();
+            match s {
+                Spot::Before(_) => d.left_0().w(px(3.)).rounded_full().bg(k.accent),
+                Spot::After(_) => d.right_0().w(px(3.)).rounded_full().bg(k.accent),
+                _ => d.left_0().right_0().rounded(px(9.)).border_2().border_color(k.accent),
+            }
+        });
         let el = h_flex()
             .id(("tab", id))
+            .test_support()
+            .relative()
             .group(group)
             .flex_none()
             .max_w(rems(15.))
@@ -1098,10 +1350,19 @@ impl Shell {
                     d.text_color(k.muted).hover(|d| d.bg(k.raised.opacity(0.6)).text_color(k.text))
                 }
             })
+            .when_some(hue, |d, c| {
+                d.child(div().absolute().bottom_0().left_2().right_2().h(px(2.)).rounded_full().bg(c))
+            })
             .child(lead)
             .child(div().min_w_0().truncate().child(name))
             .child(end)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .children(mark)
+            .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                // The second click may land on the next tab, when the first closed one.
+                if this.clicked.replace(id) == Some(id) && e.click_count() == 2 {
+                    this.clicked = None;
+                    return this.close(id, w, cx);
+                }
                 if let Some((p, t)) = this.find_tab(id) {
                     this.at = p;
                     this.panes[p].active = t;
@@ -1111,9 +1372,14 @@ impl Shell {
             }))
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, w, cx| this.close(id, w, cx)))
             .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-            .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.3)))
-            .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
-                this.place(d.id, pane_id, Some(id), Some(pinned), Zone::Middle, cx)
+            .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.18)))
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragTab>, _, cx| {
+                let at = e.event.position;
+                this.aim(id, at, e.bounds, Spot::on_tab(id, pinned, at, e.bounds), cx)
+            }))
+            .on_drop(cx.listener(move |this, d: &DragTab, w, cx| {
+                cx.stop_propagation();
+                this.drop_on(d.id, pane_id, id, pinned, Spot::Before(id), w, cx)
             }))
             .context_menu(move |m, _, cx| {
                 let act =
@@ -1144,14 +1410,53 @@ impl Shell {
                         this.open_request(r, w, cx);
                     }
                 }));
+                let mut m = m;
+                if !pinned {
+                    let (mine, others) = {
+                        let s = this.read(cx);
+                        let p = s.panes.iter().find(|p| p.tabs.iter().any(|t| t.id == id));
+                        let mine = p.and_then(|p| p.tabs.iter().find(|t| t.id == id)?.group);
+                        let all = p.into_iter().flat_map(|p| &p.groups).filter(|g| Some(g.id) != mine);
+                        (mine, all.map(|g| (g.id, g.name.clone())).collect::<Vec<_>>())
+                    };
+                    m = m.separator();
+                    if mine.is_none() {
+                        m = m.item(act("New group", IconName::Group, |this, id, _, w, cx| {
+                            let Some((p, _)) = this.find_tab(id) else { return };
+                            let g = this.new_group(p, id);
+                            this.tidy(cx);
+                            this.changed(cx);
+                            cx.notify();
+                            this.name_group(g, w, cx);
+                        }));
+                    }
+                    for (g, name) in others {
+                        let this = this.clone();
+                        m = m.item(
+                            PopupMenuItem::new(format!("Add to {name}"))
+                                .icon(icon(IconName::Group))
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |this, cx| this.regroup(id, Some(g), cx))
+                                }),
+                        );
+                    }
+                    if mine.is_some() {
+                        m = m.item(act("Remove from group", IconName::Ungroup, |this, id, _, _, cx| {
+                            this.regroup(id, None, cx)
+                        }));
+                    }
+                    m = m.separator();
+                }
                 let m = if settings(cx).tools.panes {
                     m.item(act("Split right", IconName::Columns2, |this, id, pane, _, cx| {
-                        this.place(id, pane, None, None, Zone::Right, cx)
+                        this.place(id, pane, Spot::Last, None, Zone::Right, cx);
                     }))
                     .item(act(
                         "Split down",
                         IconName::Rows2,
-                        |this, id, pane, _, cx| this.place(id, pane, None, None, Zone::Down, cx),
+                        |this, id, pane, _, cx| {
+                            this.place(id, pane, Spot::Last, None, Zone::Down, cx);
+                        },
                     ))
                 } else {
                     m
@@ -1175,18 +1480,113 @@ impl Shell {
         })
     }
 
+    /// The name in front of a group. A click folds the group, a drop on it joins.
+    fn chip(&self, pane: usize, g: &Group, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let (id, hue) = (g.id, k.hues[g.hue % 6]);
+        let spot = self.spot.filter(|s| cx.has_active_drag() && s.over() == Some(id));
+        let this = cx.entity();
+        let folded = g.folded;
+        h_flex()
+            .id(("group", id))
+            .test_support()
+            .relative()
+            .flex_none()
+            .max_w(rems(12.))
+            .h(rems(1.5))
+            .px_2()
+            .gap_1()
+            .rounded(px(7.))
+            .bg(hue.opacity(0.24))
+            .border_1()
+            .border_color(if matches!(spot, Some(Spot::Join(_))) { k.accent } else { hue.opacity(0.24) })
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|d| d.bg(hue.opacity(0.36)))
+            .child(div().size(rems(0.5)).flex_none().rounded_full().bg(hue))
+            .child(div().min_w_0().truncate().child(g.name.clone()))
+            .when(folded, |d| d.child(div().text_color(k.muted).child(n.to_string())))
+            .when(matches!(spot, Some(Spot::Ahead(_))), |d| {
+                d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).rounded_full().bg(k.accent))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(g) = this.group(id) {
+                    g.folded ^= true;
+                    this.changed(cx);
+                    cx.notify();
+                }
+            }))
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragTab>, _, cx| {
+                let at = e.event.position;
+                let front = (at.x - e.bounds.left()) / e.bounds.size.width < 0.3;
+                this.aim(id, at, e.bounds, if front { Spot::Ahead(id) } else { Spot::Join(id) }, cx)
+            }))
+            .on_drop(cx.listener(move |this, d: &DragTab, w, cx| {
+                cx.stop_propagation();
+                this.drop_on(d.id, pane, id, false, Spot::Join(id), w, cx)
+            }))
+            .context_menu(move |m, _, _| {
+                let act =
+                    |label: &'static str,
+                     i: IconName,
+                     f: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label)
+                            .icon(icon(i))
+                            .on_click(move |_, w, cx| this.update(cx, |this, cx| f(this, id, w, cx)))
+                    };
+                m.item(act("Rename", IconName::Pencil, |this, id, w, cx| this.name_group(id, w, cx)))
+                    .item(act("Next colour", IconName::Palette, |this, id, _, cx| {
+                        if let Some(g) = this.group(id) {
+                            g.hue = (g.hue + 1) % 6;
+                            this.changed(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .item(act("Ungroup", IconName::Ungroup, |this, id, _, cx| {
+                        for t in this.panes.iter_mut().flat_map(|p| &mut p.tabs) {
+                            t.group = t.group.filter(|g| *g != id);
+                        }
+                        this.tidy(cx);
+                        this.changed(cx);
+                        cx.notify();
+                    }))
+                    .separator()
+                    .item(act("Close group", IconName::ListX, |this, id, w, cx| {
+                        let all = this.panes.iter().flat_map(|p| &p.tabs);
+                        let ids = all.filter(|t| t.group == Some(id)).map(|t| t.id).collect();
+                        this.close_many(ids, w, cx)
+                    }))
+            })
+            .into_any_element()
+    }
+
     fn strip(&self, pane: &Pane, pinned: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let k = skin(cx);
         let pane_id = pane.id;
-        if let Some(t) = pane.tabs.get(pane.active).filter(|t| !pinned && !t.pinned)
-            && pane.seen.replace(t.id) != t.id
-        {
-            pane.scroll.scroll_to_item(pane.active - pane.tabs.iter().filter(|t| t.pinned).count());
+        let mut tabs = vec![];
+        let mut front = None;
+        for (i, t) in pane.tabs.iter().enumerate().filter(|(_, t)| t.pinned == pinned) {
+            let g = pane.groups.iter().find(|g| Some(g.id) == t.group);
+            if let Some(g) = g
+                && (i == 0 || pane.tabs[i - 1].group != t.group)
+            {
+                let n = pane.tabs.iter().filter(|t| t.group == Some(g.id)).count();
+                tabs.push(self.chip(pane_id, g, n, cx));
+            }
+            if i == pane.active {
+                front = Some((t.id, tabs.len()));
+            } else if g.is_some_and(|g| g.folded) {
+                continue;
+            }
+            tabs.push(self.tab(pane, i, cx));
         }
-        let tabs: Vec<_> = (0..pane.tabs.len())
-            .filter(|i| pane.tabs[*i].pinned == pinned)
-            .map(|i| self.tab(pane, i, cx))
-            .collect();
+        if let Some((id, at)) = front.filter(|_| !pinned)
+            && pane.seen.replace(id) != id
+        {
+            pane.scroll.scroll_to_item(at);
+        }
         h_flex()
             .id(if pinned { "pinned" } else { "tabs" })
             .flex_1()
@@ -1196,7 +1596,8 @@ impl Shell {
             .map(|d| if pinned { d.flex_wrap() } else { d.overflow_x_scroll().track_scroll(&pane.scroll) })
             .drag_over::<DragTab>(move |d, _, _, _| d.bg(k.accent.opacity(0.08)))
             .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
-                this.place(d.id, pane_id, None, Some(pinned), Zone::Middle, cx)
+                this.spot = None;
+                this.place(d.id, pane_id, Spot::Last, Some(pinned), Zone::Middle, cx);
             }))
             .children(tabs)
     }
@@ -1249,7 +1650,9 @@ impl Shell {
                 }))
         });
         let many = self.panes.len() > 1;
-        let has_pins = pane.tabs.iter().any(|t| t.pinned);
+        // With nothing but pinned tabs there is no second row to fill.
+        let all_pins = !pane.tabs.is_empty() && pane.tabs.iter().all(|t| t.pinned);
+        let has_pins = !all_pins && pane.tabs.iter().any(|t| t.pinned);
         let telnet = tools.telnet;
         v_flex()
             .id(("pane", pane_id))
@@ -1283,7 +1686,7 @@ impl Shell {
                     .pt_1p5()
                     .pb_1p5()
                     .gap_1()
-                    .child(self.strip(pane, false, cx))
+                    .child(self.strip(pane, all_pins, cx))
                     .child(if telnet {
                         let this = cx.entity();
                         Button::new("new")
@@ -1499,10 +1902,21 @@ impl Shell {
 }
 
 impl Pane {
-    /// Pinned tabs first, keeping their order and the active tab.
+    /// Pinned tabs first and those of a group side by side, keeping their order and the active tab.
     fn tidy(&mut self) {
         let here = self.tabs.get(self.active).map(|t| t.id);
         self.tabs.sort_by_key(|t| !t.pinned);
+        for t in &mut self.tabs {
+            t.group = t.group.filter(|g| !t.pinned && self.groups.iter().any(|x| x.id == *g));
+        }
+        self.groups.retain(|g| self.tabs.iter().any(|t| t.group == Some(g.id)));
+        // A group is where its first tab is.
+        let first = |g: usize| self.tabs.iter().position(|t| t.group == Some(g));
+        let at: Vec<_> =
+            self.tabs.iter().enumerate().map(|(i, t)| t.group.and_then(first).unwrap_or(i)).collect();
+        let mut tabs: Vec<_> = at.into_iter().zip(std::mem::take(&mut self.tabs)).collect();
+        tabs.sort_by_key(|t| t.0);
+        self.tabs = tabs.into_iter().map(|t| t.1).collect();
         self.active = self.tabs.iter().position(|t| Some(t.id) == here).unwrap_or(0);
     }
 }

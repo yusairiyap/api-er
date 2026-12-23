@@ -12,6 +12,7 @@ mod log_text;
 mod logs_view;
 mod mood;
 mod peek;
+mod repeat;
 mod request_view;
 mod response_view;
 mod runner_view;
@@ -50,6 +51,7 @@ icon_assets!(
         ExternalLink,
         FolderPlus,
         Gauge,
+        Group,
         KeyRound,
         Layers,
         Library,
@@ -57,11 +59,13 @@ icon_assets!(
         ListFilter,
         ListX,
         PackageOpen,
+        Palette,
         Pencil,
         Pin,
         PinOff,
         Plug,
         Redo2,
+        Repeat,
         Rows2,
         Save,
         ScrollText,
@@ -71,6 +75,7 @@ icon_assets!(
         Timer,
         Trash,
         Undo2,
+        Ungroup,
         Upload,
         WandSparkles,
         X

@@ -188,8 +188,22 @@ pub struct TabState {
     pub request: Option<Request>,
     pub pinned: bool,
     pub dirty: bool,
-    /// The section of the request that was in front.
+    /// The section of the request that was in front, once someone picked one.
     pub section: String,
+    /// Its group, as a place in the pane's `groups`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
+}
+
+/// Tabs side by side under one name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupState {
+    pub name: String,
+    /// Which of the chart colours it has.
+    pub hue: usize,
+    /// Only its name shows.
+    pub folded: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -199,6 +213,8 @@ pub struct PaneState {
     /// Panes with the same column are stacked.
     #[serde(default)]
     pub column: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupState>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

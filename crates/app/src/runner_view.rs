@@ -2,20 +2,70 @@
 
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LogText;
+use crate::mood::{Mood, mood};
 use crate::response_view::save_file;
 use crate::state::{Go, settings, state};
 use crate::ui::*;
 use api_er_core::runner::*;
+use api_er_core::send::{Progress, Stage};
 use api_er_core::vars::VarMap;
 use api_er_core::{Exchange, Id, Inherited, Request, transcript};
 use gpui_kit::component::chart::{AreaChart, BarChart};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 struct Entry {
     req: Request,
     on: bool,
+}
+
+/// A request on its way.
+pub struct Flight {
+    iteration: usize,
+    item: usize,
+    progress: Progress,
+    since: Instant,
+}
+
+/// The requests of a run that are under way. Fed with its events.
+#[derive(Default)]
+pub struct Flights(Vec<Flight>);
+
+impl Flights {
+    /// Keep track, and hand on what has come back.
+    pub fn track(&mut self, e: Event) -> Option<(usize, Rc<Exchange>)> {
+        match e {
+            Event::Started { iteration, item, progress } => {
+                self.0.push(Flight { iteration, item, progress, since: Instant::now() });
+                None
+            }
+            Event::Done { iteration, item, exchange } => {
+                self.0.retain(|f| (f.iteration, f.item) != (iteration, item));
+                Some((iteration, Rc::new(*exchange)))
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The one that takes longest, in words: what it is busy with and for how long.
+    pub fn words(&self) -> Option<(usize, String)> {
+        let f = self.0.first()?;
+        let what = match f.progress.stage() {
+            Stage::Preparing => "Running the scripts before it",
+            Stage::Waiting => "Sent, waiting for the answer",
+            Stage::Checking => "Running the scripts after it",
+        };
+        Some((f.item, format!("{what}, {:.1} s", f.since.elapsed().as_secs_f32())))
+    }
 }
 
 pub struct RunnerView {
@@ -42,6 +92,9 @@ pub struct RunnerView {
     cancel: Cancel,
     running: bool,
     results: Vec<(usize, Rc<Exchange>)>,
+    flights: Flights,
+    /// What each item of the running plan is called, with its badge.
+    names: Vec<(String, String)>,
     planned: usize,
     failures_only: bool,
     stats: Option<Arc<Mutex<LoadStats>>>,
@@ -98,11 +151,25 @@ impl RunnerView {
             cancel: Cancel::default(),
             running: false,
             results: vec![],
+            flights: Flights::default(),
+            names: vec![],
             planned: 0,
             failures_only: false,
             stats: None,
             _task: None,
         }
+    }
+
+    /// Nothing ran and nothing is unticked, so another folder can take this tab.
+    pub fn is_fresh(&self) -> bool {
+        !self.running && self.results.is_empty() && self.stats.is_none() && self.items.iter().all(|e| e.on)
+    }
+
+    /// Show another folder, with the settings as they are.
+    pub fn aim(&mut self, folder: Id, cx: &mut Context<Self>) {
+        self.folder = folder;
+        self.items.clear();
+        self.refresh(cx);
     }
 
     fn plan(&self, cx: &App) -> Plan {
@@ -172,15 +239,18 @@ impl RunnerView {
             data: self.data.clone(),
         };
         self.results.clear();
+        self.flights.clear();
+        self.names = plan.items.iter().map(|(r, _)| (r.badge().to_owned(), r.name.clone())).collect();
         self.planned = plan.items.len() * spec.iterations;
         self.running = true;
         self.cancel = Cancel::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let before = plan.scope.clone();
         let sequential = spec.parallel == 1;
-        let run = RT.spawn(functional(plan, spec, self.cancel.clone(), move |i, x| {
-            let _ = tx.send((i, x));
+        let run = RT.spawn(functional(plan, spec, self.cancel.clone(), move |e| {
+            let _ = tx.send(e);
         }));
+        self.tick(cx);
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -188,8 +258,8 @@ impl RunnerView {
                     batch.push(x);
                 }
                 let _ = this.update(cx, |this, cx| {
-                    for (i, x) in batch {
-                        let x = Rc::new(x);
+                    for e in batch {
+                        let Some((i, x)) = this.flights.track(e) else { continue };
                         state(cx).update(cx, |s, cx| s.record(x.clone(), None, cx));
                         this.results.push((i, x));
                     }
@@ -199,6 +269,7 @@ impl RunnerView {
             let after = run.await.ok();
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
+                this.flights.clear();
                 if let (true, true, Some(after)) = (this.keep_vars, sequential, after) {
                     let f = this.folder.clone();
                     state(cx).update(cx, |s, cx| s.apply_scope(&f, &before, &after, cx));
@@ -207,6 +278,23 @@ impl RunnerView {
             });
         }));
         cx.notify();
+    }
+
+    /// Redraw while something is under way, so its clock runs.
+    fn tick(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let on = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.running && !this.load
+                });
+                if !on.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn start_load(&mut self, plan: Plan, users: usize, cx: &mut Context<Self>) {
@@ -394,8 +482,8 @@ impl RunnerView {
         }
         let good = self.results.iter().filter(|r| r.1.ok()).count();
         let bad = self.results.len() - good;
-        let total: f64 = self.results.iter().map(|r| r.1.timing.total_ms).sum();
-        let avg = total / self.results.len().max(1) as f64;
+        let times: Vec<f64> = self.results.iter().map(|r| r.1.timing.total_ms).collect();
+        let avg = spread(&times).map_or("–".into(), |s| ms(s.average));
         let tests = self.results.iter().flat_map(|r| &r.1.tests);
         let (tp, tn) = tests.fold((0, 0), |(p, n), t| (p + t.passed as usize, n + 1));
         let this = cx.entity();
@@ -412,7 +500,7 @@ impl RunnerView {
                     .child(tile(good.to_string(), "passed", k.good, cx))
                     .child(tile(bad.to_string(), "failed", if bad > 0 { k.bad } else { k.text }, cx))
                     .when(tn > 0, |d| d.child(tile(format!("{tp}/{tn}"), "tests", k.text, cx)))
-                    .child(tile(ms(avg), "average", k.text, cx))
+                    .child(tile(avg, "average", k.text, cx))
                     .child(div().flex_1())
                     .when(!self.running, |d| {
                         d.child(
@@ -439,11 +527,13 @@ impl RunnerView {
                     let c = match self.results.get(i) {
                         Some(r) if r.1.ok() => k.good,
                         Some(_) => k.bad,
+                        None if i < self.results.len() + self.flights.len() => k.accent,
                         None => k.raised,
                     };
                     div().size(rems(0.62)).rounded(px(3.)).bg(c)
                 }),
             ))
+            .children(self.running.then(|| self.under_way(cx)))
             .child(
                 uniform_list("results", rows.len(), move |range, _, cx| {
                     let k = skin(cx);
@@ -498,6 +588,34 @@ impl RunnerView {
                 })
                 .flex_1(),
             )
+            .into_any_element()
+    }
+
+    /// The request that is out right now, and what it is waiting for.
+    fn under_way(&self, cx: &App) -> AnyElement {
+        let k = skin(cx);
+        let line = h_flex()
+            .id("under-way")
+            .test_support()
+            .w_full()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(9.))
+            .bg(k.accent.opacity(0.1))
+            .text_sm()
+            .child(mood("under-way", Mood::Busy, 1.6, cx));
+        let Some((item, words)) = self.flights.words() else {
+            return line.child(div().text_color(k.muted).child("Starting")).into_any_element();
+        };
+        let (kind, name) = self.names.get(item).cloned().unwrap_or_default();
+        let more = self.flights.len() - 1;
+        line.child(badge(&kind, cx))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().flex_none().text_color(k.muted).child(words))
+            .when(more > 0, |d| {
+                d.child(div().flex_none().text_color(k.muted).child(format!("and {more} more")))
+            })
             .into_any_element()
     }
 
@@ -705,7 +823,7 @@ fn per_request(s: &LoadStats, cx: &App) -> Div {
 }
 
 /// A number worth reading from across the room.
-fn tile(value: String, label: &'static str, color: Hsla, cx: &App) -> Div {
+pub fn tile(value: String, label: &'static str, color: Hsla, cx: &App) -> Div {
     v_flex()
         .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(color).child(value))
         .child(div().text_xs().text_color(skin(cx).muted).child(label))

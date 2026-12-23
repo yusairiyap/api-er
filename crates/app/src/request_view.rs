@@ -4,11 +4,13 @@ use crate::auth::AuthEditor;
 use crate::kv::{Changed, Kv, KvKind, KvTable, PickWhat, pick};
 use crate::logs_view::LogsView;
 use crate::mood::{Mood, mood};
+use crate::repeat::{Dismissed, Picked, Repeat, Turned};
 use crate::response_view::ResponseView;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
-use api_er_core::send::{Job, send};
+use api_er_core::runner::Plan;
+use api_er_core::send::{Job, Progress, Stage, send};
 use api_er_core::vars::{sync_params_from_url, url_with_params};
 use api_er_core::*;
 use gpui_kit::base::motion::{Transition, transition};
@@ -62,6 +64,8 @@ pub struct RequestView {
     pub req: Request,
     pub dirty: bool,
     section: Section,
+    /// Someone chose the section, so requests opened from here start there too.
+    picked: bool,
     url: Entity<InputState>,
     params: Entity<KvTable>,
     headers: Entity<KvTable>,
@@ -83,6 +87,9 @@ pub struct RequestView {
     logs: Option<Entity<LogsView>>,
     response: Entity<ResponseView>,
     sending: Option<tokio::task::AbortHandle>,
+    progress: Progress,
+    /// The answers when it was sent many times.
+    many: Option<Entity<Repeat>>,
     pub mood: (SharedString, Mood),
     /// When the request on its way was sent.
     since: std::time::Instant,
@@ -202,6 +209,7 @@ impl RequestView {
         let steps = req.telnet.steps.clone();
         let mut this = Self {
             section,
+            picked: false,
             dirty,
             url,
             params,
@@ -224,6 +232,8 @@ impl RequestView {
             logs: None,
             response,
             sending: None,
+            progress: Progress::default(),
+            many: None,
             mood: ("idle".into(), Mood::Idle),
             since: std::time::Instant::now(),
             _subs: subs,
@@ -330,15 +340,16 @@ impl RequestView {
         self.touched(cx);
     }
 
-    /// The section in front, as a word to save.
-    pub fn section_name(&self) -> String {
-        format!("{:?}", self.section)
+    /// The section someone picked, as a word to save.
+    pub fn picked(&self) -> Option<String> {
+        self.picked.then(|| format!("{:?}", self.section))
     }
 
     pub fn open_section(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let all = self.sections(cx);
         if let Some(s) = all.iter().map(|s| s.0).find(|s| format!("{s:?}") == name) {
             self.section = s;
+            self.picked = true;
             if s == Section::Logs {
                 self.ensure_logs(window, cx);
             }
@@ -351,6 +362,14 @@ impl RequestView {
 
     pub fn is_sending(&self) -> bool {
         self.sending.is_some()
+    }
+
+    pub fn is_repeating(&self, cx: &App) -> bool {
+        self.repeating(cx).is_some()
+    }
+
+    fn repeating<'a>(&self, cx: &'a App) -> Option<&'a Repeat> {
+        self.many.as_ref().map(|m| m.read(cx)).filter(|m| m.running)
     }
 
     fn job(&self, cx: &App) -> Job {
@@ -368,8 +387,13 @@ impl RequestView {
             cx.notify();
             return;
         }
+        if let Some(m) = self.repeating(cx) {
+            return m.stop();
+        }
+        self.many = None;
         self.pull(cx);
         let job = self.job(cx);
+        self.progress = job.progress.clone();
         let (before, req) = (job.scope.clone(), self.req.clone());
         let task = RT.spawn(send(job));
         self.sending = Some(task.abort_handle());
@@ -394,6 +418,43 @@ impl RequestView {
             });
         })
         .detach();
+    }
+
+    /// Send it `times` times, or show where to choose how often.
+    fn send_many(&mut self, times: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_sending() || self.repeating(cx).is_some() {
+            return;
+        }
+        let m = match &self.many {
+            Some(m) => m.clone(),
+            None => {
+                let m = cx.new(|cx| Repeat::new(10, window, cx));
+                self._subs.extend([
+                    cx.subscribe(&m, |this, _, x: &Picked, cx| {
+                        this.response.update(cx, |r, cx| r.show(x.0.clone(), cx))
+                    }),
+                    cx.subscribe(&m, |_, _, _: &Turned, cx| {
+                        cx.emit(DraftChanged);
+                        cx.notify();
+                    }),
+                    cx.subscribe(&m, |this, _, _: &Dismissed, cx| {
+                        this.many = None;
+                        cx.emit(DraftChanged);
+                        cx.notify();
+                    }),
+                ]);
+                self.many = Some(m.clone());
+                m
+            }
+        };
+        if let Some(n) = times {
+            m.update(cx, |m, cx| m.set_times(n, window, cx));
+        }
+        self.pull(cx);
+        let j = self.job(cx);
+        let plan = Plan { items: vec![(j.request, j.inherited)], scope: j.scope, defaults: j.defaults };
+        m.update(cx, |m, cx| m.start(plan, cx));
+        cx.notify();
     }
 
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -559,7 +620,9 @@ impl RequestView {
                 })
                 .into_any_element()
         };
-        let busy = self.is_sending();
+        let busy = self.is_sending() || self.repeating(cx).is_some();
+        let this = cx.entity();
+        let again = self.many.is_some();
         h_flex()
             .w_full()
             .gap_2()
@@ -596,6 +659,45 @@ impl RequestView {
                     .tooltip("Ctrl+Enter")
                     .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
             )
+            .child(
+                Button::new("many")
+                    .outline()
+                    .h(rems(2.6))
+                    .px_2()
+                    .rounded(px(10.))
+                    .icon(icon(IconName::Repeat))
+                    .disabled(busy)
+                    .tooltip("Send many times")
+                    .dropdown_menu(move |mut m, _, _| {
+                        let item = |label: String, n: Option<usize>| {
+                            let this = this.clone();
+                            PopupMenuItem::new(label)
+                                .on_click(move |_, w, cx| this.update(cx, |t, cx| t.send_many(n, w, cx)))
+                        };
+                        if again {
+                            m = m.item(item("Send as often as set below".into(), None)).separator();
+                        }
+                        for n in [5, 10, 25, 100] {
+                            m = m.item(item(format!("Send {n} times"), Some(n)));
+                        }
+                        let this = this.clone();
+                        m.separator().item(PopupMenuItem::new("Other number…").on_click(move |_, w, cx| {
+                            let this = this.clone();
+                            ask_for(
+                                "Send how many times?",
+                                "",
+                                "Up to 1000",
+                                "Send",
+                                w,
+                                cx,
+                                move |v, w, cx| match v.parse::<usize>() {
+                                    Ok(n) if n > 0 => this.update(cx, |t, cx| t.send_many(Some(n), w, cx)),
+                                    _ => toast_err("That is not a number", w, cx),
+                                },
+                            )
+                        }))
+                    }),
+            )
     }
 
     /// Under the URL: what it becomes, or which variables are missing.
@@ -630,6 +732,12 @@ impl RequestView {
             .rounded(px(14.))
             .bg(k.surface)
             .child(mood(id, m, 5., cx))
+            .children(match self.progress.stage() {
+                // Worth saying: this time is not the server's.
+                Stage::Preparing => Some("Scripts before it"),
+                Stage::Checking => Some("Scripts after it"),
+                Stage::Waiting => None,
+            })
             .child(div().text_sm().text_color(k.muted).child(if moves {
                 format!("{:.1} s", self.since.elapsed().as_secs_f32())
             } else {
@@ -666,6 +774,7 @@ impl RequestView {
                 let active = s == cur;
                 let el = h_flex()
                     .id(label)
+                    .test_support()
                     .flex_none()
                     .gap_1()
                     .py_1p5()
@@ -691,9 +800,11 @@ impl RequestView {
                     })
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.section = s;
+                        this.picked = true;
                         if s == Section::Logs {
                             this.ensure_logs(w, cx);
                         }
+                        cx.emit(DraftChanged);
                         cx.notify();
                     }));
                 if !active {
@@ -1207,11 +1318,27 @@ impl Render for RequestView {
         let bottom = div()
             .relative()
             .size_full()
-            .child(div().size_full().opacity(there).child(self.response.clone()))
+            .child(
+                div().size_full().opacity(there).child(match &self.many {
+                    None => self.response.clone().into_any_element(),
+                    Some(m) => v_flex()
+                        .size_full()
+                        .child(m.update(cx, |m, cx| m.summary(cx)))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .items_stretch()
+                                .child(div().w(rems(17.)).flex_none().h_full().child(m.clone()))
+                                .child(div().flex_1().min_w_0().h_full().child(self.response.clone())),
+                        )
+                        .into_any_element(),
+                }),
+            )
             .when(busy, |d| d.children(self.waiting(cx)));
         let side = settings(cx).side_by_side;
         // Nothing sent yet, nothing to show: the request gets all the room.
-        if !busy && self.response.read(cx).is_empty() {
+        if !busy && self.many.is_none() && self.response.read(cx).is_empty() {
             return div().size_full().child(top);
         }
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));

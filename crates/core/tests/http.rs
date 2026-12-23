@@ -197,17 +197,23 @@ async fn functional_run_carries_variables_and_stops() {
     let spec = FunctionalSpec { iterations: 3, delay_ms: 0, stop_on_error: true, parallel: 1, data: vec![] };
     let seen = Arc::new(Mutex::new(vec![]));
     let s = seen.clone();
-    let scope = functional(plan(vec![a, get("/b/{{n}}")]), spec.clone(), Cancel::default(), move |i, x| {
-        s.lock().unwrap().push((i, x.sent.url))
+    let scope = functional(plan(vec![a, get("/b/{{n}}")]), spec.clone(), Cancel::default(), move |e| {
+        s.lock().unwrap().push(match e {
+            Event::Started { iteration, item, .. } => (iteration, item, String::new()),
+            Event::Done { iteration, item, exchange } => (iteration, item, exchange.sent.url),
+        })
     })
     .await;
     assert_eq!(scope.env["n"], "3");
-    assert!(seen.lock().unwrap()[5].1.ends_with("/b/3"));
+    let seen = seen.lock().unwrap();
+    // Each is announced before it goes out.
+    assert_eq!((seen.len(), &seen[10]), (12, &(2, 1, String::new())));
+    assert!(seen[11].2.ends_with("/b/3"));
 
     let n = Arc::new(Mutex::new(0));
     let c = n.clone();
-    functional(plan(vec![get("/bad"), get("/b")]), spec, Cancel::default(), move |_, _| {
-        *c.lock().unwrap() += 1
+    functional(plan(vec![get("/bad"), get("/b")]), spec, Cancel::default(), move |e| {
+        *c.lock().unwrap() += matches!(e, Event::Done { .. }) as usize
     })
     .await;
     assert_eq!(*n.lock().unwrap(), 1);

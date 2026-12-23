@@ -318,7 +318,7 @@ fn a_pane_comes_back_at_the_width_it_had(cx: &mut TestAppContext) {
 fn sizes_are_there_after_a_restart(cx: &mut TestAppContext) {
     let first = open("restart", cx);
     let tab = || TabState { request: Some(Default::default()), dirty: true, ..Default::default() };
-    let pane = |column| PaneState { tabs: vec![tab()], active: 0, column };
+    let pane = |column| PaneState { tabs: vec![tab()], column, ..Default::default() };
     let panes = Session { panes: vec![pane(0), pane(1), pane(1)], ..Default::default() };
     let store = cx.update(|cx| state(cx).read(cx).store.clone());
     // Closing saves what was open, so this comes after it.
@@ -503,6 +503,155 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
     let w = start(cx);
     let last = close(cx, w);
     assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (6, 5));
+}
+
+/// A window with a collection of two folders, and requests `a`, `b` and `c` in tabs 2, 3 and 4.
+fn with_tabs(name: &str, cx: &mut TestAppContext) -> (AnyWindowHandle, [api_er_core::Id; 2]) {
+    let w = open(name, cx);
+    let mut c = api_er_core::Collection::new("Shop");
+    let folders = ["One", "Two"].map(|n| {
+        let mut f = api_er_core::Folder::new(n);
+        f.items.push(api_er_core::Item::Request(Box::default()));
+        let id = f.id.clone();
+        c.root.items.push(api_er_core::Item::Folder(f));
+        id
+    });
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.add_collection(c, cx)));
+    for n in ["a", "b", "c"] {
+        let r = api_er_core::Request { name: n.into(), url: "http://x".into(), ..Default::default() };
+        go(state::Go::Request(Box::new(r)), cx);
+    }
+    // What is unsaved would ask before it closes.
+    (w, folders)
+}
+
+fn go(g: state::Go, cx: &mut TestAppContext) {
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(g, cx)));
+    cx.run_until_parked();
+}
+
+/// Draw, do `f`, and return the session a moment later.
+fn after(w: AnyWindowHandle, cx: &mut TestAppContext, f: impl FnOnce(&mut Window, &mut App)) -> Session {
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        f(window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update(|cx| state(cx).read(cx).store.load("session"))
+}
+
+/// The tabs of the first pane as `name` or `name:group`.
+fn names(s: &Session) -> String {
+    let p = &s.panes[0];
+    let name = |t: &TabState| {
+        let group = t.group.map(|g| format!(":{}", p.groups[g].name)).unwrap_or_default();
+        format!("{}{group}", t.request.as_ref().map_or("-", |r| r.name.as_str()))
+    };
+    p.tabs.iter().map(name).collect::<Vec<_>>().join(" ")
+}
+
+#[gpui_kit::test]
+fn tabs_stack_into_groups(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("groups", cx);
+    let tab = |w: &Window, id: usize| w.find(("tab", id)).bounds();
+    // Onto the middle of another: one group, which asks for its name.
+    let s = after(w, cx, |w, cx| {
+        let (a, c) = (tab(w, 2).center(), tab(w, 4).center());
+        w.drag(c, a, cx)
+    });
+    assert_eq!(names(&s), "a:Group c:Group b");
+    after(w, cx, |w, cx| w.input("Pay", cx));
+    let s = after(w, cx, |w, cx| w.press("enter", cx));
+    assert_eq!(names(&s), "a:Pay c:Pay b");
+    // The left end of a tab is a place beside it, and the group's name takes tabs in.
+    let left = |b: Bounds<Pixels>| point(b.left() + px(4.), b.center().y);
+    let s = after(w, cx, |w, cx| w.drag(tab(w, 3).center(), left(tab(w, 4)), cx));
+    assert_eq!(names(&s), "a:Pay b:Pay c:Pay");
+    let chip = |w: &Window| w.find(("group", 5usize)).bounds();
+    let s = after(w, cx, |w, cx| w.drag(tab(w, 4).center(), left(chip(w)), cx));
+    assert_eq!(names(&s), "c a:Pay b:Pay");
+    let s = after(w, cx, |w, cx| w.drag(tab(w, 4).center(), chip(w).center(), cx));
+    assert_eq!(names(&s), "a:Pay b:Pay c:Pay");
+    // Folded, only the tab in front stays.
+    let s = after(w, cx, |w, cx| click(chip(w).center(), w, cx));
+    assert!(s.panes[0].groups[0].folded);
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, _| [2usize, 3, 4].map(|id| w.try_find(("tab", id)).is_some())).unwrap()
+    };
+    assert_eq!(shown(cx), [false, false, true]);
+    let s = after(w, cx, |w, cx| click(chip(w).center(), w, cx));
+    assert!(!s.panes[0].groups[0].folded);
+    assert_eq!(shown(cx), [true; 3]);
+}
+
+#[gpui_kit::test]
+fn a_double_click_closes_one_tab(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("double", cx);
+    go(state::Go::Globals, cx);
+    go(state::Go::Settings, cx);
+    after(w, cx, |w, cx| w.click(("tab", 5usize), cx));
+    let s = after(w, cx, |w, cx| w.double_click(("tab", 5usize), cx));
+    let pages: Vec<_> = s.panes[0].tabs.iter().map(|t| t.page.clone()).collect();
+    assert_eq!(pages, [Page::Request, Page::Request, Page::Request, Page::Settings]);
+}
+
+#[gpui_kit::test]
+fn an_unused_runner_tab_takes_the_next_folder(cx: &mut TestAppContext) {
+    let (w, [one, two]) = with_tabs("runners", cx);
+    for id in [&one, &two, &one, &two] {
+        go(state::Go::Runner(Some(id.clone())), cx);
+    }
+    let s = after(w, cx, |_, _| {});
+    let runners: Vec<_> = s.panes[0].tabs.iter().filter(|t| matches!(t.page, Page::Runner(_))).collect();
+    assert_eq!((runners.len(), &runners[0].page), (1, &Page::Runner(two)));
+}
+
+#[gpui_kit::test]
+fn pinned_tabs_alone_take_one_row(cx: &mut TestAppContext) {
+    let w = open("pins", cx);
+    let tab = |pinned| TabState { request: Some(Default::default()), pinned, ..Default::default() };
+    let store = cx.update(|cx| state(cx).read(cx).store.clone());
+    cx.update_window(w, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    let mut look = |tabs: Vec<TabState>| {
+        let panes = vec![PaneState { tabs, ..Default::default() }];
+        store.save("session", &Session { panes, ..Default::default() }).unwrap();
+        let w = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
+            let shell = cx.new(|cx| shell::Shell::new(window, cx));
+            Root::new(shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (tab, plus) = (window.find(("tab", 2usize)).bounds(), window.find_all("new"));
+            // The sidebar has one as well, further left.
+            let plus =
+                plus.iter().map(|e| e.bounds()).max_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+            let plus = plus.unwrap();
+            window.remove_window();
+            plus.center().y - tab.center().y
+        })
+        .unwrap()
+    };
+    assert!(look(vec![tab(true)]).abs() < px(3.));
+    assert!(look(vec![tab(true), tab(false)]) > px(20.));
+}
+
+#[gpui_kit::test]
+fn the_next_request_opens_on_the_section_picked_last(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("section", cx);
+    let last = |s: &Session| s.panes[0].tabs[s.panes[0].active].section.clone();
+    let s = after(w, cx, |w, cx| click(w.find_all("Headers")[0].bounds().center(), w, cx));
+    assert_eq!(last(&s), "Headers");
+    go(
+        state::Go::Request(Box::new(api_er_core::Request { url: "http://d".into(), ..Default::default() })),
+        cx,
+    );
+    assert_eq!(last(&after(w, cx, |_, _| {})), "Headers");
 }
 
 #[gpui_kit::test]

@@ -5,6 +5,37 @@ use crate::script::{self, Info, ScriptOutput};
 use crate::vars::Scope;
 use crate::{ConsoleLine, Exchange, Inherited, Protocol, Request, TestResult, new_id};
 use chrono::Local;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// What a request on its way is busy with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage {
+    /// The scripts before it.
+    Preparing,
+    /// On the wire: connecting, or waiting for the server.
+    Waiting,
+    /// The scripts after it.
+    Checking,
+}
+
+/// Tells anyone who holds a copy how far a request is.
+#[derive(Clone, Default)]
+pub struct Progress(Arc<AtomicU8>);
+
+impl Progress {
+    fn set(&self, s: Stage) {
+        self.0.store(s as u8, Ordering::Relaxed);
+    }
+    pub fn stage(&self) -> Stage {
+        match self.0.load(Ordering::Relaxed) {
+            0 => Stage::Preparing,
+            1 => Stage::Waiting,
+            _ => Stage::Checking,
+        }
+    }
+}
 
 /// Everything needed to send a request away from the UI thread.
 #[derive(Clone)]
@@ -14,6 +45,7 @@ pub struct Job {
     pub scope: Scope,
     pub defaults: HttpDefaults,
     pub info: Info,
+    pub progress: Progress,
 }
 
 impl Job {
@@ -24,7 +56,7 @@ impl Job {
             iteration: 0,
             iterations: 1,
         };
-        Self { request, inherited, scope, defaults, info }
+        Self { request, inherited, scope, defaults, info, progress: Progress::default() }
     }
 }
 
@@ -64,7 +96,7 @@ async fn run_script(
 /// Never fails: problems end up in `Exchange::error`. The returned scope holds
 /// variable changes made by scripts.
 pub async fn send(job: Job) -> (Exchange, Scope) {
-    let Job { request, inherited, mut scope, defaults, info } = job;
+    let Job { request, inherited, mut scope, defaults, info, progress } = job;
     let mut x = Exchange {
         id: new_id(),
         request_id: request.id.clone(),
@@ -81,6 +113,7 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
     };
 
     if request.protocol == Protocol::Telnet {
+        progress.set(Stage::Waiting);
         crate::telnet::exchange(&request, &scope, &defaults, &mut x).await;
         return (x, scope);
     }
@@ -108,6 +141,7 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
     }
     let prepared = http::prepare(&request, inherited.auth.as_ref(), &scope);
 
+    progress.set(Stage::Waiting);
     let out = http::execute(&request, &prepared, &defaults).await;
     x.sent = out.sent;
     x.timing = out.timing;
@@ -116,6 +150,7 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
         Err(e) => x.error = Some(e.to_string()),
     }
 
+    progress.set(Stage::Checking);
     if let Some(res) = x.response.clone() {
         let post = inherited.post.iter().chain([&request.scripts.post]);
         for code in post.filter(|c| !c.trim().is_empty()) {
