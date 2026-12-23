@@ -114,11 +114,8 @@ impl Skin {
     /// Let what is behind the window through. The request, code and answers stay solid, so
     /// they read the same over anything. `clash`: Windows is light and the app dark, or the
     /// other way round. Its glass then works against the text, so less of it shows.
-    /// `clear` goes from 0 to 1. The side panes lie on top of the backdrop, so they are clearer.
-    fn frost(self, clear: f32, clash: bool) -> Self {
-        let clear = clear.clamp(0.05, 0.9);
-        let solid = |c: f32| 1. - if clash { c * c } else { c };
-        let (bg, glass) = (solid(clear), solid((clear * 1.25).min(0.95)));
+    fn frost(self, clash: bool) -> Self {
+        let (bg, glass) = if clash { (0.86, 0.7) } else { (0.62, 0.5) };
         Self { bg: self.bg.alpha(bg), glass: self.glass.alpha(glass), ..self }
     }
 
@@ -130,10 +127,7 @@ impl Skin {
     fn of(s: &Settings, cx: &App) -> Self {
         let dark = wants_dark(s.look, cx);
         let k = Self::new(dark, &s.accent);
-        if !s.frosted {
-            return k;
-        }
-        k.frost(s.glass_clear, dark != wants_dark(Look::System, cx))
+        if s.frosted { k.frost(dark != wants_dark(Look::System, cx)) } else { k }
     }
 
     fn blend(a: &Self, b: &Self, t: f32) -> Self {
@@ -210,11 +204,10 @@ fn wear(from: Skin, k: Skin, s: &Settings, cx: &mut App) {
     cx.set_global(k);
     install(k, s, cx);
     if from.bg != k.bg {
-        let fade = s.animations;
         // Later: a click in the window may have led here, and it cannot be updated twice at once.
         cx.defer(move |cx| {
             for w in cx.windows() {
-                let _ = w.update(cx, |_, w, _| crate::frost::backdrop(w, k.bg, fade, from.bg.a >= 1.));
+                let _ = w.update(cx, |_, w, _| crate::frost::backdrop(w, k.bg, from.bg.a >= 1.));
             }
         });
     }
@@ -381,16 +374,9 @@ mod tests {
     #[test]
     fn frost_leaves_the_work_solid() {
         for dark in [true, false] {
-            for clash in [true, false] {
-                let mut last = 1.;
-                for clear in [0., 0.4, 0.7, 1.] {
-                    let k = Skin::new(dark, "Lagoon").frost(clear, clash);
-                    // Always a little see-through, and more so with every step.
-                    assert!(k.bg.a < last && k.bg.a > 0. && k.glass.a < 1. && k.glass.a > 0.);
-                    assert_eq!((k.surface.a, k.well.a, k.raised.a, k.text.a), (1., 1., 1., 1.));
-                    last = k.bg.a;
-                }
-            }
+            let k = Skin::new(dark, "Lagoon").frost(false);
+            assert!(k.bg.a < 1. && k.glass.a < 1.);
+            assert_eq!((k.surface.a, k.well.a, k.raised.a, k.text.a), (1., 1., 1., 1.));
         }
     }
 

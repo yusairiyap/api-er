@@ -92,8 +92,6 @@ pub struct Settings {
     pub accent: String,
     /// What is behind the window shows through its frame, blurred.
     pub frosted: bool,
-    /// How clear the frosted glass is, from 0 to 1.
-    pub glass_clear: f32,
     /// 1.0 is 100%.
     pub scale: f32,
     pub code_size: f32,
@@ -128,7 +126,6 @@ impl Default for Settings {
             look: Look::System,
             accent: "Lagoon".into(),
             frosted: false,
-            glass_clear: 0.4,
             scale: 1.0,
             code_size: 13.0,
             animations: true,

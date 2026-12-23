@@ -171,7 +171,6 @@ pub struct SettingsView {
     group: Group,
     scale: Entity<SliderState>,
     code: Entity<SliderState>,
-    clear: Entity<SliderState>,
     timeout: Entity<InputState>,
     proxy: Entity<InputState>,
     history: Entity<InputState>,
@@ -184,8 +183,6 @@ impl SettingsView {
         let s = settings(cx).clone();
         let scale = cx.new(|_| SliderState::new().min(80.).max(160.).step(5.).default_value(s.scale * 100.));
         let code = cx.new(|_| SliderState::new().min(10.).max(20.).step(1.).default_value(s.code_size));
-        let clear =
-            cx.new(|_| SliderState::new().min(5.).max(90.).step(5.).default_value(s.glass_clear * 100.));
         let timeout = input(&(s.timeout_ms / 1000).to_string(), "0 waits forever", window, cx);
         let proxy = input(&s.proxy, "System default", window, cx);
         let history = input(&s.history_limit.to_string(), "200", window, cx);
@@ -230,12 +227,6 @@ impl SettingsView {
                     edit(cx, |s| s.code_size = v);
                 }
             }),
-            cx.subscribe(&clear, |_, _, e: &SliderEvent, cx| {
-                if let SliderEvent::Change(v) = e {
-                    let v = v.start() / 100.;
-                    edit(cx, |s| s.glass_clear = v);
-                }
-            }),
             cx.observe_in(&state(cx), window, |this, _, w, cx| {
                 let now = settings(cx).scale * 100.;
                 if (this.scale.read(cx).value().start() - now).abs() > 0.5 {
@@ -244,7 +235,7 @@ impl SettingsView {
                 cx.notify();
             }),
         ];
-        Self { group: Group::Look, scale, code, clear, timeout, proxy, history, accent, _subs }
+        Self { group: Group::Look, scale, code, timeout, proxy, history, accent, _subs }
     }
 }
 
@@ -306,9 +297,6 @@ impl Render for SettingsView {
                         .into_any_element(),
                 ))
                 .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
-                .when(s.frosted, |d| {
-                    d.child(row("Transparency", slider(&self.clear, format!("{:.0}%", s.glass_clear * 100.))))
-                })
                 .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
                 .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v))),
             Group::Editor => page
