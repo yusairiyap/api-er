@@ -88,22 +88,22 @@ static UNLOCKED: Notify = Notify::const_new();
 const SESSION_SECS: i64 = 12 * 3600;
 
 /// The profile with the lasting access key behind `name`, which can be a profile that only holds
-/// an old session: `work-mfa` next to `work`, or `work` next to `work-long-term`.
-fn key_behind(name: &str, creds: &Ini, config: &Ini) -> Option<(String, Credentials)> {
+/// an old session: `work-mfa` next to `work`, or `work` next to `work-long-term`. The key is
+/// written in the file, or handed out by the program in `credential_process`.
+fn key_behind(name: &str, creds: &Ini, config: &Ini) -> Option<String> {
     let mut names = vec![name.to_owned(), format!("{name}-long-term")];
     names.extend(name.strip_suffix("-mfa").map(str::to_owned));
     names.extend(config.get(name).and_then(|c| c.get("source_profile")).cloned());
-    names.into_iter().find_map(|n| {
-        let c = from_map(creds.get(&n)?).filter(|c| c.token.is_none())?;
-        Some((n, c))
+    names.into_iter().find(|n| match creds.get(n).and_then(from_map) {
+        Some(c) => c.token.is_none(),
+        None => config.get(n).is_some_and(|c| c.contains_key("credential_process")),
     })
 }
 
-fn key_of(profile: &str) -> Option<(String, Credentials)> {
+fn key_of(profile: &str) -> Option<String> {
     let creds = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
     key_behind(named(profile), &creds, &aws_file("AWS_CONFIG_FILE", "config"))
 }
-
 /// The request was refused in a way an MFA code can fix.
 #[derive(Debug)]
 struct WantsMfa(String);
@@ -153,14 +153,28 @@ async fn ask_xml(c: &Credentials, service: &str, host: &str, region: &str, body:
     Ok(text)
 }
 
+/// The first device in the answer that shows codes. Security keys are listed too, but have none.
+fn code_device(xml: &str) -> Option<&str> {
+    xml.split("<member>").filter_map(|m| tag(m, "SerialNumber")).find(|d| d.contains(":mfa/"))
+}
+
+/// The name an authenticator app usually gets: that of the user it belongs to.
+fn usual_device(user: &str) -> Option<String> {
+    let (account, path) = user.split_once(":user/")?;
+    Some(format!("{account}:mfa/{}", path.rsplit('/').next()?))
+}
+
 /// Open a 12 hour session for `profile` with a code from the person's MFA device.
 pub async fn unlock(profile: &str, region: &str, code: &str) -> Result<()> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
         bail!("The MFA code is 6 digits");
     }
-    let (name, key) =
-        key_of(profile).with_context(|| format!("No access key found for {}", named(profile)))?;
+    let name = key_of(profile).with_context(|| format!("No access key found for {}", named(profile)))?;
+    let key = stored(&name).await?;
+    if key.token.is_some() {
+        bail!("Profile {name} gives out a session, not an access key. A code cannot unlock it");
+    }
     let config = aws_file("AWS_CONFIG_FILE", "config");
     let creds = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
     let written = [named(profile), &name]
@@ -170,15 +184,20 @@ pub async fn unlock(profile: &str, region: &str, code: &str) -> Result<()> {
         Some(d) => d,
         None => {
             let list = "Action=ListMFADevices&Version=2010-05-08".to_owned();
-            let help = || {
-                format!("Cannot look up your MFA device. Add mfa_serial to profile {name} in ~/.aws/config")
-            };
-            let xml =
-                ask_xml(&key, "iam", "iam.amazonaws.com", "us-east-1", list).await.with_context(help)?;
-            // Security keys are listed too, but have no codes.
-            let codes = |d: &&str| d.contains(":mfa/");
-            let mut all = xml.split("<member>").filter_map(|m| tag(m, "SerialNumber"));
-            all.find(codes).with_context(help)?.to_owned()
+            let listed = ask_xml(&key, "iam", "iam.amazonaws.com", "us-east-1", list).await.ok();
+            match listed.as_deref().and_then(code_device) {
+                Some(d) => d.to_owned(),
+                // Not everyone may look that up, but everyone may ask who they are.
+                None => {
+                    let who = "Action=GetCallerIdentity&Version=2011-06-15".to_owned();
+                    let xml = ask_xml(&key, "sts", "sts.amazonaws.com", "us-east-1", who).await?;
+                    tag(&xml, "Arn").and_then(usual_device).with_context(|| {
+                        format!(
+                            "Cannot find your MFA device. Add mfa_serial to profile {name} in ~/.aws/config"
+                        )
+                    })?
+                }
+            }
         }
     };
     let region = Some(region.trim()).filter(|r| valid_region(r)).unwrap_or("us-east-1");
@@ -205,12 +224,17 @@ pub async fn unlock(profile: &str, region: &str, code: &str) -> Result<()> {
 
 pub async fn credentials(profile: &str) -> Result<Credentials> {
     let name = named(profile);
-    if let Some((key, _)) = key_of(name)
+    if let Some(key) = key_of(name)
         && let Some((c, until)) = SESSIONS.lock().unwrap().get(&key)
         && *until > Utc::now()
     {
         return Ok(c.clone());
     }
+    stored(name).await
+}
+
+/// What the profile itself gives, without a session opened here.
+async fn stored(name: &str) -> Result<Credentials> {
     if let Some(c) = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials").get(name).and_then(from_map) {
         return Ok(c);
     }
@@ -543,15 +567,19 @@ mod tests {
     fn finds_the_key_behind_a_session() {
         let key = "aws_access_key_id=K\naws_secret_access_key=S\n";
         let creds = parse_ini(&format!(
-            "[work]\n{key}[work-mfa]\n{key}aws_session_token=T\n[home-long-term]\n{key}[home]\n{key}aws_session_token=T\n[lone]\n{key}aws_session_token=T\n"
+            "[work]\n{key}[work-mfa]\n{key}aws_session_token=T\n[home-long-term]\n{key}[home]\n{key}aws_session_token=T\n[lone]\n{key}aws_session_token=T\n[vault-mfa]\n{key}aws_session_token=T\n"
         ));
-        let config = parse_ini("[profile role]\nsource_profile = work\n");
-        let at = |n: &str| key_behind(n, &creds, &config).map(|k| k.0);
+        let config =
+            parse_ini("[profile role]\nsource_profile = work\n[profile vault]\ncredential_process = tool\n");
+        let at = |n: &str| key_behind(n, &creds, &config);
         assert_eq!(at("work").as_deref(), Some("work"));
         assert_eq!(at("work-mfa").as_deref(), Some("work"));
         assert_eq!(at("home").as_deref(), Some("home-long-term"));
         assert_eq!(at("role").as_deref(), Some("work"));
         assert_eq!(at("lone"), None);
+        // The key is not in the file, a program hands it out.
+        assert_eq!(at("vault").as_deref(), Some("vault"));
+        assert_eq!(at("vault-mfa").as_deref(), Some("vault"));
     }
 
     #[test]
@@ -573,6 +601,10 @@ mod tests {
         let x = "<R><Credentials><AccessKeyId>A</AccessKeyId>\n<SessionToken>t/+=</SessionToken></Credentials></R>";
         assert_eq!((tag(x, "AccessKeyId"), tag(x, "SessionToken")), (Some("A"), Some("t/+=")));
         assert_eq!(tag(x, "Message"), None);
+        let x = "<member><SerialNumber>arn:aws:iam::1:u2f/k</SerialNumber></member><member><SerialNumber>arn:aws:iam::1:mfa/me</SerialNumber></member>";
+        assert_eq!(code_device(x), Some("arn:aws:iam::1:mfa/me"));
+        assert_eq!(usual_device("arn:aws:iam::1:user/team/me").as_deref(), Some("arn:aws:iam::1:mfa/me"));
+        assert_eq!(usual_device("arn:aws:sts::1:assumed-role/r/me"), None);
     }
 
     #[test]
