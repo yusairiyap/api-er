@@ -48,9 +48,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: api-er-windows
-      - run: gh release create "$GITHUB_REF_NAME" api-er.exe --repo "$GITHUB_REPOSITORY" --generate-notes
+      - name: Publish, with this version's part of the changelog as notes
+        run: |
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          gh release create "$GITHUB_REF_NAME" api-er.exe --title "api-er ${GITHUB_REF_NAME#v}" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

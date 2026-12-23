@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- The banner in the README. The rules behind it are in BRAND.md. -->
+<meta charset="utf-8">
+<style>
+@font-face { font-family: Figtree; font-weight: 500; src: url(../crates/app/assets/fonts/Figtree-Medium.ttf) }
+@font-face { font-family: Figtree; font-weight: 700; src: url(../crates/app/assets/fonts/Figtree-Bold.ttf) }
+* { margin: 0; box-sizing: border-box }
+html { background: transparent }
+body {
+  width: 1600px; height: 960px; position: relative; overflow: hidden; border-radius: 28px;
+  font: 500 24px Figtree; color: #e9edf6; text-align: center;
+  background:
+    radial-gradient(900px 520px at 50% 62%, #1d6f8a88, transparent 70%),
+    radial-gradient(700px 500px at 8% 100%, #3b5bdb55, transparent 70%),
+    radial-gradient(700px 500px at 94% 96%, #4bc98a40, transparent 70%),
+    linear-gradient(#0b0f19, #111a2b);
+}
+.name { margin-top: 50px; font-weight: 700; font-size: 92px; line-height: 1; letter-spacing: -.035em }
+.name svg { width: 74px; height: 40px; margin: 0 2px -2px }
+.line { margin-top: 18px; font-size: 33px; color: #c3ccde; letter-spacing: -.01em }
+.line b { color: #5fd3a0; font-weight: 700 }
+.shot { position: absolute; border-radius: 14px; overflow: hidden; border: 1px solid #ffffff24; background: #222838;
+  box-shadow: 0 40px 90px -10px #000e, 0 12px 30px #0009 }
+.shot img { display: block; position: absolute }
+.stage { position: absolute; inset: 0; perspective: 2400px }
+.front { width: 1080px; height: 629px; left: 284px; top: 252px; box-shadow: 0 60px 140px -10px #000, 0 0 110px #35b6d13d }
+.front img { width: 100% }
+/* Cut-outs of other pictures: the picture is scaled, then moved so that the part to show is in the frame. */
+.left { width: 540px; height: 310px; left: 24px; top: 576px; transform: rotateY(11deg) rotateZ(-2.5deg) }
+.left img { width: 759px; left: -214px; top: -51px }
+.right { width: 560px; height: 410px; right: 34px; top: 486px; transform: rotateY(-11deg) rotateZ(2.5deg) }
+.right img { width: 1215px; left: -345px; top: -158px }
+</style>
+<div class="name">api<svg viewBox="0 0 74 40"><path d="M8 9 Q37 49 66 9" fill="none" stroke="#5fd3a0" stroke-width="13" stroke-linecap="round"/></svg>er</div>
+<div class="line">The API client that <b>smiles back</b>. Native Rust, one file, no account.</div>
+<div class="stage">
+  <div class="shot front"><img src="../target/pictures/request-dark.png"></div>
+  <div class="shot left"><img src="../target/pictures/load-dark.png"></div>
+  <div class="shot right"><img src="../target/pictures/logs-dark.png"></div>
+</div>

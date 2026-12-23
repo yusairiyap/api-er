@@ -1,29 +1,45 @@
-<p align="center"><img src="crates/app/assets/icon.svg" width="96" alt=""></p>
+<p align="center"><img src="docs/banner.png" alt="api-er: a request and its answer, a load test and live logs"></p>
+
+<p align="center">
+  <a href="https://github.com/yusairiyap/api-er/releases/latest"><b>Download for Windows</b></a>
+  &nbsp;·&nbsp; one 29 MB file &nbsp;·&nbsp; nothing to install &nbsp;·&nbsp; free and MIT licensed
+</p>
 
 # api-er
 
-A small, fast, cheerful API testing tool for Windows. Send a request and the dash in the name smiles or frowns at the answer.
+Test an API and see at once how it went: the dash in the name **smiles when the answer is good and frowns when it is not**. Requests, scripts, load tests and live logs sit in one small window that keeps up with you.
 
-![A request and its answer](docs/request.png)
+## Fast, because it is Rust all the way to the pixels
 
-## What it does
+api-er is a native program. There is no Electron and no browser inside: it is written in Rust and drawn by your graphics card with [GPUI](https://www.gpui.rs).
 
-- **Requests**: HTTP and telnet. Params, auth, headers, body, notes, saved examples, copy as cURL or C#. Paste a cURL command into the address bar.
-- **Scripts** before and after, with Postman's `pm.*` functions.
-- **Responses**: pretty, raw or hex body, headers, tests, a timing waterfall, and a full log ready to copy.
-- **Runner**: run a folder in order or in parallel, with CSV or JSON data. Or load test it and watch speed, errors and spread live.
-- **Logs**: follow files, folders and AWS CloudWatch (live or Logs Insights), together or side by side. Save them with a request. An AWS account with MFA asks for the code.
-- **Tabs**: pin them to their own row, drag to reorder, drag to an edge to split.
-- **Import and export** Postman collections, environments and zips.
-- **Simple or power mode**, light or dark, solid or frosted glass, seven accents or your own, any size.
+| | |
+| --- | --- |
+| **Opens in** | about half a second |
+| **Memory** | about 115 MB with its window open |
+| **Size** | one 29 MB exe |
+| **Account, cloud, telemetry** | none, your requests are files on your disk, secrets encrypted |
 
-![A load test](docs/load.png)
+<sub>Version 1.0.0 with no data yet, measured on one Windows 11 laptop. Yours will differ a little.</sub>
+
+## What you will like
+
+- 🙂 **Answers at a glance.** Status, time, size and tests in one line. Body as pretty, raw or hex, a timing waterfall, and a full log ready to paste into a ticket.
+- 🧳 **Bring your Postman work.** Import collections, environments and zips, and export them again. `pm.*` scripts run before and after a request. Or paste a cURL command into the address bar.
+- 🚀 **Load tests, built in.** Choose the users and the seconds, and watch speed, errors and spread draw themselves live.
+- ✅ **Run a whole folder.** In order or in parallel, with CSV or JSON data. Drag requests to set their turn.
+- 📜 **Logs beside your requests.** Follow files, folders and AWS CloudWatch together, coloured and filtered while they come in.
+- 🔤 **It finishes your sentence.** Variables, `pm.*` and values you sent before are suggested as you type. Rest on a `{{variable}}` to see its value.
+- 🗂️ **Tabs that behave.** Pin, group, drag to an edge to split. Close the app with work unsaved and it is all there next time.
+- 🎨 **Yours to look at.** Light or dark, solid or frosted glass, any accent, any size. Simple mode hides what you do not need, power mode shows it all.
+- 🔌 **Telnet too**, with steps and expected replies, for the machines that never learned HTTP.
 
 ## Get it
 
-Download `api-er.exe` from [Releases](https://github.com/yusairiyap/api-er/releases), or the newest build from the [Actions](https://github.com/yusairiyap/api-er/actions) page. It is one file, nothing to install.
+1. Download `api-er.exe` from the [latest release](https://github.com/yusairiyap/api-er/releases/latest).
+2. Open it. That is all.
 
-To build it yourself on Windows, install [Rust](https://rustup.rs) and the Visual Studio C++ build tools with a Windows SDK, then:
+The exe is not signed yet, so Windows may ask whether you trust it: *More info*, then *Run anyway*. You can also build it yourself. Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools with a Windows SDK, then:
 
 ```
 cargo run --release -p api-er
@@ -42,17 +58,21 @@ cargo run --release -p api-er
 | Ctrl+\\ | Split right |
 | Ctrl+B, Ctrl+E, Ctrl+` | Sidebar, variables, console |
 | Ctrl+O | Import |
-| Ctrl+= Ctrl+- Ctrl+0 | Size |
+| Ctrl+= Ctrl+- Ctrl+0 | Size of the text under the pointer, or of the whole window |
 | Ctrl+Shift+L | Light or dark |
 
 ## Your data
 
 Everything is plain JSON in `%APPDATA%\api-er`. For a portable copy, make a folder called `data` next to the exe.
 
-Secret variables are masked on screen and left out of exports unless you ask, but they are **stored as plain text** in that folder. Prefer short-lived tokens. For CloudWatch, api-er uses your existing AWS profiles and never stores AWS keys.
+**Secrets are encrypted on disk**, with a key Windows keeps for your account: secret variables, passwords and tokens under Auth, and headers, fields and addresses with a telling name such as `Authorization` or `api_key`. They are masked on screen and left out of exports unless you ask. What you type into a body, a script or a note is saved as text, so use a secret `{{variable}}` there.
+
+Because only your Windows account can read them, copied files open on another computer without their secrets. To take those along, export with secrets switched on and keep that file safe: in it they are text.
+
+For CloudWatch, api-er uses your existing AWS profiles and never stores AWS keys.
 
 ## Contributing
 
-Start with [CLAUDE.md](CLAUDE.md). It maps the code for people as well as AI assistants.
+Start with [CLAUDE.md](CLAUDE.md). It maps the code for people as well as AI assistants. What changed is in [CHANGELOG.md](CHANGELOG.md), and how api-er looks in pictures is in [docs/BRAND.md](docs/BRAND.md).
 
 MIT licensed. Bundled fonts (Figtree, JetBrains Mono) are under the SIL Open Font License. Scripts can use moment and lodash, both MIT; their licences are in `crates/core/vendor`.
