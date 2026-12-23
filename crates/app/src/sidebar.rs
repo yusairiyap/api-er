@@ -2,9 +2,10 @@
 
 use crate::state::{Go, settings, state};
 use crate::ui::*;
-use api_er_core::store::HistoryEntry;
+use api_er_core::store::{HistoryEntry, RunEntry, RunLine};
 use api_er_core::{Collection, Environment, Folder, Id, Item, Request, new_id};
 use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::tooltip::Tooltip;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
@@ -23,6 +24,8 @@ pub struct Sidebar {
     open: Option<std::collections::HashSet<Id>>,
     /// The rows that brought, and when.
     fresh: Option<(std::ops::Range<usize>, std::time::Instant)>,
+    /// Groups of the history that someone opened or closed.
+    turned: std::collections::HashSet<String>,
     _subs: [Subscription; 2],
 }
 
@@ -297,7 +300,15 @@ impl Sidebar {
                 }
             }),
         ];
-        Self { side: Side::Collections, filter, current: None, open: None, fresh: None, _subs }
+        Self {
+            side: Side::Collections,
+            filter,
+            current: None,
+            open: None,
+            fresh: None,
+            turned: Default::default(),
+            _subs,
+        }
     }
 
     fn find(&self, cx: &App) -> String {
@@ -630,65 +641,189 @@ impl Sidebar {
         .into_any_element()
     }
 
+    /// Whether a group of the history is open: its two halves are at first, a run is not.
+    fn is_open(&self, id: &str) -> bool {
+        [REQUESTS, RUNS].contains(&id) != self.turned.contains(id)
+    }
+
     fn history(&self, cx: &mut Context<Self>) -> AnyElement {
         let find = self.find(cx);
-        let rows: Vec<HistoryEntry> = state(cx)
-            .read(cx)
+        let hit = |s: &str| find.is_empty() || s.to_lowercase().contains(&find);
+        let s = state(cx).read(cx);
+        let sent: Vec<_> = s
             .history
             .iter()
-            .filter(|h| find.is_empty() || h.request.url.to_lowercase().contains(&find))
-            .cloned()
+            .filter(|h| hit(&h.request.url))
+            .map(|h| Past::Sent(Box::new(h.clone())))
             .collect();
-        if rows.is_empty() {
-            return empty(IconName::Clock, "Requests you send appear here", cx).into_any_element();
+        let mut rows = vec![];
+        if !sent.is_empty() {
+            let open = self.is_open(REQUESTS);
+            rows.push(Past::Group { id: REQUESTS, count: sent.len(), open });
+            if open {
+                rows.extend(sent);
+            }
         }
-        let rows = Rc::new(rows);
-        let today = chrono::Local::now().date_naive();
-        uniform_list("history", rows.len(), move |range, _, cx| {
-            let k = skin(cx);
-            range
-                .filter_map(|i| {
-                    let h = rows.get(i)?;
-                    let when = if h.at.date_naive() == today { "%H:%M" } else { "%d %b" };
-                    let req = h.request.clone();
-                    let url = h.request.url.split("://").last().unwrap_or_default().to_owned();
-                    Some(
-                        h_flex()
-                            .id(i)
-                            .w_full()
-                            .h(rems(2.))
-                            .gap_2()
-                            .px_2()
-                            .rounded(px(7.))
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(k.raised))
-                            .child(div().flex_none().size(rems(0.45)).rounded_full().bg(if h.ok {
-                                k.good
-                            } else {
-                                k.bad
-                            }))
-                            .child(badge(h.request.badge(), cx))
-                            .child(div().flex_1().min_w_0().truncate().child(url))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(k.muted)
-                                    .child(h.at.format(when).to_string()),
-                            )
-                            .on_click(move |_, _, cx| {
-                                // A copy: opening the past must not touch the saved request.
-                                let r = Request { id: new_id(), ..req.clone() };
-                                go(Go::Request(Box::new(r)), cx)
-                            }),
-                    )
-                })
-                .collect()
-        })
+        // A run is found by its name, or by the requests in it, which then show.
+        let mut runs = vec![];
+        for r in &s.runs {
+            let named = hit(&r.name);
+            let found = |l: &RunLine| r.requests.get(l.item).is_some_and(|q| hit(&q.name) || hit(&q.url));
+            let lines: Vec<usize> = (0..r.lines.len()).filter(|i| named || found(&r.lines[*i])).collect();
+            if named || !lines.is_empty() {
+                runs.push((r.clone(), lines, self.is_open(&r.id) || !named));
+            }
+        }
+        if !runs.is_empty() {
+            let open = self.is_open(RUNS);
+            rows.push(Past::Group { id: RUNS, count: runs.len(), open });
+            for (r, lines, unfolded) in runs.into_iter().filter(|_| open) {
+                rows.push(Past::Run(r.clone(), unfolded));
+                if unfolded {
+                    rows.extend(lines.into_iter().map(|i| Past::Line(r.clone(), i)));
+                }
+            }
+        }
+        if rows.is_empty() {
+            let (i, words) = if find.is_empty() {
+                (IconName::Clock, "Requests you send and runs appear here")
+            } else {
+                (IconName::Search, "Nothing found")
+            };
+            return empty(i, words, cx).into_any_element();
+        }
+        uniform_list(
+            "history",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range.filter_map(|i| Some(this.past(i, rows.get(i)?, cx))).collect()
+            }),
+        )
         .size_full()
         .into_any_element()
     }
+
+    fn past(&self, ix: usize, row: &Past, cx: &mut Context<Self>) -> AnyElement {
+        let k = skin(cx);
+        let line = |indent: f32| {
+            h_flex()
+                .id(("past", ix))
+                .test_support()
+                .w_full()
+                .h(rems(2.))
+                .gap_2()
+                .pr_2()
+                .pl(rems(indent))
+                .rounded(px(7.))
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(k.raised))
+        };
+        let arrow = |open: bool| {
+            icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                .xsmall()
+                .text_color(k.muted)
+        };
+        let dot =
+            |ok: bool| div().flex_none().size(rems(0.45)).rounded_full().bg(if ok { k.good } else { k.bad });
+        let small = |t: String| div().flex_none().text_xs().text_color(k.muted).child(t);
+        let when = |at: &chrono::DateTime<chrono::Local>| {
+            let today = at.date_naive() == chrono::Local::now().date_naive();
+            at.format(if today { "%H:%M" } else { "%d %b" }).to_string()
+        };
+        let turn = |id: String| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.turned.remove(&id) {
+                    this.turned.insert(id.clone());
+                }
+                cx.notify();
+            })
+        };
+        // A copy: opening the past must not touch the saved request.
+        let again = |r: &Request| {
+            let r = r.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                go(Go::Request(Box::new(Request { id: new_id(), ..r.clone() })), cx)
+            }
+        };
+        match row {
+            Past::Group { id, count, open } => line(0.4)
+                .child(arrow(*open))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(*id))
+                .child(small(count.to_string()))
+                .on_click(turn(id.to_string()))
+                .into_any_element(),
+            Past::Sent(h) => {
+                let url = h.request.url.split("://").last().unwrap_or_default().to_owned();
+                line(1.)
+                    .child(dot(h.ok))
+                    .child(badge(h.request.badge(), cx))
+                    .child(div().flex_1().min_w_0().truncate().child(url))
+                    .child(small(when(&h.at)))
+                    .on_click(again(&h.request))
+                    .into_any_element()
+            }
+            Past::Run(r, open) => {
+                let mut words = format!("{} sent, {} failed", r.sent, r.failed);
+                if let Some(a) = r.average_ms {
+                    words += &format!(", {} on average", ms(a));
+                }
+                let folder = r.folder.clone();
+                line(1.)
+                    .child(arrow(*open))
+                    .child(dot(r.failed == 0))
+                    .child(
+                        icon(if r.load { IconName::Gauge } else { IconName::ListChecks })
+                            .small()
+                            .text_color(k.muted),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
+                    .child(small(format!("{}/{}", r.sent - r.failed.min(r.sent), r.sent)))
+                    .child(small(when(&r.at)))
+                    .tooltip(move |w, cx| Tooltip::new(words.clone()).build(w, cx))
+                    .on_click(turn(r.id.clone()))
+                    .context_menu(move |m, _, cx| {
+                        let folder = folder.clone();
+                        let there = state(cx).read(cx).collection_of(&folder).is_some();
+                        m.item(
+                            PopupMenuItem::new("Open in runner")
+                                .icon(icon(IconName::ListChecks))
+                                .disabled(!there)
+                                .on_click(move |_, _, cx| go(Go::Runner(Some(folder.clone())), cx)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Past::Line(r, at) => {
+                let l = &r.lines[*at];
+                let Some(q) = r.requests.get(l.item) else { return div().into_any_element() };
+                line(2.5)
+                    .child(dot(l.ok))
+                    .child(badge(q.badge(), cx))
+                    .child(div().flex_1().min_w_0().truncate().child(q.name.clone()))
+                    .child(small(ms(l.ms)))
+                    .on_click(again(q))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// The two halves of the history.
+const REQUESTS: &str = "Requests";
+const RUNS: &str = "Runner";
+
+/// A row of the history.
+enum Past {
+    Group {
+        id: &'static str,
+        count: usize,
+        open: bool,
+    },
+    Sent(Box<HistoryEntry>),
+    Run(Rc<RunEntry>, bool),
+    /// An answer of a run.
+    Line(Rc<RunEntry>, usize),
 }
 
 pub fn new_collection(window: &mut Window, cx: &mut App) {

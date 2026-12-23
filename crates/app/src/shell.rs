@@ -1201,7 +1201,7 @@ impl Shell {
         };
         let lit = |id: &'static str, on: bool, el: Stateful<Div>, cx: &App| {
             if !on {
-                return el.into_any_element();
+                return el.test_support().into_any_element();
             }
             let key = SharedString::from(format!("lit-{id}"));
             animate(key, 220, el, cx, move |d, t| d.bg(k.accent.opacity(0.16 * t)))

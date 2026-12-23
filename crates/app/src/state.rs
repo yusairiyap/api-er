@@ -2,7 +2,7 @@
 
 use crate::ui::*;
 use api_er_core::complete::{Known, known};
-use api_er_core::store::{HistoryEntry, Settings, Store};
+use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
 use std::collections::HashSet;
@@ -46,6 +46,8 @@ pub struct AppState {
     pub environments: Vec<Environment>,
     pub globals: Vec<Var>,
     pub history: Vec<HistoryEntry>,
+    /// What the runner did, newest first.
+    pub runs: Vec<Rc<RunEntry>>,
     pub logs: Vec<LogSource>,
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
@@ -57,6 +59,10 @@ impl EventEmitter<Go> for AppState {}
 /// Console entries keep whole bodies, so cap them.
 const CONSOLE_LIMIT: usize = 500;
 
+/// Past runs to keep, and answers of each.
+const RUNS: usize = 50;
+const RUN_LINES: usize = 500;
+
 pub fn init(store: Store, cx: &mut App) {
     let settings: Settings = store.load("settings");
     crate::theme::init(&settings, cx);
@@ -66,6 +72,7 @@ pub fn init(store: Store, cx: &mut App) {
         environments: store.environments(),
         globals: store.load("globals"),
         history: store.load("history"),
+        runs: store.load::<Vec<RunEntry>>("runs").into_iter().map(Rc::new).collect(),
         logs: store.load("logs"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
@@ -339,10 +346,27 @@ impl AppState {
         cx.notify();
     }
 
+    fn save_runs(&mut self, cx: &mut Context<Self>) {
+        let runs: Vec<&RunEntry> = self.runs.iter().map(|r| &**r).collect();
+        let r = self.store.save("runs", &runs);
+        self.check(r, cx);
+        cx.notify();
+    }
+
+    pub fn record_run(&mut self, mut run: RunEntry, cx: &mut Context<Self>) {
+        run.lines.truncate(RUN_LINES);
+        run.requests.iter_mut().for_each(|r| r.examples.clear());
+        self.runs.insert(0, Rc::new(run));
+        self.runs.truncate(RUNS.min(self.settings.history_limit));
+        self.save_runs(cx);
+    }
+
     pub fn clear_history(&mut self, cx: &mut Context<Self>) {
         self.history.clear();
         let r = self.store.save("history", &self.history);
         self.check(r, cx);
+        self.runs.clear();
+        self.save_runs(cx);
         cx.notify();
     }
 

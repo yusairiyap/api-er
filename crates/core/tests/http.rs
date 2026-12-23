@@ -194,7 +194,14 @@ async fn functional_run_carries_variables_and_stops() {
         scope: job(get(""), &url).scope,
         defaults: HttpDefaults::default(),
     };
-    let spec = FunctionalSpec { iterations: 3, delay_ms: 0, stop_on_error: true, parallel: 1, data: vec![] };
+    let spec = FunctionalSpec {
+        iterations: 3,
+        delay_ms: 0,
+        stop_on_error: true,
+        parallel: 1,
+        warm_up: false,
+        data: vec![],
+    };
     let seen = Arc::new(Mutex::new(vec![]));
     let s = seen.clone();
     let scope = functional(plan(vec![a, get("/b/{{n}}")]), spec.clone(), Cancel::default(), move |e| {
@@ -220,6 +227,46 @@ async fn functional_run_carries_variables_and_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_warm_up_goes_first_and_alone() {
+    let url = server().await;
+    let plan = |path| Plan {
+        items: vec![(get(path), Inherited::default())],
+        scope: job(get(""), &url).scope,
+        defaults: HttpDefaults::default(),
+    };
+    let spec = FunctionalSpec {
+        iterations: 4,
+        delay_ms: 0,
+        stop_on_error: false,
+        parallel: 4,
+        warm_up: true,
+        data: vec![],
+    };
+    let seen = Arc::new(Mutex::new(vec![]));
+    let s = seen.clone();
+    functional(plan("/slow"), spec, Cancel::default(), move |e| {
+        s.lock().unwrap().push(match e {
+            Event::Started { iteration, .. } => (iteration, false),
+            Event::Done { iteration, .. } => (iteration, true),
+        })
+    })
+    .await;
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    // Answered before the others go out, and those still go out together.
+    assert_eq!(seen[..5], [(0, false), (0, true), (1, false), (2, false), (3, false)]);
+
+    // Under load it comes on top and leaves no trace, in the time either.
+    let stats = Arc::new(Mutex::new(LoadStats::default()));
+    let spec = LoadSpec { users: 2, load: Load::Requests(4), ramp_s: 0, think_ms: 0, warm_up: true };
+    let began = std::time::Instant::now();
+    load(plan("/slow"), spec, Cancel::default(), stats.clone()).await;
+    let took = began.elapsed().as_secs_f64();
+    let s = stats.lock().unwrap();
+    assert_eq!((s.total.count(), s.warming, s.done), (4, false, true));
+    assert!(took - s.elapsed_s > 0.25, "{took} {}", s.elapsed_s);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn load_test_counts_every_request() {
     let url = server().await;
     let plan = Plan {
@@ -228,7 +275,7 @@ async fn load_test_counts_every_request() {
         defaults: HttpDefaults::default(),
     };
     let stats = Arc::new(Mutex::new(LoadStats::default()));
-    let spec = LoadSpec { users: 8, load: Load::Requests(400), ramp_s: 0, think_ms: 0 };
+    let spec = LoadSpec { users: 8, load: Load::Requests(400), ramp_s: 0, think_ms: 0, warm_up: false };
     load(plan, spec, Cancel::default(), stats.clone()).await;
     let s = stats.lock().unwrap();
     assert!(s.done);

@@ -624,6 +624,44 @@ fn an_unused_runner_tab_takes_the_next_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn runs_are_kept_in_the_history(cx: &mut TestAppContext) {
+    use api_er_core::store::{RunEntry, RunLine};
+    let (w, [one, _]) = with_tabs("runs", cx);
+    let run = RunEntry {
+        id: "run".into(),
+        at: chrono::Local::now(),
+        folder: one,
+        name: "One".into(),
+        load: false,
+        sent: 2,
+        failed: 1,
+        average_ms: Some(12.),
+        requests: vec![api_er_core::Request {
+            name: "Pay".into(),
+            url: "http://pay".into(),
+            ..Default::default()
+        }],
+        lines: [true, false].map(|ok| RunLine { item: 0, status: 200, ok, ms: 12. }).to_vec(),
+    };
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.record_run(run.clone(), cx)));
+    let kept: Vec<RunEntry> = cx.update(|cx| state(cx).read(cx).store.load("runs"));
+    assert_eq!(kept, [run]);
+    after(w, cx, |w, cx| w.click("History", cx));
+    let rows = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, w, _| (0..9usize).filter(|i| w.try_find(("past", *i)).is_some()).count())
+            .unwrap()
+    };
+    // The group and the run in it, which opens to its answers.
+    assert_eq!(rows(cx), 2);
+    after(w, cx, |w, cx| w.click(("past", 1usize), cx));
+    assert_eq!(rows(cx), 4);
+    let s = after(w, cx, |w, cx| w.click(("past", 3usize), cx));
+    assert!(names(&s).ends_with("Pay"));
+    after(w, cx, |w, cx| w.click(("past", 0usize), cx));
+    assert_eq!(rows(cx), 1);
+}
+
+#[gpui_kit::test]
 fn a_colour_of_ones_own(cx: &mut TestAppContext) {
     let w = open("accent", cx);
     go(state::Go::Settings, cx);

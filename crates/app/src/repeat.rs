@@ -75,6 +75,7 @@ impl Repeat {
             delay_ms: num(&self.delay, cx) as u64,
             stop_on_error: false,
             parallel: num(&self.parallel, cx).clamp(1, 100),
+            warm_up: false,
             data: vec![],
         };
         self.cancel.cancel();

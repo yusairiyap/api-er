@@ -1,14 +1,16 @@
-//! What came back: body, headers, tests, timing and the full log.
+//! What came back: body, headers, tests, timing and the full log. In a tab, or in a popup.
 
 use crate::log_text::LogText;
 use crate::mood::{Mood, mood};
-use crate::state::settings;
+use crate::state::{Go, settings, state};
 use crate::ui::*;
 use api_er_core::telnet::{hex_dump, printable};
 use api_er_core::{Exchange, Protocol, transcript};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
+    /// What was sent. Only where the request is not beside it.
+    Sent,
     Body,
     Headers,
     Tests,
@@ -27,6 +29,9 @@ pub struct SaveExample(pub Rc<Exchange>);
 
 pub struct ResponseView {
     x: Option<Rc<Exchange>>,
+    /// On its own, away from the request.
+    alone: bool,
+    sent: Entity<EditorState>,
     example: bool,
     tab: Tab,
     show_as: As,
@@ -45,6 +50,8 @@ impl ResponseView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             x: None,
+            alone: false,
+            sent: editor("", "json", window, cx),
             example: false,
             tab: Tab::Body,
             show_as: As::Pretty,
@@ -103,6 +110,15 @@ impl ResponseView {
             e.set_highlighter(lang, cx);
             e.set_value(text, window, cx);
         });
+        if self.alone {
+            let body = &x.sent.body;
+            let json = body.trim_start().starts_with(['{', '[']);
+            let text = if json { transcript::pretty(body) } else { body.clone() };
+            self.sent.update(cx, |e, cx| {
+                e.set_highlighter(if json { "json" } else { "text" }, cx);
+                e.set_value(text, window, cx);
+            });
+        }
         let redact = settings(cx).redact_logs;
         self.log.set(transcript::full(&x, redact), window, cx);
     }
@@ -139,7 +155,11 @@ impl ResponseView {
             h_flex().gap_1().text_sm().text_color(k.muted).child(icon(i).xsmall()).child(t)
         };
         let failed = x.tests.iter().filter(|t| !t.passed).count();
-        let mut tabs = vec![(Tab::Body, "Body", None)];
+        let mut tabs = vec![];
+        if self.alone && x.protocol == Protocol::Http {
+            tabs.push((Tab::Sent, "Request", None));
+        }
+        tabs.push((Tab::Body, if self.alone { "Response" } else { "Body" }, None));
         if x.protocol == Protocol::Http {
             tabs.push((Tab::Headers, "Headers", None));
         }
@@ -252,7 +272,10 @@ impl ResponseView {
                             .on_click(cx.listener(|this, _, w, cx| this.save_body(w, cx))),
                     )
                     .when(
-                        !self.example && x.protocol == Protocol::Http && settings(cx).tools.examples,
+                        !self.alone
+                            && !self.example
+                            && x.protocol == Protocol::Http
+                            && settings(cx).tools.examples,
                         |d| {
                             d.child(
                                 tool("example", IconName::BookOpen, "Save as example").on_click(
@@ -262,6 +285,42 @@ impl ResponseView {
                         },
                     ),
             )
+            .into_any_element()
+    }
+
+    fn sent_tab(&self, x: &Exchange, cx: &App) -> AnyElement {
+        let k = skin(cx);
+        let url = x.sent.url.clone();
+        v_flex()
+            .size_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .mx_4()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_start()
+                    .rounded(px(9.))
+                    .bg(k.raised)
+                    .text_sm()
+                    .child(badge(&x.sent.method, cx))
+                    .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(url.clone()))
+                    .child(
+                        tool("copy-url", IconName::Copy, "Copy URL")
+                            .xsmall()
+                            .on_click(move |_, w, cx| copy(url.clone(), "URL", w, cx)),
+                    ),
+            )
+            .child(if x.sent.body.is_empty() {
+                div().px_4().text_sm().text_color(k.muted).child("Sent without a body").into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.sent).readonly(true).bordered(false).h(relative(1.)))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -528,6 +587,59 @@ pub fn save_file(name: &str, data: Vec<u8>, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+/// One answer in a dialog, to read or to copy as a log.
+pub fn popup(x: Rc<Exchange>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| {
+        let mut v = ResponseView::new(window, cx);
+        v.alone = true;
+        v.show(x.clone(), cx);
+        v
+    });
+    let st = state(cx);
+    window.open_dialog(cx, move |d, window, cx| {
+        let k = skin(cx);
+        let saved = st.read(cx).saved(&x.request_id).cloned();
+        let high = (window.viewport_size().height * 0.6).min(rems(36.).to_pixels(window.rem_size()));
+        let x = x.clone();
+        d.title(x.name.clone()).w(px(900.)).child(
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .h(high)
+                        .rounded(px(10.))
+                        .bg(k.well)
+                        .border_1()
+                        .border_color(k.border)
+                        .overflow_hidden()
+                        .child(view.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .when_some(saved, |d, r| {
+                            d.child(Button::new("open").label("Open request").on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let r = Box::new(r.clone());
+                                state(cx).update(cx, |s, cx| s.go(Go::Request(r), cx));
+                            }))
+                        })
+                        .child(
+                            Button::new("copy")
+                                .primary()
+                                .icon(icon(IconName::Copy))
+                                .label("Copy log")
+                                .on_click(move |_, w, cx| {
+                                    let text = transcript::full(&x, settings(cx).redact_logs);
+                                    copy(text, "Full log", w, cx)
+                                }),
+                        ),
+                ),
+        )
+    });
+}
+
 impl Render for ResponseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(x) = self.x.clone() else {
@@ -538,11 +650,12 @@ impl Render for ResponseView {
         }
         if (self.tab == Tab::Tests && x.tests.is_empty() && x.console.is_empty())
             || (self.tab == Tab::Timing && self.example)
-            || (self.tab == Tab::Headers && x.protocol == Protocol::Telnet)
+            || (matches!(self.tab, Tab::Headers | Tab::Sent) && x.protocol == Protocol::Telnet)
         {
             self.tab = Tab::Body;
         }
         let content = match self.tab {
+            Tab::Sent => self.sent_tab(&x, cx),
             Tab::Body => self.body_tab(&x, cx),
             Tab::Headers => self.headers_tab(&x, cx),
             Tab::Tests => self.tests_tab(&x, cx),
@@ -551,18 +664,21 @@ impl Render for ResponseView {
                 .size_full()
                 .relative()
                 .child(self.log.view().bordered(false))
-                .child(
-                    div().absolute().top_1().right_4().child(
-                        Button::new("copy-log")
-                            .primary()
-                            .small()
-                            .icon(icon(IconName::Copy))
-                            .label("Copy log")
-                            .on_click(
-                                cx.listener(|this, _, w, cx| copy(this.log.text(cx), "Full log", w, cx)),
-                            ),
-                    ),
-                )
+                // A popup has this button at its foot.
+                .when(!self.alone, |d| {
+                    d.child(
+                        div().absolute().top_1().right_4().child(
+                            Button::new("copy-log")
+                                .primary()
+                                .small()
+                                .icon(icon(IconName::Copy))
+                                .label("Copy log")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| copy(this.log.text(cx), "Full log", w, cx)),
+                                ),
+                        ),
+                    )
+                })
                 .into_any_element(),
         };
         let key = SharedString::from(format!("{}-{:?}", x.id, self.tab));
@@ -578,6 +694,55 @@ impl Render for ResponseView {
 
 #[cfg(test)]
 mod tests {
+    use super::{ResponseView, Tab, popup};
+    use api_er_core::Exchange;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use std::rc::Rc;
+
+    #[gpui_kit::test]
+    fn an_answer_on_its_own(cx: &mut TestAppContext) {
+        let main = crate::window_tests::open("popup", cx);
+        let x: Exchange = serde_json::from_value(serde_json::json!({
+            "id": "x", "request_id": "r", "name": "Pay", "protocol": "http", "at": chrono::Local::now(),
+            "sent": { "method": "POST", "url": "http://a/pay", "headers": [["A", "b"]], "body": "{\"n\":1}" },
+            "timing": api_er_core::Timing::default(), "error": null,
+            "response": api_er_core::Response { status: 200, body: b"{\"ok\":true}".into(), ..Default::default() },
+        }))
+        .unwrap();
+        let x = Rc::new(x);
+        let one = x.clone();
+        cx.update_window(main, |_, window, cx| {
+            popup(one, window, cx);
+            (0..2).for_each(|_| window.render_frame(cx));
+            assert!(window.find("answer").bounds().size.height > px(300.));
+        })
+        .unwrap();
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let v = cx.new(|cx| {
+                let mut v = ResponseView::new(window, cx);
+                v.alone = true;
+                v.show(x, cx);
+                v
+            });
+            view = Some(v.clone());
+            gpui_kit::base::Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            for tab in [Tab::Sent, Tab::Body, Tab::Headers, Tab::Timing, Tab::Log] {
+                view.update(cx, |v, _| v.tab = tab);
+                window.render_frame(cx);
+                assert_eq!(view.read(cx).tab, tab);
+            }
+            let v = view.read(cx);
+            assert_eq!(v.sent.read(cx).value().to_string(), "{\n  \"n\": 1\n}");
+            assert!(v.log.text(cx).contains("POST http://a/pay"));
+        })
+        .unwrap();
+    }
+
     #[test]
     fn markup_is_indented() {
         let out = super::indent_markup("<?xml?><a><b x=\"1\">hi</b><c/></a>");

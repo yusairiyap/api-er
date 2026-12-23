@@ -1,7 +1,7 @@
 //! Everything api-er remembers, as readable JSON files in one folder.
 //!
 //! ```text
-//! settings.json  session.json  globals.json  history.json  logs.json
+//! settings.json  session.json  globals.json  history.json  runs.json  logs.json
 //! collections/<id>.json   environments/<id>.json
 //! ```
 
@@ -244,6 +244,36 @@ pub struct HistoryEntry {
     pub ok: bool,
     pub ms: f64,
     pub request: Request,
+}
+
+/// A past run of the runner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunEntry {
+    pub id: Id,
+    pub at: chrono::DateTime<chrono::Local>,
+    /// What was run: a collection, a folder or a request.
+    pub folder: Id,
+    pub name: String,
+    /// A load test. Its lines are the averages of each request.
+    #[serde(default)]
+    pub load: bool,
+    pub sent: usize,
+    pub failed: usize,
+    #[serde(default)]
+    pub average_ms: Option<f64>,
+    /// The requests as they were, once each.
+    pub requests: Vec<Request>,
+    pub lines: Vec<RunLine>,
+}
+
+/// One answer of a run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunLine {
+    /// Its place in `requests`.
+    pub item: usize,
+    pub status: u16,
+    pub ok: bool,
+    pub ms: f64,
 }
 
 #[derive(Clone)]

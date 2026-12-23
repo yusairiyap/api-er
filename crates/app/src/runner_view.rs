@@ -1,15 +1,15 @@
 //! Run a folder of requests in order, or put it under load and watch it live.
 
 use crate::kv::{PickWhat, pick};
-use crate::log_text::LogText;
 use crate::mood::{Mood, mood};
-use crate::response_view::save_file;
-use crate::state::{Go, settings, state};
+use crate::response_view::{popup, save_file};
+use crate::state::{settings, state};
 use crate::ui::*;
 use api_er_core::runner::*;
 use api_er_core::send::{Progress, Stage};
+use api_er_core::store::{RunEntry, RunLine};
 use api_er_core::vars::VarMap;
-use api_er_core::{Exchange, Id, Inherited, Request, transcript};
+use api_er_core::{Exchange, Id, Inherited, Request, new_id};
 use gpui_kit::component::chart::{AreaChart, BarChart};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
@@ -74,6 +74,8 @@ pub struct RunnerView {
     pub title: String,
     items: Vec<Entry>,
     load: bool,
+    /// Leave the first request out of the times: a server that slept answers it late.
+    warm_up: bool,
     // Functional
     iterations: Entity<InputState>,
     delay: Entity<InputState>,
@@ -92,6 +94,11 @@ pub struct RunnerView {
     cancel: Cancel,
     running: bool,
     results: Vec<(usize, Rc<Exchange>)>,
+    /// Where the answer to the very first request is in `results`.
+    first: Option<usize>,
+    /// For the history: what runs, and since when.
+    ran: Vec<Request>,
+    began: chrono::DateTime<chrono::Local>,
     flights: Flights,
     /// What each item of the running plan is called, with its badge.
     names: Vec<(String, String)>,
@@ -136,6 +143,7 @@ impl RunnerView {
             title,
             items: reqs.into_iter().map(|req| Entry { req, on: true }).collect(),
             load: false,
+            warm_up: false,
             iterations: input("1", "1", window, cx),
             delay: input("0", "0", window, cx),
             parallel: input("1", "1", window, cx),
@@ -151,6 +159,9 @@ impl RunnerView {
             cancel: Cancel::default(),
             running: false,
             results: vec![],
+            first: None,
+            ran: vec![],
+            began: chrono::Local::now(),
             flights: Flights::default(),
             names: vec![],
             planned: 0,
@@ -236,9 +247,13 @@ impl RunnerView {
             delay_ms: num(&self.delay, cx),
             stop_on_error: self.stop_on_error,
             parallel: num(&self.parallel, cx).max(1) as usize,
+            warm_up: self.warm_up,
             data: self.data.clone(),
         };
         self.results.clear();
+        self.first = None;
+        self.ran = plan.items.iter().map(|(r, _)| r.clone()).collect();
+        self.began = chrono::Local::now();
         self.flights.clear();
         self.names = plan.items.iter().map(|(r, _)| (r.badge().to_owned(), r.name.clone())).collect();
         self.planned = plan.items.len() * spec.iterations;
@@ -259,9 +274,7 @@ impl RunnerView {
                 }
                 let _ = this.update(cx, |this, cx| {
                     for e in batch {
-                        let Some((i, x)) = this.flights.track(e) else { continue };
-                        state(cx).update(cx, |s, cx| s.record(x.clone(), None, cx));
-                        this.results.push((i, x));
+                        this.take(e, cx);
                     }
                     cx.notify();
                 });
@@ -270,6 +283,7 @@ impl RunnerView {
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
                 this.flights.clear();
+                this.remember(cx);
                 if let (true, true, Some(after)) = (this.keep_vars, sequential, after) {
                     let f = this.folder.clone();
                     state(cx).update(cx, |s, cx| s.apply_scope(&f, &before, &after, cx));
@@ -278,6 +292,70 @@ impl RunnerView {
             });
         }));
         cx.notify();
+    }
+
+    fn take(&mut self, e: Event, cx: &mut Context<Self>) {
+        if matches!(e, Event::Done { iteration: 0, item: 0, .. }) {
+            self.first = Some(self.results.len());
+        }
+        let Some((i, x)) = self.flights.track(e) else { return };
+        state(cx).update(cx, |s, cx| s.record(x.clone(), None, cx));
+        self.results.push((i, x));
+    }
+
+    /// Put the run that ended in the history.
+    fn remember(&self, cx: &mut Context<Self>) {
+        let load = self.stats.as_ref().filter(|_| self.load).map(|s| s.lock().unwrap().clone());
+        let (sent, failed, average_ms, lines) = match load {
+            Some(s) => {
+                let line = |(item, (_, h, errors)): (usize, &(String, Histogram, u64))| RunLine {
+                    item,
+                    status: 0,
+                    ok: *errors == 0,
+                    ms: h.mean(),
+                };
+                let lines = s.per_request.iter().enumerate().filter(|(_, r)| r.1.count() > 0).map(line);
+                let n = s.total.count() as usize;
+                (n, s.errors as usize, (n > 0).then(|| s.total.mean()), lines.collect())
+            }
+            None => {
+                let line = |(_, x): &(usize, Rc<Exchange>)| {
+                    let item = self.ran.iter().position(|r| r.id == x.request_id)?;
+                    Some(RunLine { item, status: x.status(), ok: x.ok(), ms: x.timing.total_ms })
+                };
+                let failed = self.results.iter().filter(|r| !r.1.ok()).count();
+                let lines: Vec<_> = self.results.iter().filter_map(line).collect();
+                (self.results.len(), failed, self.average(), lines)
+            }
+        };
+        if sent == 0 {
+            return;
+        }
+        let run = RunEntry {
+            id: new_id(),
+            at: self.began,
+            folder: self.folder.clone(),
+            name: self.title.clone(),
+            load: self.load,
+            sent,
+            failed,
+            average_ms,
+            requests: self.ran.clone(),
+            lines,
+        };
+        state(cx).update(cx, |s, cx| s.record_run(run, cx));
+    }
+
+    /// The answer that says nothing about speed.
+    fn warm(&self) -> Option<usize> {
+        self.first.filter(|_| self.warm_up)
+    }
+
+    /// Of the times that count.
+    fn average(&self) -> Option<f64> {
+        let warm = self.warm();
+        let counts = self.results.iter().enumerate().filter(|(i, _)| Some(*i) != warm);
+        spread(&counts.map(|(_, r)| r.1.timing.total_ms).collect::<Vec<_>>()).map(|s| s.average)
     }
 
     /// Redraw while something is under way, so its clock runs.
@@ -304,7 +382,10 @@ impl RunnerView {
             load: if self.by_time { Load::Seconds(n) } else { Load::Requests(n as usize) },
             ramp_s: num(&self.ramp, cx),
             think_ms: num(&self.think, cx),
+            warm_up: self.warm_up,
         };
+        self.ran = plan.items.iter().map(|(r, _)| r.clone()).collect();
+        self.began = chrono::Local::now();
         let stats = Arc::new(Mutex::new(LoadStats::default()));
         self.stats = Some(stats.clone());
         self.running = true;
@@ -315,6 +396,9 @@ impl RunnerView {
                 let done = run.is_finished();
                 let alive = this.update(cx, |this, cx| {
                     this.running = !done;
+                    if done {
+                        this.remember(cx);
+                    }
                     cx.notify();
                 });
                 if done || alive.is_err() {
@@ -447,7 +531,18 @@ impl RunnerView {
                     },
                 )))
             })
-            .child(form)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(form)
+                    .child(div().h(rems(0.5)))
+                    .child(toggle("warm", "First request is a warm-up", self.warm_up, |t, v| t.warm_up = v))
+                    .child(div().text_xs().text_color(k.muted).child(if self.load {
+                        "One request goes ahead of the test and is not counted."
+                    } else {
+                        "Its time is left out of the average."
+                    })),
+            )
             .child(
                 Button::new("go")
                     .map(|b| if self.running { b.danger() } else { b.primary() })
@@ -482,8 +577,8 @@ impl RunnerView {
         }
         let good = self.results.iter().filter(|r| r.1.ok()).count();
         let bad = self.results.len() - good;
-        let times: Vec<f64> = self.results.iter().map(|r| r.1.timing.total_ms).collect();
-        let avg = spread(&times).map_or("–".into(), |s| ms(s.average));
+        let avg = self.average().map_or("–".into(), ms);
+        let warm = self.warm().and_then(|i| self.results.get(i)).map(|r| r.1.clone());
         let tests = self.results.iter().flat_map(|r| &r.1.tests);
         let (tp, tn) = tests.fold((0, 0), |(p, n), t| (p + t.passed as usize, n + 1));
         let this = cx.entity();
@@ -575,13 +670,24 @@ impl RunnerView {
                                         div().flex_none().max_w(rems(18.)).truncate().child(x.name.clone()),
                                     )
                                     .child(div().flex_1().min_w_0().truncate().text_color(k.bad).child(why))
+                                    .when(warm.as_ref().is_some_and(|w| Rc::ptr_eq(w, &x)), |d| {
+                                        d.child(
+                                            div()
+                                                .id("warm-up")
+                                                .test_support()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(k.muted)
+                                                .child("warm-up"),
+                                        )
+                                    })
                                     .child(div().text_color(k.muted).child(if x.status() > 0 {
                                         x.status().to_string()
                                     } else {
                                         String::new()
                                     }))
                                     .child(div().w(rems(5.)).text_right().child(ms(x.timing.total_ms)))
-                                    .on_click(move |_, w, cx| show_log(x2.clone(), w, cx)),
+                                    .on_click(move |_, w, cx| popup(x2.clone(), w, cx)),
                             )
                         })
                         .collect()
@@ -621,10 +727,10 @@ impl RunnerView {
 
     fn save_csv(&self, window: &mut Window, cx: &mut Context<Self>) {
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut out = String::from("round,name,method,url,status,ms,ok,error\r\n");
-        for (i, x) in &self.results {
+        let mut out = String::from("round,name,method,url,status,ms,ok,error,warm_up\r\n");
+        for (at, (i, x)) in self.results.iter().enumerate() {
             out += &format!(
-                "{},{},{},{},{},{:.1},{},{}\r\n",
+                "{},{},{},{},{},{:.1},{},{},{}\r\n",
                 i + 1,
                 q(&x.name),
                 x.sent.method,
@@ -632,7 +738,8 @@ impl RunnerView {
                 x.status(),
                 x.timing.total_ms,
                 x.ok(),
-                q(x.error.as_deref().unwrap_or(""))
+                q(x.error.as_deref().unwrap_or("")),
+                self.warm() == Some(at)
             );
         }
         save_file("run.csv", out.into_bytes(), window, cx);
@@ -645,6 +752,17 @@ impl RunnerView {
                 .into_any_element();
         };
         let s = stats.lock().unwrap().clone();
+        if s.warming {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(k.muted)
+                .child(mood("warming", Mood::Busy, 3., cx))
+                .child("Warming up, the test starts after this answer")
+                .into_any_element();
+        }
         let muted = |t: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t);
         // The second in progress is incomplete, so leave it out until the end.
         let full = if s.done || s.ticks.len() < 2 { s.ticks.len() } else { s.ticks.len() - 1 };
@@ -829,39 +947,6 @@ pub fn tile(value: String, label: &'static str, color: Hsla, cx: &App) -> Div {
         .child(div().text_xs().text_color(skin(cx).muted).child(label))
 }
 
-/// The full log of one exchange in a dialog, ready to copy.
-pub fn show_log(x: Rc<Exchange>, window: &mut Window, cx: &mut App) {
-    let text = transcript::full(&x, settings(cx).redact_logs);
-    let log = LogText::new(&text, window, cx);
-    let st = state(cx);
-    window.open_dialog(cx, move |d, _, cx| {
-        let (text, id, st) = (text.clone(), x.request_id.clone(), st.clone());
-        let saved = st.read(cx).saved(&id).cloned();
-        d.title(x.name.clone()).w(px(820.)).child(
-            v_flex().gap_3().child(div().h(rems(28.)).child(log.view())).child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .when_some(saved, |d, r| {
-                        let st = st.clone();
-                        d.child(Button::new("open").label("Open request").on_click(move |_, w, cx| {
-                            w.close_dialog(cx);
-                            let r = Box::new(r.clone());
-                            st.update(cx, |s, cx| s.go(Go::Request(r), cx));
-                        }))
-                    })
-                    .child(
-                        Button::new("copy")
-                            .primary()
-                            .icon(icon(IconName::Copy))
-                            .label("Copy log")
-                            .on_click(move |_, w, cx| copy(text.clone(), "Full log", w, cx)),
-                    ),
-            ),
-        )
-    });
-}
-
 impl Drop for RunnerView {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -883,5 +968,62 @@ impl Render for RunnerView {
                 self.functional_results(cx)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, RunnerView, state};
+    use api_er_core::runner::Event;
+    use api_er_core::{Exchange, Request, Timing};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn a_warm_up_stays_out_of_the_average(cx: &mut TestAppContext) {
+        crate::window_tests::open("warm-up", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let v = cx.new(|cx| RunnerView::new("none".into(), window, cx));
+            v.update(cx, |v, _| {
+                let req = Request { id: "r".into(), ..Default::default() };
+                v.ran = vec![req.clone()];
+                v.items.push(Entry { req, on: true });
+            });
+            view = Some(v.clone());
+            gpui_kit::base::Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        // The first one sent is the second to come back.
+        for (iteration, ms) in [(1, 20.), (0, 9000.), (2, 40.)] {
+            let x: Exchange = serde_json::from_value(serde_json::json!({
+                "id": "x", "request_id": "r", "name": "", "protocol": "http", "at": chrono::Local::now(),
+                "sent": api_er_core::Sent::default(), "timing": Timing { total_ms: ms, ..Default::default() },
+                "error": null, "response": api_er_core::Response { status: 200, ..Default::default() },
+            }))
+            .unwrap();
+            let done = Event::Done { iteration, item: 0, exchange: Box::new(x) };
+            view.update(cx, |v, cx| v.take(done, cx));
+        }
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).average(), Some(9060. / 3.));
+            assert!(window.try_find("warm-up").is_none());
+            // Also for a run that is over.
+            view.update(cx, |v, cx| {
+                v.warm_up = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).average(), Some(30.));
+            assert!(window.try_find("warm-up").is_some());
+            assert_eq!(state(cx).read(cx).console.len(), 3);
+
+            // The history gets the run with the average that counts.
+            view.update(cx, |v, cx| v.remember(cx));
+            let run = state(cx).read(cx).runs[0].clone();
+            assert_eq!((run.sent, run.failed, run.average_ms, run.lines.len()), (3, 0, Some(30.), 3));
+        })
+        .unwrap();
     }
 }

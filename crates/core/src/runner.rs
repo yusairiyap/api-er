@@ -49,6 +49,8 @@ pub struct FunctionalSpec {
     pub stop_on_error: bool,
     /// 1 runs in order and carries variables forward. More sends that many at once.
     pub parallel: usize,
+    /// The very first request wakes the server up: the others wait until it is answered.
+    pub warm_up: bool,
     /// One row per iteration; the last row repeats if there are more iterations.
     pub data: Vec<VarMap>,
 }
@@ -114,7 +116,8 @@ pub async fn functional(
             job.info.iterations = total;
             let started = Event::Started { iteration: iter, item, progress: job.progress.clone() };
             let done = move |x: Exchange| Event::Done { iteration: iter, item, exchange: Box::new(x) };
-            if spec.parallel > 1 {
+            let warming = spec.warm_up && (iter, item) == (0, 0);
+            if spec.parallel > 1 && !warming {
                 let permit = gate.clone().acquire_owned().await.expect("gate stays open");
                 // The wait may have been for the one that failed.
                 if stop() {
@@ -137,7 +140,7 @@ pub async fn functional(
                 tokio::select! {
                     (x, after) = send(job) => {
                         if !x.ok() { failed.store(true, Ordering::Relaxed); }
-                        scope = after;
+                        if spec.parallel <= 1 { scope = after; }
                         on(done(x));
                     }
                     _ = cancel.cancelled() => break 'all,
@@ -191,6 +194,8 @@ pub struct LoadSpec {
     /// Spread the start of the users over this many seconds.
     pub ramp_s: u64,
     pub think_ms: u64,
+    /// Send the first request once before the clock starts, and count it nowhere.
+    pub warm_up: bool,
 }
 
 /// Log-scaled latency histogram: constant memory, about 3% error.
@@ -286,6 +291,8 @@ pub struct LoadStats {
     /// First few distinct failures, for the "why" list.
     pub failures: Vec<(String, u64)>,
     pub elapsed_s: f64,
+    /// The request before the test is out.
+    pub warming: bool,
     pub done: bool,
 }
 
@@ -342,6 +349,15 @@ pub async fn load(plan: Plan, spec: LoadSpec, cancel: Cancel, stats: Arc<Mutex<L
     if plan.items.is_empty() {
         stats.lock().unwrap().done = true;
         return;
+    }
+    if spec.warm_up {
+        stats.lock().unwrap().warming = true;
+        let (req, inh) = plan.items[0].clone();
+        tokio::select! {
+            _ = send(Job::new(req, inh, plan.scope.clone(), plan.defaults.clone())) => {}
+            _ = cancel.cancelled() => {}
+        }
+        stats.lock().unwrap().warming = false;
     }
     let start = Instant::now();
     let issued = Arc::new(AtomicUsize::new(0));
