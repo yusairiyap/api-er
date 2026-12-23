@@ -103,7 +103,7 @@ pub struct RunnerView {
     items: Vec<Entry>,
     /// The order someone put them in. Empty: as in the collection.
     order: Vec<Id>,
-    list: ScrollHandle,
+    list: UniformListScrollHandle,
     /// Where the dragged one would go: before the item with this number.
     gap: Option<usize>,
     load: bool,
@@ -179,7 +179,7 @@ impl RunnerView {
             title,
             items: reqs.into_iter().map(|req| Entry { req, on: true }).collect(),
             order: vec![],
-            list: ScrollHandle::new(),
+            list: UniformListScrollHandle::new(),
             gap: None,
             load: false,
             warm_up: false,
@@ -498,7 +498,7 @@ impl RunnerView {
         });
     }
 
-    fn setup(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn setup(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let k = skin(cx);
         let this = cx.entity();
         let field = |label: &'static str, e: &Entity<InputState>| {
@@ -622,23 +622,74 @@ impl RunnerView {
                     .label(if self.running { "Stop" } else { "Start" })
                     .on_click(cx.listener(|this, _, w, cx| this.start(w, cx))),
             )
-            .child(self.requests(cx))
+            .child(self.requests(window, cx))
             .into_any_element()
     }
 
     /// What runs, from top to bottom. Dragging a request changes when it is its turn.
-    fn requests(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn requests(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let k = skin(cx);
-        let this = cx.entity();
         let count = self.items.len();
+        let turns: Rc<Vec<usize>> = Rc::new(
+            self.items
+                .iter()
+                .scan(0, |n, e| {
+                    *n += e.on as usize;
+                    Some(*n)
+                })
+                .collect(),
+        );
+        let rows = uniform_list(
+            "items",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range.filter_map(|i| this.request(i, *turns.get(i)?, cx)).collect::<Vec<_>>()
+            }),
+        );
+        let row = window.rem_size() * ITEM;
+        let list = self.list.0.borrow().base_handle.clone();
+        let gap = self.gap.filter(|_| cx.has_active_drag());
+        let line = gap.map(|g| {
+            let line = div().absolute().left_0().right_0().h(px(2.)).rounded_full().bg(k.accent);
+            let at = row * g as f32 + list.offset().y;
+            line.top(at.min(list.bounds().size.height - px(2.)).max(px(0.)))
+        });
+        div()
+            .id("list")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(rows.track_scroll(&self.list).size_full())
+            .children(line)
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragRow>, _, cx| {
+                let at = e.event.position;
+                let gap = (at.y - e.bounds.top() - list.offset().y) / row;
+                let gap = gap.round().clamp(0., count as f32) as usize;
+                let gap = e.bounds.contains(&at).then_some(gap);
+                if this.gap != gap {
+                    this.gap = gap;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, d: &DragRow, _, cx| {
+                if let Some(gap) = this.gap {
+                    this.put(d.from, gap, cx)
+                }
+            }))
+            .test_support()
+    }
+
+    /// One of them, with its turn among those that run.
+    fn request(&self, i: usize, turn: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let k = skin(cx);
+        let e = self.items.get(i)?;
+        let this = cx.entity();
         let custom = !self.order.is_empty();
-        let mut turn = 0;
-        let rows = self.items.iter().enumerate().map(|(i, e)| {
-            turn += e.on as usize;
-            let drag = DragRow { from: i, name: e.req.name.clone().into() };
-            let this = this.clone();
+        let drag = DragRow { from: i, name: e.req.name.clone().into() };
+        Some(
             h_flex()
                 .id(("item", i))
+                .w_full()
                 .h(rems(ITEM))
                 .flex_none()
                 .gap_2()
@@ -687,37 +738,8 @@ impl RunnerView {
                             ))
                         })
                 })
-                .test_support()
-        });
-        let gap = self.gap.filter(|_| cx.has_active_drag());
-        let line = gap.map(|g| {
-            let line = div().absolute().left_0().right_0().h(px(2.)).rounded_full().bg(k.accent);
-            line.top(rems(ITEM * g as f32)).when(g == count, |d| d.mt(px(-2.)))
-        });
-        let inner = v_flex().relative().children(rows).children(line).on_drag_move(cx.listener(
-            move |this, e: &DragMoveEvent<DragRow>, _, cx| {
-                let at = e.event.position;
-                let row = e.bounds.size.height / count.max(1) as f32;
-                let gap = ((at.y - e.bounds.top()) / row).round().clamp(0., count as f32) as usize;
-                let gap = this.list.bounds().contains(&at).then_some(gap);
-                if this.gap != gap {
-                    this.gap = gap;
-                    cx.notify();
-                }
-            },
-        ));
-        v_flex()
-            .id("list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.list)
-            .on_drop(cx.listener(|this, d: &DragRow, _, cx| {
-                if let Some(gap) = this.gap {
-                    this.put(d.from, gap, cx)
-                }
-            }))
-            .child(inner)
+                .test_support(),
+        )
     }
 
     fn functional_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1104,14 +1126,14 @@ impl Drop for RunnerView {
 }
 
 impl Render for RunnerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.items.is_empty() {
             return empty(IconName::ListChecks, "This folder has no requests to run", cx).into_any_element();
         }
         h_flex()
             .size_full()
             .items_stretch()
-            .child(self.setup(cx))
+            .child(self.setup(window, cx))
             .child(div().flex_1().min_w_0().h_full().child(if self.load {
                 self.load_results(cx)
             } else {

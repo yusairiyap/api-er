@@ -30,6 +30,7 @@ mod transfer;
 mod tray;
 mod ui;
 mod usage;
+mod wheel;
 #[cfg(test)]
 mod window_tests;
 mod wizard;

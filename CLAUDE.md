@@ -38,6 +38,7 @@ crates/app    the window
   float.rs      menus and tooltips: ours, so they are themed and fade out too
   env_menu.rs   the environment picker with its search
   zoom.rs       Ctrl with +, - or the wheel over an editor, an answer or a log: the size of that text
+  wheel.rs      how far a notch of the mouse wheel goes
   usage.rs      processor and memory in the status bar
   soft.rs       text that does not fit a field: faded where it is cut, glides under the pointer
   tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there

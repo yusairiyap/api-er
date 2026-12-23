@@ -225,6 +225,7 @@ pub struct SettingsView {
     group: Group,
     scale: Entity<SliderState>,
     code: Entity<SliderState>,
+    wheel: Entity<SliderState>,
     timeout: Entity<InputState>,
     proxy: Entity<InputState>,
     history: Entity<InputState>,
@@ -238,6 +239,7 @@ impl SettingsView {
         let s = settings(cx).clone();
         let scale = cx.new(|_| SliderState::new().min(80.).max(160.).step(5.).default_value(s.scale * 100.));
         let code = cx.new(|_| SliderState::new().min(LEAST).max(MOST).step(1.).default_value(s.code_size));
+        let wheel = cx.new(|_| SliderState::new().min(1.).max(5.).step(0.5).default_value(s.wheel));
         let timeout = input(&(s.timeout_ms / 1000).to_string(), "0 waits forever", window, cx);
         let proxy = input(&s.proxy, "System default", window, cx);
         let history = input(&s.history_limit.to_string(), "200", window, cx);
@@ -282,6 +284,12 @@ impl SettingsView {
                     edit(cx, |s| s.scale = v);
                 }
             }),
+            cx.subscribe(&wheel, |_, _, e: &SliderEvent, cx| {
+                if let SliderEvent::Change(v) = e {
+                    let v = v.start();
+                    edit(cx, |s| s.wheel = v);
+                }
+            }),
             cx.subscribe(&code, |_, _, e: &SliderEvent, cx| {
                 if let SliderEvent::Change(v) = e {
                     let v = v.start();
@@ -310,7 +318,7 @@ impl SettingsView {
                 cx.notify();
             }),
         ];
-        Self { group: Group::Look, scale, code, timeout, proxy, history, accent, base, _subs }
+        Self { group: Group::Look, scale, code, wheel, timeout, proxy, history, accent, base, _subs }
     }
 }
 
@@ -398,6 +406,7 @@ impl Render for SettingsView {
                 ))
                 .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
                 .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
+                .child(row("Scroll speed", slider(&self.wheel, format!("{}x", s.wheel))))
                 .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v)))
                 .child(row(
                     "Scroll fields on hover",

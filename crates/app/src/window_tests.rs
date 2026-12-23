@@ -962,6 +962,39 @@ fn requests_run_in_the_order_they_are_dragged_to(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_wheel_goes_as_far_as_the_setting_says(cx: &mut TestAppContext) {
+    let w = open("wheel", cx);
+    let mut c = api_er_core::Collection::new("Shop");
+    for n in 0..200 {
+        let r = api_er_core::Request { name: format!("r{n}"), ..Default::default() };
+        c.root.items.push(api_er_core::Item::Request(Box::new(r)));
+    }
+    let id = c.root.id.clone();
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.add_collection(c, cx)));
+    go(state::Go::Runner(Some(id)), cx);
+    let mut turn = |speed: f32| {
+        cx.update(|cx| state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.wheel = speed)));
+        let top = |w: &Window| {
+            let (i, at) = (0..200usize).find_map(|i| Some((i, w.try_find(("item", i))?.bounds()))).unwrap();
+            f32::from(at.top() - at.size.height * i as f32)
+        };
+        let (mut before, mut now) = (0., 0.);
+        after(w, cx, |w, cx| {
+            before = top(w);
+            let position = w.find("list").bounds().center();
+            w.pointer_move(position, None, cx);
+            let delta = gpui_kit::ScrollDelta::Lines(point(0., -3.));
+            let e = gpui_kit::ScrollEvent { position, delta, ..Default::default() };
+            w.dispatch_event(gpui_kit::InputEvent::to_platform_input(e), cx);
+        });
+        after(w, cx, |w, _| now = top(w));
+        before - now
+    };
+    let (once, twice) = (turn(1.), turn(2.));
+    assert!(once > 40. && (twice - once * 2.).abs() < 1., "{once} {twice}");
+}
+
+#[gpui_kit::test]
 fn a_double_click_beside_the_tabs_opens_a_request(cx: &mut TestAppContext) {
     let (w, _) = with_tabs("room", cx);
     let twice = |w: &mut Window, cx: &mut App| {

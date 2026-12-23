@@ -97,6 +97,8 @@ pub struct Settings {
     /// 1.0 is 100%.
     pub scale: f32,
     pub code_size: f32,
+    /// How many times further the wheel goes than Windows asks for.
+    pub wheel: f32,
     pub animations: bool,
     /// Text that does not fit its field moves with the pointer over it.
     pub glide: bool,
@@ -141,6 +143,7 @@ impl Default for Settings {
             frosted: false,
             scale: 1.0,
             code_size: 13.0,
+            wheel: 2.0,
             animations: true,
             glide: true,
             mode: Mode::Simple,

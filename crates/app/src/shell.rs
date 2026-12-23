@@ -2145,6 +2145,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(0., cx)))
             .on_action(|_: &FlipLook, _, cx| flip_look(cx))
             .on_drop(|f: &ExternalPaths, w, cx| transfer::import_files(f.paths().to_vec(), w, cx))
+            .child(crate::wheel::watch(cx))
             .child(crate::zoom::watch(cx))
             .child(self.title_bar(cx))
             .child(

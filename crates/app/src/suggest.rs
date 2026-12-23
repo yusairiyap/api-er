@@ -266,6 +266,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(Lists::default());
     crate::float::init(cx);
     crate::zoom::init(cx);
+    crate::wheel::init(cx);
     soft::init(cx);
     peek::init(cx);
 }
