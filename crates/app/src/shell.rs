@@ -80,7 +80,7 @@ const MAX_PANES: usize = 4;
 /// Height of the title bar in rems.
 const TITLE_HEIGHT: f32 = 2.7;
 /// Space around each card, in pixels.
-const GUTTER: f32 = 3.;
+pub const GUTTER: f32 = 3.;
 
 #[derive(Clone)]
 enum Content {
@@ -1478,42 +1478,51 @@ impl Render for Shell {
             }
             body = body.child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(col));
         }
+        // A closed pane is hidden, not left out, so it comes back at the size it had.
+        let side = |open: bool, size: Pixels, range: std::ops::Range<Pixels>| {
+            resizable_panel().visible(open).fixed().size(size).size_range(range)
+        };
         let work = v_resizable("work")
             .child(
                 resizable_panel()
                     .child(div().relative().size_full().child(body).children(self.drop_tint(None, cx))),
             )
-            .when_some(self.console.clone(), |d, c| {
-                d.child(resizable_panel().size(px(260.)).size_range(px(120.)..px(900.)).child(slide(
-                    "console-in",
-                    0.,
-                    28.,
-                    div().size_full().p(px(GUTTER)).child(c),
-                    cx,
-                )))
-            });
+            .child(
+                side(self.console.is_some(), px(260.), px(120.)..px(900.)).children(
+                    self.console
+                        .clone()
+                        .map(|c| slide("console-in", 0., 28., div().size_full().p(px(GUTTER)).child(c), cx)),
+                ),
+            );
         let main = h_resizable("main")
-            .when(s.sidebar_open, |d| {
-                d.child(resizable_panel().size(px(280. * s.scale)).size_range(px(180.)..px(640.)).child(
-                    slide(
-                        "sidebar-in",
-                        -28.,
-                        0.,
-                        div().size_full().p(px(GUTTER)).child(self.sidebar.clone()),
-                        cx,
-                    ),
-                ))
-            })
+            .child(side(s.sidebar_open, px(280. * s.scale), px(180.)..px(640.)).child(slide(
+                "sidebar-in",
+                -28.,
+                0.,
+                div().size_full().p(px(GUTTER)).child(self.sidebar.clone()),
+                cx,
+            )))
             .child(resizable_panel().child(work))
-            .when_some(vars, |d, v| {
-                d.child(
-                    resizable_panel()
-                        // Wide enough to read values, without squeezing the request in a small window.
-                        .size(px(440. * s.scale).min(window.viewport_size().width * 0.32))
-                        .size_range(px(240.)..px(760.))
-                        .child(slide("vars-in", 28., 0., div().size_full().p(px(GUTTER)).child(v), cx)),
+            .child(
+                // Wide enough to read values, without squeezing the request in a small window.
+                side(
+                    vars.is_some(),
+                    px(440. * s.scale).min(window.viewport_size().width * 0.32),
+                    px(240.)..px(760.),
                 )
-            });
+                .children(vars.map(|v| {
+                    slide(
+                        "vars-in",
+                        28.,
+                        0.,
+                        div()
+                            .size_full()
+                            .p(px(GUTTER))
+                            .child(div().id("vars-pane").test_support().size_full().child(v)),
+                        cx,
+                    )
+                })),
+            );
         base.key_context("Shell")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Send, w, cx| {

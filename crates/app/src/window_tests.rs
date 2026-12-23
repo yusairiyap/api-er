@@ -274,13 +274,44 @@ fn everything_settles_where_it_would_without_animations(cx: &mut TestAppContext)
         frames(cx, &|w, cx| w.press("ctrl-e", cx))
     };
     assert_eq!(frames(cx, &on(true)), still);
-    frames(cx, &on(false));
-    // Reopening shares the width out anew, so compare like with like.
-    again(cx);
-    let reopened = again(cx);
-    frames(cx, &on(true));
-    // Away and back: the pane slides in and ends in the same place.
-    assert_eq!(again(cx), reopened);
+    // Away and back: the pane slides in and ends in the same place, at the same width.
+    assert_eq!(again(cx), still);
+}
+
+#[gpui_kit::test]
+fn a_pane_comes_back_at_the_width_it_had(cx: &mut TestAppContext) {
+    let w = open("widths", cx);
+    let press = |cx: &mut TestAppContext, keys: &[&str]| {
+        for key in keys {
+            cx.update_window(w, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        for _ in 0..3 {
+            cx.update_window(w, |_, window, cx| window.render_frame(cx)).unwrap();
+            cx.run_until_parked();
+        }
+        cx.update_window(w, |_, window, _| window.try_find("vars-pane").map(|e| e.bounds())).unwrap()
+    };
+    let first = press(cx, &[]).unwrap();
+    cx.update_window(w, |_, window, cx| {
+        let edge = point(first.left() - px(shell::GUTTER), first.center().y);
+        window.drag(edge, edge - point(px(90.), px(0.)), cx);
+    })
+    .unwrap();
+    let wide = press(cx, &[]).unwrap();
+    assert!((wide.size.width - first.size.width - px(90.)).abs() < px(6.), "{first:?} {wide:?}");
+    assert_eq!(press(cx, &["ctrl-e"]), None);
+    assert_eq!(press(cx, &["ctrl-e"]), Some(wide));
+    // The other panes come and go without touching it, open or closed.
+    assert_eq!(press(cx, &["ctrl-b"]), Some(wide));
+    assert_eq!(press(cx, &["ctrl-e", "ctrl-b", "ctrl-e"]), Some(wide));
+    let low = press(cx, &["ctrl-`"]).unwrap();
+    assert_eq!((low.left(), low.size.width), (wide.left(), wide.size.width));
+    assert_eq!(press(cx, &["ctrl-`"]), Some(wide));
 }
 
 #[gpui_kit::test]
