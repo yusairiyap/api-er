@@ -2,10 +2,10 @@
 
 use crate::kv::{PickWhat, pick};
 use crate::response_view::save_file;
-use crate::state::{settings, state};
+use crate::state::state;
 use crate::ui::*;
 use api_er_core::postman;
-use api_er_core::{Collection, Environment, Id};
+use api_er_core::{Collection, Environment, Id, Request};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::switch::Switch;
@@ -167,11 +167,26 @@ impl Render for ExportForm {
     }
 }
 
-/// Something harmless to press Send on.
-pub fn add_samples(cx: &mut App) {
-    let json = include_str!("../assets/samples.json");
-    match postman::import("samples.json", json.as_bytes()) {
-        Ok(i) => state(cx).update(cx, |s, cx| s.absorb(i, cx)),
-        Err(e) => debug_assert!(false, "samples: {e:#} {}", settings(cx).scale),
+const SAMPLES: &str = include_str!("../assets/samples.json");
+
+/// Something harmless to press Send on. Gives the first sample, and never adds them twice.
+pub fn add_samples(cx: &mut App) -> Option<Request> {
+    let i = postman::import("samples.json", SAMPLES.as_bytes()).ok()?;
+    let name = i.collections.first()?.root.name.clone();
+    state(cx).update(cx, |s, cx| {
+        if !s.collections.iter().any(|c| c.root.name == name) {
+            s.absorb(i, cx);
+        }
+        let c = s.collections.iter().find(|c| c.root.name == name)?;
+        c.requests(None).first().map(|r| (*r).clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn samples_can_be_read() {
+        let i = api_er_core::postman::import("samples.json", super::SAMPLES.as_bytes()).unwrap();
+        assert!(!i.collections[0].requests(None).is_empty());
     }
 }

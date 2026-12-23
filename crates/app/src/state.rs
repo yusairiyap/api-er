@@ -100,8 +100,10 @@ impl AppState {
         if (s.verify_tls, &s.proxy) != (before.verify_tls, &before.proxy) {
             api_er_core::http::reset_clients();
         }
-        let looks =
-            |s: &Settings| (s.look, s.accent.clone(), s.scale.to_bits(), s.code_size.to_bits(), s.animations);
+        let looks = |s: &Settings| {
+            let sizes = (s.scale.to_bits(), s.code_size.to_bits());
+            (s.look, s.accent.clone(), s.frosted, sizes, s.animations)
+        };
         if looks(&s) != looks(&before) {
             cx.defer(move |cx| crate::theme::apply(&s, cx));
         }

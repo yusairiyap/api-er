@@ -254,10 +254,13 @@ impl Shell {
     }
 
     fn open_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let w = cx.new(Wizard::new);
-        cx.subscribe_in(&w, window, |this, _, _: &Finished, window, cx| {
+        let w = cx.new(|cx| Wizard::new(window, cx));
+        cx.subscribe_in(&w, window, |this, _, done: &Finished, window, cx| {
             this.wizard = None;
             this.focus.focus(window, cx);
+            if let Some(r) = &done.0 {
+                this.open_request(r.clone(), window, cx);
+            }
             // Leave them looking at something they can send.
             if this.panes.iter().all(|p| p.tabs.is_empty()) {
                 let first = state(cx)
@@ -776,7 +779,7 @@ impl Shell {
         // For equal space above and below the row: no bottom border, which is invisible here,
         // and room for the line Windows draws over the window's top edge.
         let edge = if cfg!(windows) { px(1.) } else { px(0.) };
-        TitleBar::new().bg(k.bg).h(rems(TITLE_HEIGHT)).border_b_0().pt(edge).child(
+        TitleBar::new().bg(transparent_black()).h(rems(TITLE_HEIGHT)).border_b_0().pt(edge).child(
             h_flex()
                 .size_full()
                 .pl_1()
@@ -1248,9 +1251,41 @@ impl Shell {
             .into_any_element()
     }
 
-    /// An empty pane: the wordmark and the two ways to begin.
+    /// An empty pane: the ways to begin, and what was sent last.
     fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let k = skin(cx);
+        let mut last: Vec<Request> = vec![];
+        for h in &state(cx).read(cx).history {
+            if last.len() == 5 {
+                break;
+            }
+            if !last.iter().any(|r| (&r.method, &r.url) == (&h.request.method, &h.request.url)) {
+                last.push(h.request.clone());
+            }
+        }
+        let mut recent = vec![];
+        for (i, r) in last.into_iter().enumerate() {
+            let url = r.url.split("://").last().unwrap_or_default().to_owned();
+            recent.push(
+                h_flex()
+                    .id(("recent", i))
+                    .w_full()
+                    .h(rems(2.1))
+                    .gap_2()
+                    .px_3()
+                    .rounded(px(7.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(k.raised))
+                    .child(badge(r.badge(), cx))
+                    .child(div().flex_1().min_w_0().truncate().child(url))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        // A copy, as from the history: the saved request stays as it is.
+                        let r = Request { id: api_er_core::new_id(), ..r.clone() };
+                        this.open_request(r, w, cx)
+                    })),
+            );
+        }
         let hint = |keys: &'static str, what: &'static str| {
             h_flex()
                 .gap_3()
@@ -1263,6 +1298,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_6()
+            .px_4()
             .child(wordmark(2.6, Mood::Happy, "welcome", cx))
             .child(
                 h_flex()
@@ -1283,6 +1319,15 @@ impl Shell {
                             .on_click(|_, w, cx| transfer::import(w, cx)),
                     ),
             )
+            .when(!recent.is_empty(), |d| {
+                d.child(
+                    v_flex()
+                        .w_full()
+                        .max_w(rems(28.))
+                        .child(div().px_3().pb_1().text_xs().text_color(k.muted).child("Sent lately"))
+                        .children(recent),
+                )
+            })
             .child(
                 v_flex()
                     .gap_1()
@@ -1394,7 +1439,7 @@ impl Render for Shell {
         let base = v_flex().size_full().bg(k.bg).text_color(k.text).font_family(crate::theme::UI_FONT);
         if let Some(w) = &self.wizard {
             return base
-                .child(TitleBar::new().bg(k.bg))
+                .child(TitleBar::new().bg(transparent_black()).border_b_0())
                 .child(div().flex_1().min_h_0().child(w.clone()))
                 .into_any_element();
         }

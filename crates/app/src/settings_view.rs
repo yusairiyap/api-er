@@ -29,6 +29,17 @@ pub fn look_picker(cx: &App) -> Div {
     )
 }
 
+/// A solid window, or one that lets what is behind it through.
+pub fn window_picker(cx: &App) -> Div {
+    segmented(
+        "window",
+        [(false, "Solid".into()), (true, "Frosted".into())],
+        settings(cx).frosted,
+        cx,
+        |v, _, cx| edit(cx, |s| s.frosted = v),
+    )
+}
+
 pub fn accent_picker(cx: &App) -> Div {
     let k = skin(cx);
     let now = settings(cx).accent.clone();
@@ -285,6 +296,7 @@ impl Render for SettingsView {
                         .child(div().w(rems(6.5)).child(Input::new(&self.accent).small()))
                         .into_any_element(),
                 ))
+                .child(row("Window", h_flex().child(window_picker(cx)).into_any_element()))
                 .child(row("Interface size", slider(&self.scale, format!("{:.0}%", s.scale * 100.))))
                 .child(row("Animations", toggle("anim", s.animations, |s, v| s.animations = v))),
             Group::Editor => page
@@ -373,7 +385,7 @@ impl Render for SettingsView {
                         .child(
                             Button::new("again")
                                 .ghost()
-                                .label("Show the welcome tour")
+                                .label("Show the start screen")
                                 .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Wizard, cx))),
                         ),
                 ),

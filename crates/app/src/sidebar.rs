@@ -734,7 +734,7 @@ impl Render for Sidebar {
             .p_2()
             .gap_2()
             .rounded(px(12.))
-            .bg(k.well)
+            .bg(k.glass)
             .child(
                 h_flex()
                     .gap_1()

@@ -59,7 +59,7 @@ cargo fmt --all
 - Calling `update` on an entity that is already updating panics. If a child may call back into its parent, use `cx.defer` or `window.defer`.
 - Dialog builders run on every frame. Create inputs before `open_dialog`, not inside it.
 - Pre-request scripts see the request as written, with `{{variables}}` unresolved, like Postman. Variables go in after the last one.
-- Colours come from `skin(cx)`, never hex in views. Shades go from `bg` (behind everything) to `well` (tab strips, code, response, sidebar), `surface` (cards), `raised` (inputs, hover).
+- Colours come from `skin(cx)`, never hex in views. Shades go from `bg` (behind everything) to `well` (tab strips, code, response, sidebar), `surface` (cards), `raised` (inputs, hover). `glass` is `well` for the side panes: it and `bg` turn see-through when the window is frosted, so never put a second fill of `bg` on top.
 - A drag hint must show the space the drop will really take: `landing()` in shell.rs mirrors `place()`.
 - Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
 - Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.

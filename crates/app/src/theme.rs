@@ -26,8 +26,10 @@ pub const ACCENTS: [(&str, u32, u32); 7] = [
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Skin {
-    /// Window backdrop, between the cards.
+    /// Window backdrop, between the cards. See-through when the window is frosted.
     pub bg: Hsla,
+    /// The side panes: `well`, or see-through when the window is frosted.
+    pub glass: Hsla,
     /// Cards: panes, sidebar.
     pub surface: Hsla,
     /// A step down from a card: tab strips, code, the response, the sidebar.
@@ -73,6 +75,7 @@ impl Skin {
             Self {
                 bg: c(0x10151f),
                 surface: c(0x212939),
+                glass: c(0x191f2d),
                 well: c(0x191f2d),
                 raised: c(0x2e394e),
                 border: c(0x3a4660),
@@ -91,6 +94,7 @@ impl Skin {
             Self {
                 bg: c(0xd6dde8),
                 surface: c(0xfafbfd),
+                glass: c(0xeff2f7),
                 well: c(0xeff2f7),
                 raised: c(0xe3e9f2),
                 border: c(0xccd5e3),
@@ -107,6 +111,20 @@ impl Skin {
         }
     }
 
+    /// Let what is behind the window through. The request, code and answers stay solid, so
+    /// they read the same over anything. `clash`: Windows is light and the app dark, or the
+    /// other way round. Its glass then works against the text, so less of it shows.
+    fn frost(self, clash: bool) -> Self {
+        let (bg, glass) = if clash { (0.86, 0.7) } else { (0.62, 0.5) };
+        Self { bg: self.bg.alpha(bg), glass: self.glass.alpha(glass), ..self }
+    }
+
+    fn of(s: &Settings, cx: &App) -> Self {
+        let dark = wants_dark(s.look, cx);
+        let k = Self::new(dark, &s.accent);
+        if s.frosted { k.frost(dark != wants_dark(Look::System, cx)) } else { k }
+    }
+
     fn blend(a: &Self, b: &Self, t: f32) -> Self {
         let m = |x: Hsla, y: Hsla| {
             let (x, y) = (x.to_rgb(), y.to_rgb());
@@ -115,6 +133,7 @@ impl Skin {
         };
         Self {
             bg: m(a.bg, b.bg),
+            glass: m(a.glass, b.glass),
             surface: m(a.surface, b.surface),
             well: m(a.well, b.well),
             raised: m(a.raised, b.raised),
@@ -170,9 +189,20 @@ pub fn wants_dark(look: Look, cx: &App) -> bool {
 }
 
 pub fn init(s: &Settings, cx: &mut App) {
-    let skin = Skin::new(wants_dark(s.look, cx), &s.accent);
+    let skin = Skin::of(s, cx);
     cx.set_global(skin);
     install(skin, s, cx);
+}
+
+/// What the window asks the system to draw behind it.
+pub fn backdrop(frosted: bool) -> WindowBackgroundAppearance {
+    if frosted { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque }
+}
+
+fn set_backdrop(frosted: bool, cx: &mut App) {
+    for w in cx.windows() {
+        let _ = w.update(cx, |_, w, _| w.set_background_appearance(backdrop(frosted)));
+    }
 }
 
 struct Fade(#[allow(dead_code)] Task<()>);
@@ -181,11 +211,16 @@ impl Global for Fade {}
 /// Move to the look described by `s`, fading over a quarter of a second.
 pub fn apply(s: &Settings, cx: &mut App) {
     let from = skin(cx);
-    let to = Skin::new(wants_dark(s.look, cx), &s.accent);
+    let to = Skin::of(s, cx);
     let s = s.clone();
+    // Glass has to be there before the colours thin out, and until they are solid again.
+    if s.frosted {
+        set_backdrop(true, cx);
+    }
     if from == to || !s.animations {
         cx.set_global(to);
         install(to, &s, cx);
+        set_backdrop(s.frosted, cx);
         return;
     }
     let start = Instant::now();
@@ -199,6 +234,7 @@ pub fn apply(s: &Settings, cx: &mut App) {
                 install(k, &s, cx);
             });
             if t >= 1.0 {
+                cx.update(|cx| set_backdrop(s.frosted, cx));
                 break;
             }
             cx.background_executor().timer(Duration::from_millis(16)).await;
@@ -330,6 +366,15 @@ fn install(k: Skin, s: &Settings, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{Skin, syntax};
+
+    #[test]
+    fn frost_leaves_the_work_solid() {
+        for dark in [true, false] {
+            let k = Skin::new(dark, "Lagoon").frost(false);
+            assert!(k.bg.a < 1. && k.glass.a < 1.);
+            assert_eq!((k.surface.a, k.well.a, k.raised.a, k.text.a), (1., 1., 1., 1.));
+        }
+    }
 
     #[test]
     fn code_colours_are_accepted() {

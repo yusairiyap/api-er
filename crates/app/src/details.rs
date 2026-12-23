@@ -377,7 +377,7 @@ impl Render for VarsPane {
             .p_3()
             .gap_3()
             .rounded(px(12.))
-            .bg(k.well)
+            .bg(k.glass)
             .overflow_hidden()
             .child(h_flex().child(div().flex_1().text_sm().text_color(k.muted).child("Variables")).child(
                 tool("close", IconName::X, "Close, Ctrl+E").on_click(|_, _, cx| {

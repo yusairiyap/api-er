@@ -1,167 +1,213 @@
-//! First run: pick a look, a mode, bring your things.
+//! The start screen: get to a first request, and pick a look on the way.
 
 use crate::mood::{Mood, wordmark};
-use crate::settings_view::{accent_picker, look_picker, mode_picker};
+use crate::settings_view::{accent_picker, look_picker, mode_picker, window_picker};
 use crate::state::state;
 use crate::transfer;
 use crate::ui::*;
+use api_er_core::{Request, curl};
 
 pub struct Wizard {
-    step: usize,
+    paste: Entity<InputState>,
+    /// Collections that were there before, to tell what an import added.
     had: usize,
+    _subs: [Subscription; 2],
 }
 
-/// The wizard is finished; the shell can take it down.
-pub struct Finished;
+/// The start screen is done; the shell can take it down and open this request.
+pub struct Finished(pub Option<Request>);
 impl EventEmitter<Finished> for Wizard {}
 
 impl Wizard {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        cx.observe(&state(cx), |_, _, cx| cx.notify()).detach();
-        Self { step: 0, had: state(cx).read(cx).collections.len() }
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let paste = input("", "Paste an address or a cURL command", window, cx);
+        let _subs = [
+            cx.observe(&state(cx), |_, _, cx| cx.notify()),
+            cx.subscribe_in(&paste, window, |this, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    this.open(w, cx);
+                }
+            }),
+        ];
+        // Once it is on screen, so a paste goes straight into it.
+        let focus = paste.focus_handle(cx);
+        window.defer(cx, move |w, cx| focus.focus(w, cx));
+        Self { paste, had: state(cx).read(cx).collections.len(), _subs }
     }
 
-    fn finish(&mut self, cx: &mut Context<Self>) {
+    fn finish(&mut self, open: Option<Request>, cx: &mut Context<Self>) {
         crate::settings_view::edit(cx, |s| s.onboarded = true);
-        cx.emit(Finished);
+        cx.emit(Finished(open));
+    }
+
+    /// Turn what was pasted into a request.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match curl::from_text(&self.paste.read(cx).value()) {
+            Ok(r) => self.finish(Some(r), cx),
+            Err(e) => toast_err(format!("{e:#}"), window, cx),
+        }
+    }
+
+    fn start(&self, cx: &mut Context<Self>) -> Div {
+        let k = skin(cx);
+        let way = |id: &'static str, i: IconName, name: &'static str, line: &'static str| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .gap_3()
+                .p_2()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .hover(|d| d.bg(k.raised))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(rems(2.5))
+                        .rounded(px(9.))
+                        .bg(k.accent.opacity(0.16))
+                        .child(icon(i).size(rems(1.2)).text_color(k.accent)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                        .child(div().text_sm().text_color(k.muted).child(line)),
+                )
+                .child(icon(IconName::ChevronRight).small().text_color(k.muted))
+        };
+        let new = state(cx).read(cx).collections.len().saturating_sub(self.had);
+        card("Start with a request", cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.paste)))
+                    .child(
+                        Button::new("open")
+                            .primary()
+                            .label("Open")
+                            .on_click(cx.listener(|this, _, w, cx| this.open(w, cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        way(
+                            "import",
+                            IconName::Download,
+                            "Import from Postman",
+                            "Pick files or a zip, or drop them here",
+                        )
+                        .on_click(|_, w, cx| transfer::import(w, cx)),
+                    )
+                    .child(
+                        way(
+                            "samples",
+                            IconName::Sparkles,
+                            "Try a sample",
+                            "Opens a friendly request, ready to send",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let first = transfer::add_samples(cx);
+                            this.finish(first, cx)
+                        })),
+                    )
+                    .child(
+                        way("blank", IconName::Plus, "Empty request", "Start from nothing").on_click(
+                            cx.listener(|this, _, _, cx| this.finish(Some(Request::default()), cx)),
+                        ),
+                    ),
+            )
+            .when(new > 0, |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .px_2()
+                        .text_sm()
+                        .text_color(k.good)
+                        .child(icon(IconName::CircleCheck).small())
+                        .child(if new == 1 {
+                            "1 collection is in".to_owned()
+                        } else {
+                            format!("{new} collections are in")
+                        }),
+                )
+            })
+    }
+
+    fn looks(&self, cx: &App) -> Div {
+        let k = skin(cx);
+        let row = |name: &'static str, el: Div| {
+            h_flex()
+                .gap_3()
+                .child(div().w(rems(4.5)).flex_none().text_sm().text_color(k.muted).child(name))
+                .child(div().flex_1().min_w_0().child(h_flex().child(el)))
+        };
+        card("Make it yours", cx)
+            .child(row("Theme", look_picker(cx)))
+            .child(row("Accent", accent_picker(cx)))
+            .child(row("Window", window_picker(cx)))
+            .child(mode_picker(cx))
     }
 }
 
+fn card(title: &'static str, cx: &App) -> Div {
+    let k = skin(cx);
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .p_5()
+        .gap_4()
+        .rounded(px(14.))
+        .bg(k.surface)
+        .border_1()
+        .border_color(k.border.opacity(0.6))
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+}
+
 impl Render for Wizard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
-        let st = state(cx);
-        let have = st.read(cx).collections.len();
-        let (title, body) = match self.step {
-            0 => (
-                "Make it yours",
-                v_flex().gap_5().items_center().child(look_picker(cx)).child(accent_picker(cx)),
-            ),
-            1 => ("How much do you want to see?", v_flex().w_full().child(mode_picker(cx))),
-            _ => {
-                let card = |id: &'static str, i: IconName, name: &'static str, line: &'static str| {
-                    v_flex()
-                        .id(id)
-                        .flex_1()
-                        .items_center()
-                        .gap_2()
-                        .p_5()
-                        .rounded(px(12.))
-                        .border_2()
-                        .border_color(k.border)
-                        .cursor_pointer()
-                        .hover(|d| d.border_color(k.accent).bg(k.raised))
-                        .child(icon(i).size(rems(2.)).text_color(k.accent))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                        .child(div().text_sm().text_center().text_color(k.muted).child(line))
-                };
-                (
-                    "Bring your requests",
-                    v_flex()
-                        .w_full()
-                        .gap_4()
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_stretch()
-                                .child(
-                                    card(
-                                        "import",
-                                        IconName::Download,
-                                        "Import from Postman",
-                                        "Collections, environments, or a zip of both",
-                                    )
-                                    .on_click(|_, w, cx| transfer::import(w, cx)),
-                                )
-                                .child(
-                                    card(
-                                        "samples",
-                                        IconName::Sparkles,
-                                        "Try the samples",
-                                        "A few friendly requests to play with",
-                                    )
-                                    .on_click(|_, _, cx| transfer::add_samples(cx)),
-                                ),
-                        )
-                        .when(have > self.had, |d| {
-                            let n = have - self.had;
-                            d.child(
-                                h_flex()
-                                    .justify_center()
-                                    .gap_2()
-                                    .text_sm()
-                                    .text_color(k.good)
-                                    .child(icon(IconName::CircleCheck).small())
-                                    .child(if n == 1 {
-                                        "1 collection is in".to_owned()
-                                    } else {
-                                        format!("{n} collections are in")
-                                    }),
-                            )
-                        }),
-                )
-            }
-        };
-        let last = self.step == 2;
-        let happy = if last { Mood::Happy } else { Mood::Idle };
+        let ready = state(cx).read(cx).collections.len() > self.had;
+        let wide = window.viewport_size().width > rems(56.).to_pixels(window.rem_size());
+        let done = Button::new("done").on_click(cx.listener(|this, _, _, cx| this.finish(None, cx)));
+        let cards = if wide { h_flex().items_stretch() } else { v_flex() };
+        let page = v_flex()
+            .w_full()
+            .gap_6()
+            .child(v_flex().items_center().child(wordmark(3.2, Mood::Happy, "start", cx)))
+            .child(cards.w_full().gap_4().child(self.start(cx)).child(self.looks(cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(k.muted)
+                            .child("You can change the look in Settings any time."),
+                    )
+                    .child(if ready { done.primary().label("Start") } else { done.ghost().label("Skip") }),
+            );
         div()
+            .id("start")
             .size_full()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .bg(k.bg)
+            .overflow_y_scroll()
             .on_drop(|f: &ExternalPaths, w, cx| transfer::import_files(f.paths().to_vec(), w, cx))
-            .child(
-                v_flex()
-                    .w(rems(42.))
-                    .items_center()
-                    .gap_8()
-                    .child(wordmark(3.4, happy, format!("wizard-{last}"), cx))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_h(rems(15.))
-                            .items_center()
-                            .gap_6()
-                            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(reveal(("step", self.step), body.w_full(), cx)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                Button::new("back")
-                                    .ghost()
-                                    .label(if self.step == 0 { "Skip" } else { "Back" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.step == 0 {
-                                            return this.finish(cx);
-                                        }
-                                        this.step -= 1;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(h_flex().gap_2().children((0..3).map(|i| {
-                                div()
-                                    .h(px(6.))
-                                    .w(px(if i == self.step { 22. } else { 6. }))
-                                    .rounded_full()
-                                    .bg(if i == self.step { k.accent } else { k.border })
-                            })))
-                            .child(
-                                Button::new("next")
-                                    .primary()
-                                    .label(if last { "Start" } else { "Next" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if last {
-                                            return this.finish(cx);
-                                        }
-                                        this.step += 1;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
+            // Auto margins centre it, yet keep the top in reach when the window is short.
+            .child(div().w_full().max_w(rems(62.)).flex_none().my_auto().p_6().child(reveal(
+                "start-page",
+                page,
+                cx,
+            )))
     }
 }

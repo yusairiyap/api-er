@@ -187,9 +187,30 @@ pub fn parse(cmd: &str) -> Result<Request> {
     Ok(r)
 }
 
+/// A request from whatever was pasted: a cURL command or a plain address.
+pub fn from_text(text: &str) -> Result<Request> {
+    let text = text.trim();
+    if text.split_whitespace().next().is_some_and(|w| w == "curl" || w == "curl.exe") {
+        return parse(text);
+    }
+    if text.is_empty() {
+        bail!("Paste an address or a cURL command first");
+    }
+    let params = crate::vars::sync_params_from_url(text, &[]);
+    Ok(Request { url: text.into(), params, ..Default::default() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_or_curl() {
+        let r = from_text("  https://x.test/a?b=1 ").unwrap();
+        assert_eq!((r.url.as_str(), r.params.len()), ("https://x.test/a?b=1", 1));
+        assert_eq!(from_text("curl -X PUT https://x.test").unwrap().method, "PUT");
+        assert!(from_text(" ").is_err());
+    }
 
     #[test]
     fn browser_style() {

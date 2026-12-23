@@ -75,6 +75,8 @@ pub struct Settings {
     pub look: Look,
     /// Accent name from the app's palette, or `#rrggbb`.
     pub accent: String,
+    /// What is behind the window shows through its frame, blurred.
+    pub frosted: bool,
     /// 1.0 is 100%.
     pub scale: f32,
     pub code_size: f32,
@@ -104,6 +106,7 @@ impl Default for Settings {
             onboarded: false,
             look: Look::System,
             accent: "Lagoon".into(),
+            frosted: false,
             scale: 1.0,
             code_size: 13.0,
             animations: true,

@@ -140,11 +140,14 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
             window_min_size: Some(size(px(760.), px(520.))),
             app_id: Some("api-er".into()),
+            window_background: theme::backdrop(state::settings(cx).frosted),
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        cx.open_window(options, |window, cx| {
             window.set_window_title("api-er");
-            cx.new(|cx| shell::Shell::new(window, cx))
+            let shell = cx.new(|cx| shell::Shell::new(window, cx));
+            // The shell paints the backdrop itself. A second one under it would block the glass.
+            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx).bg(transparent_black()))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

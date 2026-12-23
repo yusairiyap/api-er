@@ -15,7 +15,7 @@ A small, fast, cheerful API testing tool for Windows. Send a request and the das
 - **Logs**: follow files, folders and AWS CloudWatch (live or Logs Insights), together or side by side. Save them with a request.
 - **Tabs**: pin them to their own row, drag to reorder, drag to an edge to split.
 - **Import and export** Postman collections, environments and zips.
-- **Simple or power mode**, light or dark, seven accents or your own, any size.
+- **Simple or power mode**, light or dark, solid or frosted glass, seven accents or your own, any size.
 
 ![A load test](docs/load.png)
 
