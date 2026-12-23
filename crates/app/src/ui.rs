@@ -179,7 +179,20 @@ pub fn ask(
     cx: &mut App,
     on: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
-    let field = input(value, "Name", window, cx);
+    ask_for(title, value, "Name", action, window, cx, on);
+}
+
+/// The same, with a hint of its own in the empty field.
+pub fn ask_for(
+    title: &'static str,
+    value: &str,
+    hint: &'static str,
+    action: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    on: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    let field = input(value, hint, window, cx);
     field.update(cx, |f, cx| f.select_all(window, cx));
     let on = Rc::new(on);
     let first = std::cell::Cell::new(true);

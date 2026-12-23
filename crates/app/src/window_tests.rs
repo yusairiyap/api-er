@@ -1,0 +1,134 @@
+//! The whole window, driven without ever being shown.
+
+use crate::state::state;
+use crate::{shell, state, suggest};
+use api_er_core::store::Store;
+use api_er_core::{Environment, Var};
+use gpui_kit::base::Root;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, MouseButton, Pixels, Point, TestAppContext, Window, point, px,
+    size,
+};
+use std::time::Duration;
+
+fn var(key: &str, value: &str) -> Var {
+    Var { key: key.into(), value: value.into(), enabled: true, secret: false }
+}
+
+/// A window on its own data folder, with the variables pane open.
+pub fn open(name: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
+    let dir = std::env::temp_dir().join(format!("api-er-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        state::init(store, cx);
+        suggest::init(cx);
+        shell::bind_keys(cx);
+        state(cx).update(cx, |s, cx| {
+            let mut env = Environment::new("Local");
+            env.vars = vec![var("host", "one")];
+            let id = env.id.clone();
+            s.save_environment(env, cx);
+            s.save_globals(vec![var("a", "1"), var("b", "2")], cx);
+            s.edit_settings(cx, |s| {
+                s.active_env = Some(id);
+                s.onboarded = true;
+                s.vars_open = true;
+                s.animations = false;
+            });
+        });
+    });
+    let w = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
+        let shell = cx.new(|cx| shell::Shell::new(window, cx));
+        Root::new(shell, window, cx)
+    });
+    cx.run_until_parked();
+    w.into()
+}
+
+fn click(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    // Some buttons only appear under the pointer.
+    window.pointer_move(at, None, cx);
+    window.pointer_down(at, MouseButton::Left, cx);
+    window.pointer_up(at, MouseButton::Left, cx);
+}
+
+/// Key and value of each global on screen, without the spare row.
+fn globals(window: &mut Window, cx: &mut App) -> String {
+    window.render_frame(cx);
+    let vars = state(cx).read(cx).globals.clone();
+    vars.iter().map(|v| format!("{}={}", v.key, v.value)).collect::<Vec<_>>().join(" ")
+}
+
+#[gpui_kit::test]
+fn a_removed_variable_comes_back(cx: &mut TestAppContext) {
+    let w = open("undo", cx);
+    let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx)
+        })
+        .unwrap();
+        // Tables save shortly after the last change.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| globals(window, cx)).unwrap()
+    };
+    // From the top: the environment's one, then the globals a and b.
+    let remove = |window: &mut Window, cx: &mut App| {
+        click(window.find_all_by_label("Remove")[1].bounds().center(), window, cx)
+    };
+    assert_eq!(act(cx, &remove), "b=2");
+    // The keyboard still works although the row that was clicked is gone.
+    assert_eq!(act(cx, &|w, cx| w.press("ctrl-z", cx)), "a=1 b=2");
+    assert_eq!(act(cx, &|w, cx| w.press("ctrl-y", cx)), "b=2");
+    assert_eq!(act(cx, &|w, cx| w.click("undo", cx)), "a=1 b=2");
+    // Typing in a value: values are the environment's, its spare one, then a.
+    let typed = act(cx, &|w, cx| {
+        click(w.find_all_by_label("Value")[2].bounds().center(), w, cx);
+        w.press("end", cx);
+        w.input("23", cx);
+    });
+    assert_eq!(typed, "a=123 b=2");
+    assert_eq!(act(cx, &|w, cx| w.press("ctrl-z", cx)), "a=1 b=2");
+    assert_eq!(act(cx, &|w, cx| w.press("ctrl-shift-z", cx)), "a=123 b=2");
+}
+
+#[gpui_kit::test]
+fn the_space_between_environment_and_globals_moves(cx: &mut TestAppContext) {
+    let w = open("split", cx);
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        // The names, top to bottom: the environment's and the globals'.
+        let name = |w: &Window| w.find_all("open")[1].bounds().origin;
+        let before = name(window);
+        let from = point(before.x, before.y - px(12.));
+        window.drag(from, from - point(px(0.), px(150.)), cx);
+        window.render_frame(cx);
+        let moved = f32::from(before.y - name(window).y);
+        assert!((moved - 150.).abs() < 6., "moved {moved}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_name_opens_its_tab(cx: &mut TestAppContext) {
+    let w = open("names", cx);
+    for (ix, hint) in [(0, "Write {{name}}"), (1, "Available everywhere")] {
+        let tabs = |w: &Window| w.find_all_by_label("Bulk edit").len();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            click(window.find_all("open")[ix].bounds().center(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            // One table for each half of the pane, one more in the tab.
+            assert_eq!(tabs(window), 3, "{hint}");
+        })
+        .unwrap();
+    }
+}

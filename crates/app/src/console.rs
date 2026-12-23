@@ -1,5 +1,6 @@
 //! Everything that went over the wire since the app started, with full logs.
 
+use crate::log_text::LogText;
 use crate::state::{settings, state};
 use crate::ui::*;
 use api_er_core::{Exchange, transcript};
@@ -7,13 +8,13 @@ use gpui_kit::component::{h_resizable, resizable_panel};
 
 pub struct Console {
     picked: Option<Rc<Exchange>>,
-    log: Entity<EditorState>,
+    log: LogText,
     _sub: Subscription,
 }
 
 impl Console {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let log = editor("", "text", window, cx);
+        let log = LogText::new("", window, cx);
         let _sub = cx.observe(&state(cx), |_, _, cx| cx.notify());
         Self { picked: None, log, _sub }
     }
@@ -24,7 +25,7 @@ impl Console {
 
     fn pick(&mut self, x: Rc<Exchange>, window: &mut Window, cx: &mut Context<Self>) {
         let text = Self::text(&x, cx);
-        self.log.update(cx, |l, cx| l.set_value(text, window, cx));
+        self.log.set(text, window, cx);
         self.picked = Some(x);
         cx.notify();
     }
@@ -48,7 +49,7 @@ impl Render for Console {
                 .child(tool("clear", IconName::Trash, "Clear").on_click(cx.listener(
                     |this, _, w, cx| {
                         this.picked = None;
-                        this.log.update(cx, |l, cx| l.set_value("", w, cx));
+                        this.log.set(String::new(), w, cx);
                         state(cx).update(cx, |s, cx| {
                             s.console.clear();
                             cx.notify();
@@ -145,7 +146,7 @@ impl Render for Console {
                     div()
                         .relative()
                         .size_full()
-                        .child(Editor::new(&self.log).readonly(true).bordered(false).h(relative(1.)))
+                        .child(self.log.view().bordered(false))
                         .child(
                             div().absolute().top_1().right_3().child(
                                 Button::new("copy-log")

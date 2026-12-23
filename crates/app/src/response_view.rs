@@ -1,5 +1,6 @@
 //! What came back: body, headers, tests, timing and the full log.
 
+use crate::log_text::LogText;
 use crate::mood::{Mood, mood};
 use crate::state::settings;
 use crate::ui::*;
@@ -30,7 +31,7 @@ pub struct ResponseView {
     tab: Tab,
     show_as: As,
     body: Entity<EditorState>,
-    log: Entity<EditorState>,
+    log: LogText,
     /// Fill the editors on the next draw, where a window is at hand.
     stale: bool,
 }
@@ -48,7 +49,7 @@ impl ResponseView {
             tab: Tab::Body,
             show_as: As::Pretty,
             body: editor("", "json", window, cx),
-            log: editor("", "text", window, cx),
+            log: LogText::new("", window, cx),
             stale: false,
         }
     }
@@ -103,7 +104,7 @@ impl ResponseView {
             e.set_value(text, window, cx);
         });
         let redact = settings(cx).redact_logs;
-        self.log.update(cx, |e, cx| e.set_value(transcript::full(&x, redact), window, cx));
+        self.log.set(transcript::full(&x, redact), window, cx);
     }
 
     fn save_body(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -543,7 +544,7 @@ impl Render for ResponseView {
             Tab::Log => v_flex()
                 .size_full()
                 .relative()
-                .child(Editor::new(&self.log).readonly(true).bordered(false).h(relative(1.)))
+                .child(self.log.view().bordered(false))
                 .child(
                     div().absolute().top_1().right_4().child(
                         Button::new("copy-log")
@@ -551,9 +552,9 @@ impl Render for ResponseView {
                             .small()
                             .icon(icon(IconName::Copy))
                             .label("Copy log")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                copy(this.log.read(cx).value().to_string(), "Full log", w, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, w, cx| copy(this.log.text(cx), "Full log", w, cx)),
+                            ),
                     ),
                 )
                 .into_any_element(),

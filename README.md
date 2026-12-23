@@ -12,7 +12,7 @@ A small, fast, cheerful API testing tool for Windows. Send a request and the das
 - **Scripts** before and after, with Postman's `pm.*` functions.
 - **Responses**: pretty, raw or hex body, headers, tests, a timing waterfall, and a full log ready to copy.
 - **Runner**: run a folder in order or in parallel, with CSV or JSON data. Or load test it and watch speed, errors and spread live.
-- **Logs**: follow files, folders and AWS CloudWatch (live or Logs Insights), together or side by side. Save them with a request.
+- **Logs**: follow files, folders and AWS CloudWatch (live or Logs Insights), together or side by side. Save them with a request. An AWS account with MFA asks for the code.
 - **Tabs**: pin them to their own row, drag to reorder, drag to an edge to split.
 - **Import and export** Postman collections, environments and zips.
 - **Simple or power mode**, light or dark, solid or frosted glass, seven accents or your own, any size.
@@ -38,6 +38,7 @@ cargo run --release -p api-er
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New, close, reopen tab |
 | Ctrl+Tab | Next tab |
 | Ctrl+S | Save |
+| Ctrl+Z, Ctrl+Y | Undo, redo in variables, headers and other tables |
 | Ctrl+\\ | Split right |
 | Ctrl+B, Ctrl+E, Ctrl+` | Sidebar, variables, console |
 | Ctrl+O | Import |

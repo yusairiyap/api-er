@@ -2,6 +2,7 @@
 //! The same view is a tab of its own and a section inside a request.
 
 use crate::kv::{PickWhat, pick};
+use crate::log_text::coloured;
 use crate::ui::*;
 use api_er_core::logs::{Filter, Level, LogEvent, LogLine, follow};
 use api_er_core::{Id, LogKind, LogSource, cloudwatch, new_id};
@@ -13,9 +14,14 @@ const KEEP: usize = 50_000;
 /// The list of sources was edited and should be saved by the owner.
 pub struct SourcesChanged(pub Vec<LogSource>);
 
+/// How much of a line is drawn: more never fits, and payloads can be huge.
+const LINE: usize = 2000;
+const DETAIL: usize = 64 * 1024;
+
 struct Status {
     ok: bool,
     text: String,
+    mfa: bool,
 }
 
 pub struct LogsView {
@@ -110,8 +116,8 @@ impl LogsView {
         let mut fresh = vec![];
         for e in batch {
             match e {
-                LogEvent::Status { source, ok, text } => {
-                    self.status.insert(source, Status { ok, text });
+                LogEvent::Status { source, ok, text, mfa } => {
+                    self.status.insert(source, Status { ok, text, mfa });
                 }
                 LogEvent::Lines(l) => fresh.extend(l),
             }
@@ -247,11 +253,11 @@ impl LogsView {
                                 let at = *rows.get(i)?;
                                 let l = this.lines.get(at)?.clone();
                                 let on = this.selected == Some(at);
-                                let color = match l.level {
-                                    Level::Error => k.bad,
-                                    Level::Warn => k.warn,
-                                    Level::Debug => k.muted,
-                                    Level::Info => k.text,
+                                let color = if l.level == Level::Debug { k.muted } else { k.text };
+                                let tint = match l.level {
+                                    Level::Error => Some(k.bad.opacity(0.1)),
+                                    Level::Warn => Some(k.warn.opacity(0.08)),
+                                    _ => None,
                                 };
                                 Some(
                                     h_flex()
@@ -267,7 +273,7 @@ impl LogsView {
                                             if on {
                                                 d.bg(k.accent.opacity(0.2))
                                             } else {
-                                                d.hover(|d| d.bg(k.raised))
+                                                d.when_some(tint, |d, t| d.bg(t)).hover(|d| d.bg(k.raised))
                                             }
                                         })
                                         .child(
@@ -292,7 +298,7 @@ impl LogsView {
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_color(color)
-                                                .child(l.text.clone()),
+                                                .child(coloured(&l.text, LINE, cx)),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected = (this.selected != Some(at)).then_some(at);
@@ -402,11 +408,28 @@ impl Render for LogsView {
         let count: usize = self.shown.iter().map(|s| s.1.len()).sum();
         let level = |l: Option<Level>, name: &'static str| (l, SharedString::from(name));
         let this = me.clone();
+        let locked = self.sources.iter().find(|s| self.status.get(&s.id).is_some_and(|s| s.mfa)).cloned();
         let detail = self.selected.and_then(|i| self.lines.get(i)).cloned();
         v_flex()
             .size_full()
             .gap_2()
-            .child(h_flex().gap_2().flex_wrap().children(self.chips(cx)).child(add("more").ghost().small()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(self.chips(cx))
+                    .when_some(locked, |d, s| {
+                        d.child(
+                            Button::new("mfa")
+                                .primary()
+                                .small()
+                                .icon(icon(IconName::KeyRound))
+                                .label("Enter MFA code")
+                                .on_click(move |_, w, cx| ask_code(s.clone(), w, cx)),
+                        )
+                    })
+                    .child(add("more").ghost().small()),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -519,7 +542,12 @@ impl Render for LogsView {
                                 .overflow_y_scroll()
                                 .gap_1()
                                 .child(div().text_xs().text_color(k.muted).child(l.origin.clone()))
-                                .child(div().text_sm().font_family(CODE_FONT).child(l.text.clone())),
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_family(CODE_FONT)
+                                        .child(coloured(&l.text, DETAIL, cx)),
+                                ),
                         )
                         .child(
                             tool("copy-line", IconName::Copy, "Copy line")
@@ -529,6 +557,32 @@ impl Render for LogsView {
             })
             .into_any_element()
     }
+}
+
+/// Ask for the code from the person's authenticator app. The logs carry on by themselves.
+fn ask_code(s: LogSource, window: &mut Window, cx: &mut App) {
+    let LogKind::CloudWatch { profile, region, .. } = s.kind else { return };
+    ask_for(
+        "MFA code",
+        "",
+        "6 digits from your authenticator app",
+        "Unlock",
+        window,
+        cx,
+        move |code, w, cx| {
+            let (profile, region) = (profile.clone(), region.clone());
+            let task = RT.spawn(async move { cloudwatch::unlock(&profile, &region, &code).await });
+            w.spawn(cx, async move |cx| {
+                let r = task.await;
+                let _ = cx.update(|w, cx| match r {
+                    Ok(Ok(())) => toast_ok("Unlocked for 12 hours", w, cx),
+                    Ok(Err(e)) => toast_err(format!("{e:#}"), w, cx),
+                    Err(e) => toast_err(e.to_string(), w, cx),
+                });
+            })
+            .detach();
+        },
+    );
 }
 
 // ---- add / edit dialog ----------------------------------------------------------
@@ -550,6 +604,9 @@ struct SourceForm {
     minutes: Entity<InputState>,
     busy: bool,
     error: Option<String>,
+    /// The account wants an MFA code first.
+    mfa: bool,
+    code: Entity<InputState>,
 }
 
 const DEFAULT_QUERY: &str =
@@ -620,10 +677,17 @@ impl SourceForm {
             minutes: input(&minutes.to_string(), "15", window, cx),
             busy: false,
             error: None,
+            mfa: false,
+            code: input("", "6 digits", window, cx),
         }
     }
 
     fn build(&mut self, cx: &mut Context<Self>) -> Option<LogSource> {
+        if self.cloud && self.mfa && !self.code.read(cx).value().is_empty() {
+            // Enter in the code field means "unlock", not "done".
+            self.unlock(cx);
+            return None;
+        }
         let get = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let mut name = get(&self.name, cx);
         let kind = if self.cloud {
@@ -657,6 +721,34 @@ impl SourceForm {
         Some(LogSource { id: self.id.clone(), name, kind })
     }
 
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let get = |e: &Entity<InputState>| e.read(cx).value().to_string();
+        let (profile, region, code) = (self.profile.clone(), get(&self.region), get(&self.code));
+        let task = RT.spawn(async move { cloudwatch::unlock(&profile, &region, &code).await });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(())) => {
+                        this.mfa = false;
+                        this.search(cx);
+                    }
+                    Ok(Err(e)) => this.error = Some(format!("{e:#}")),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
@@ -675,7 +767,10 @@ impl SourceForm {
                 match r {
                     Ok(Ok(g)) if g.is_empty() => this.error = Some("No log group matches".into()),
                     Ok(Ok(g)) => this.found = g,
-                    Ok(Err(e)) => this.error = Some(format!("{e:#}")),
+                    Ok(Err(e)) => {
+                        this.mfa = cloudwatch::wants_mfa(&e);
+                        this.error = Some(format!("{e:#}"));
+                    }
                     Err(e) => this.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -756,6 +851,8 @@ impl Render for SourceForm {
                                     t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
                                 }
                                 t.found.clear();
+                                (t.mfa, t.error) = (false, None);
+                                t.code.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
                             })
                         }));
@@ -773,6 +870,22 @@ impl Render for SourceForm {
                     .child(div().w(rems(11.)).child(Input::new(&self.region)))
                     .into_any_element(),
             ))
+            .when(self.mfa, |d| {
+                d.child(row(
+                    "MFA code",
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(rems(8.)).child(Input::new(&self.code)))
+                        .child(
+                            Button::new("unlock")
+                                .primary()
+                                .label("Unlock")
+                                .loading(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+                        )
+                        .into_any_element(),
+                ))
+            })
             .child(row(
                 "Log groups",
                 v_flex()
@@ -851,5 +964,44 @@ impl Render for SourceForm {
             })
         };
         base.when_some(self.error.clone(), |d, e| d.child(div().text_sm().text_color(k.bad).child(e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceForm;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn a_locked_account_asks_for_a_code(cx: &mut TestAppContext) {
+        // No profiles, so the ones on this computer are not read.
+        // SAFETY: Windows and the tests here have no reader that this could disturb.
+        unsafe {
+            std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", "none");
+            std::env::set_var("AWS_CONFIG_FILE", "none");
+        }
+        crate::window_tests::open("mfa", cx);
+        let mut form = None;
+        let w = cx.open_window(size(px(560.), px(800.)), |window, cx| {
+            let f = cx.new(|cx| SourceForm::new(None, window, cx));
+            f.update(cx, |f, _| f.cloud = true);
+            form = Some(f.clone());
+            Root::new(f, window, cx)
+        });
+        let form = form.unwrap();
+        for locked in [false, true] {
+            cx.update_window(w.into(), |_, window, cx| {
+                form.update(cx, |f, cx| {
+                    f.mfa = locked;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(window.try_find_by_label("Unlock").is_some(), locked);
+                assert_eq!(window.try_find_by_label("6 digits").is_some(), locked);
+            })
+            .unwrap();
+        }
     }
 }

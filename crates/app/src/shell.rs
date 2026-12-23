@@ -15,6 +15,7 @@ use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
 use api_er_core::store::{PaneState, Session, TabState};
 use api_er_core::{Id, Request};
+use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::{TitleBar, h_resizable, resizable_panel, v_resizable};
 
 actions!(
@@ -47,7 +48,11 @@ pub fn bind_keys(cx: &mut App) {
     // Bound a second time inside inputs, which claim some of these for text editing.
     for ctx in ["Shell", "Shell > Input"] {
         let c = Some(ctx);
+        let table = Some("KvTable");
         cx.bind_keys([
+            KeyBinding::new("ctrl-z", Undo, table),
+            KeyBinding::new("ctrl-y", Redo, table),
+            KeyBinding::new("ctrl-shift-z", Redo, table),
             KeyBinding::new("ctrl-enter", Send, c),
             KeyBinding::new("ctrl-s", Save, c),
             KeyBinding::new("ctrl-t", NewTab, c),
@@ -1436,7 +1441,8 @@ impl Render for Shell {
         if !s.tools.console {
             self.console = None;
         }
-        let base = v_flex().size_full().bg(k.bg).text_color(k.text).font_family(crate::theme::UI_FONT);
+        let base =
+            v_flex().size_full().bg(k.backdrop()).text_color(k.text).font_family(crate::theme::UI_FONT);
         if let Some(w) = &self.wizard {
             return base
                 .child(TitleBar::new().bg(transparent_black()).border_b_0())

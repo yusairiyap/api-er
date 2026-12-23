@@ -119,6 +119,11 @@ impl Skin {
         Self { bg: self.bg.alpha(bg), glass: self.glass.alpha(glass), ..self }
     }
 
+    /// What to paint behind everything: nothing when the glass has the colour already.
+    pub fn backdrop(&self) -> Hsla {
+        if self.bg.a < 1. && crate::frost::TINTED { self.bg.alpha(0.) } else { self.bg }
+    }
+
     fn of(s: &Settings, cx: &App) -> Self {
         let dark = wants_dark(s.look, cx);
         let k = Self::new(dark, &s.accent);
@@ -194,14 +199,17 @@ pub fn init(s: &Settings, cx: &mut App) {
     install(skin, s, cx);
 }
 
-/// What the window asks the system to draw behind it.
-pub fn backdrop(frosted: bool) -> WindowBackgroundAppearance {
-    if frosted { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque }
-}
-
-fn set_backdrop(frosted: bool, cx: &mut App) {
-    for w in cx.windows() {
-        let _ = w.update(cx, |_, w, _| w.set_background_appearance(backdrop(frosted)));
+/// Take on a skin. The glass behind the window has its colour too, so both change together.
+fn wear(from: Skin, k: Skin, s: &Settings, cx: &mut App) {
+    cx.set_global(k);
+    install(k, s, cx);
+    if from.bg != k.bg {
+        // Later: a click in the window may have led here, and it cannot be updated twice at once.
+        cx.defer(move |cx| {
+            for w in cx.windows() {
+                let _ = w.update(cx, |_, w, _| crate::frost::backdrop(w, k.bg));
+            }
+        });
     }
 }
 
@@ -213,14 +221,8 @@ pub fn apply(s: &Settings, cx: &mut App) {
     let from = skin(cx);
     let to = Skin::of(s, cx);
     let s = s.clone();
-    // Glass has to be there before the colours thin out, and until they are solid again.
-    if s.frosted {
-        set_backdrop(true, cx);
-    }
     if from == to || !s.animations {
-        cx.set_global(to);
-        install(to, &s, cx);
-        set_backdrop(s.frosted, cx);
+        wear(from, to, &s, cx);
         return;
     }
     let start = Instant::now();
@@ -230,11 +232,9 @@ pub fn apply(s: &Settings, cx: &mut App) {
             let eased = t * t * (3.0 - 2.0 * t);
             cx.update(|cx| {
                 let k = if t >= 1.0 { to } else { Skin::blend(&from, &to, eased) };
-                cx.set_global(k);
-                install(k, &s, cx);
+                wear(skin(cx), k, &s, cx);
             });
             if t >= 1.0 {
-                cx.update(|cx| set_backdrop(s.frosted, cx));
                 break;
             }
             cx.background_executor().timer(Duration::from_millis(16)).await;

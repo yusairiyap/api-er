@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
@@ -41,7 +42,68 @@ pub enum LogEvent {
         source: Id,
         ok: bool,
         text: String,
+        /// An MFA code would help, see `cloudwatch::unlock`.
+        mfa: bool,
     },
+}
+
+/// What a stretch of a log is, for its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Title,
+    Time,
+    Key,
+    Text,
+    Number,
+    /// Methods, `true`, `null`.
+    Word,
+    Link,
+    Level(Level),
+}
+
+/// The parts of a log worth a colour, in order and never overlapping.
+pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
+    const KINDS: [(&str, Mark, &str); 14] = [
+        ("title", Mark::Title, r"^(?:===|---) .+ (?:===|---)$"),
+        (
+            "time",
+            Mark::Time,
+            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
+        ),
+        ("link", Mark::Link, r#"\bhttps?://[^\s"'<>]+"#),
+        ("json", Mark::Key, r#""(?:[^"\\\n]|\\.)*"\s*:"#),
+        ("text", Mark::Text, r#""(?:[^"\\\n]|\\.)*""#),
+        (
+            "error",
+            Mark::Level(Level::Error),
+            r"\b(?i:error|err|fatal|critical|fail(?:ed|ure)?|(?:\w+\.)*\w*exception)\b",
+        ),
+        ("warn", Mark::Level(Level::Warn), r"\b(?i:warn(?:ing)?|wrn)\b"),
+        ("info", Mark::Level(Level::Info), r"\b(?:(?i:info|information)|INF|PASS)\b"),
+        ("debug", Mark::Level(Level::Debug), r"\b(?i:debug|dbg|trace|verbose)\b"),
+        ("name", Mark::Key, r"\b[A-Za-z_][\w.@-]*="),
+        ("header", Mark::Key, r"^[A-Za-z][\w-]*:(?:\s|$)"),
+        ("word", Mark::Word, r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|true|false|null)\b"),
+        ("id", Mark::Number, r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"),
+        ("number", Mark::Number, r"\b\d+(?:\.\d+)*\b"),
+    ];
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        let all: Vec<_> = KINDS.iter().map(|(n, _, r)| format!("(?P<{n}>{r})")).collect();
+        Regex::new(&format!("(?m){}", all.join("|"))).unwrap()
+    });
+    RE.captures_iter(text)
+        .filter_map(|c| {
+            // Groups are numbered from 1, in the order above: none has a capturing group inside.
+            let (i, m) = (1..c.len()).find_map(|i| c.get(i).map(|m| (i - 1, m)))?;
+            let kind = KINDS[i].1;
+            // The `:` or `=` after a name stays plain.
+            let end = match kind {
+                Mark::Key => m.as_str().trim_end().trim_end_matches([':', '=']).trim_end().len(),
+                _ => m.len(),
+            };
+            Some((m.start()..m.start() + end, kind))
+        })
+        .collect()
 }
 
 pub fn level_of(text: &str) -> Level {
@@ -261,7 +323,8 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                     Err(e) => (false, format!("Cannot read {path}: {e}")),
                 };
                 if last.as_ref() != Some(&state) {
-                    on(LogEvent::Status { source: source.id.clone(), ok: state.0, text: state.1.clone() });
+                    let (ok, text) = state.clone();
+                    on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false });
                     last = Some(state);
                 }
                 tokio::time::sleep(POLL).await;
@@ -298,6 +361,41 @@ mod tests {
         std::fs::write(&a, "x\n").unwrap();
         assert_eq!(texts(t.poll().unwrap()), ["x"]);
         assert!(texts(t.poll().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn marks_what_matters() {
+        let seen = |t: &str| marks(t).into_iter().map(|(r, m)| (t[r].to_owned(), m)).collect::<Vec<_>>();
+        let is = |t: &str, m: Mark| (t.to_owned(), m);
+        assert_eq!(
+            seen("2026-01-02 03:04:05.678 [ERROR] id=42 took 1.5 ms"),
+            [
+                is("2026-01-02 03:04:05.678", Mark::Time),
+                is("ERROR", Mark::Level(Level::Error)),
+                is("id", Mark::Key),
+                is("42", Mark::Number),
+                is("1.5", Mark::Number),
+            ]
+        );
+        assert_eq!(
+            seen(r#"{"a \" b": "error 1", "n": null}"#),
+            [
+                is(r#""a \" b""#, Mark::Key),
+                is(r#""error 1""#, Mark::Text),
+                is("\"n\"", Mark::Key),
+                is("null", Mark::Word),
+            ]
+        );
+        assert_eq!(
+            seen("--- Request ---\nPOST https://x.test/a?b=1\nContent-Type: text/plain"),
+            [
+                is("--- Request ---", Mark::Title),
+                is("POST", Mark::Word),
+                is("https://x.test/a?b=1", Mark::Link),
+                is("Content-Type", Mark::Key),
+            ]
+        );
+        assert!(seen("terror abc123 don't stop").is_empty());
     }
 
     #[test]

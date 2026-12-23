@@ -1,6 +1,7 @@
 //! CloudWatch Logs without the AWS SDK: four JSON calls signed with SigV4.
 //! Credentials come from `~/.aws/credentials`, or from the AWS CLI for SSO,
-//! assume-role and other profile types.
+//! assume-role and other profile types. An account that insists on MFA is unlocked
+//! with a code: STS trades it and the access key for a session, kept in memory only.
 
 use crate::logs::{LogEvent, LogLine, level_of};
 use crate::{LogKind, LogSource};
@@ -11,7 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 const LIVE_POLL: Duration = Duration::from_secs(3);
 /// Insights scans are billed per GB, so repeat them gently.
@@ -72,8 +75,142 @@ fn from_map(m: &BTreeMap<String, String>) -> Option<Credentials> {
     })
 }
 
+fn named(profile: &str) -> &str {
+    if profile.trim().is_empty() { "default" } else { profile.trim() }
+}
+
+type Sessions = BTreeMap<String, (Credentials, DateTime<Utc>)>;
+
+/// Sessions opened with an MFA code, by the profile whose key they came from.
+static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Default::default);
+/// Wakes the logs that wait for a code.
+static UNLOCKED: Notify = Notify::const_new();
+const SESSION_SECS: i64 = 12 * 3600;
+
+/// The profile with the lasting access key behind `name`, which can be a profile that only holds
+/// an old session: `work-mfa` next to `work`, or `work` next to `work-long-term`.
+fn key_behind(name: &str, creds: &Ini, config: &Ini) -> Option<(String, Credentials)> {
+    let mut names = vec![name.to_owned(), format!("{name}-long-term")];
+    names.extend(name.strip_suffix("-mfa").map(str::to_owned));
+    names.extend(config.get(name).and_then(|c| c.get("source_profile")).cloned());
+    names.into_iter().find_map(|n| {
+        let c = from_map(creds.get(&n)?).filter(|c| c.token.is_none())?;
+        Some((n, c))
+    })
+}
+
+fn key_of(profile: &str) -> Option<(String, Credentials)> {
+    let creds = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
+    key_behind(named(profile), &creds, &aws_file("AWS_CONFIG_FILE", "config"))
+}
+
+/// The request was refused in a way an MFA code can fix.
+#[derive(Debug)]
+struct WantsMfa(String);
+
+impl std::fmt::Display for WantsMfa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WantsMfa {}
+
+pub fn wants_mfa(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<WantsMfa>().is_some()
+}
+
+/// What to say when AWS refuses. `session`: a session was used, not the lasting key.
+fn refusal(profile: &str, kind: &str, msg: &str, session: bool, has_key: bool) -> anyhow::Error {
+    let plain = format!("{kind}: {msg}");
+    let expired = kind.starts_with("ExpiredToken") || kind == "UnrecognizedClientException";
+    if has_key && session && expired {
+        return WantsMfa(format!("The session of {profile} has expired. Enter a new MFA code")).into();
+    }
+    if has_key && !session && kind.starts_with("AccessDenied") {
+        let sure = msg.contains("MFA") || msg.contains("MultiFactor");
+        return WantsMfa(if sure { format!("{profile} needs an MFA code") } else { plain }).into();
+    }
+    anyhow!(plain)
+}
+
+/// The text inside the first `<tag>`. STS and IAM answer in small, flat XML.
+fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let from = xml.find(&format!("<{name}>"))? + name.len() + 2;
+    Some(xml[from..].split_once("</")?.0.trim())
+}
+
+/// A signed call to STS or IAM.
+async fn ask_xml(c: &Credentials, service: &str, host: &str, region: &str, body: String) -> Result<String> {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let ct = "application/x-www-form-urlencoded; charset=utf-8";
+    let res = post(&http, c, host, region, service, ct, None, body).await?;
+    let ok = res.status().is_success();
+    let text = res.text().await?;
+    if !ok {
+        bail!("{}", tag(&text, "Message").unwrap_or("AWS refused the request"));
+    }
+    Ok(text)
+}
+
+/// Open a 12 hour session for `profile` with a code from the person's MFA device.
+pub async fn unlock(profile: &str, region: &str, code: &str) -> Result<()> {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        bail!("The MFA code is 6 digits");
+    }
+    let (name, key) =
+        key_of(profile).with_context(|| format!("No access key found for {}", named(profile)))?;
+    let config = aws_file("AWS_CONFIG_FILE", "config");
+    let creds = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
+    let written = [named(profile), &name]
+        .iter()
+        .find_map(|n| [&config, &creds].iter().find_map(|f| f.get(*n)?.get("mfa_serial").cloned()));
+    let device = match written {
+        Some(d) => d,
+        None => {
+            let list = "Action=ListMFADevices&Version=2010-05-08".to_owned();
+            let help = || {
+                format!("Cannot look up your MFA device. Add mfa_serial to profile {name} in ~/.aws/config")
+            };
+            let xml =
+                ask_xml(&key, "iam", "iam.amazonaws.com", "us-east-1", list).await.with_context(help)?;
+            // Security keys are listed too, but have no codes.
+            let codes = |d: &&str| d.contains(":mfa/");
+            let mut all = xml.split("<member>").filter_map(|m| tag(m, "SerialNumber"));
+            all.find(codes).with_context(help)?.to_owned()
+        }
+    };
+    let region = Some(region.trim()).filter(|r| valid_region(r)).unwrap_or("us-east-1");
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("Action", "GetSessionToken")
+        .append_pair("Version", "2011-06-15")
+        .append_pair("DurationSeconds", &SESSION_SECS.to_string())
+        .append_pair("SerialNumber", &device)
+        .append_pair("TokenCode", &code)
+        .finish();
+    let xml = ask_xml(&key, "sts", &format!("sts.{region}.amazonaws.com"), region, body).await?;
+    let get = |t: &str| tag(&xml, t).map(str::to_owned).context("AWS sent no session");
+    let session = Credentials {
+        key: get("AccessKeyId")?,
+        secret: get("SecretAccessKey")?,
+        token: Some(get("SessionToken")?),
+    };
+    // A minute early, so it never runs out half way through a request.
+    let until = Utc::now() + chrono::Duration::seconds(SESSION_SECS - 60);
+    SESSIONS.lock().unwrap().insert(name, (session, until));
+    UNLOCKED.notify_waiters();
+    Ok(())
+}
+
 pub async fn credentials(profile: &str) -> Result<Credentials> {
-    let name = if profile.trim().is_empty() { "default" } else { profile.trim() };
+    let name = named(profile);
+    if let Some((key, _)) = key_of(name)
+        && let Some((c, until)) = SESSIONS.lock().unwrap().get(&key)
+        && *until > Utc::now()
+    {
+        return Ok(c.clone());
+    }
     if let Some(c) = aws_file("AWS_SHARED_CREDENTIALS_FILE", "credentials").get(name).and_then(from_map) {
         return Ok(c);
     }
@@ -143,7 +280,37 @@ fn sign(
     )
 }
 
+fn valid_region(r: &str) -> bool {
+    !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A signed POST. `target` names the action of JSON services.
+#[allow(clippy::too_many_arguments)]
+async fn post(
+    http: &reqwest::Client,
+    c: &Credentials,
+    host: &str,
+    region: &str,
+    service: &str,
+    content_type: &str,
+    target: Option<&str>,
+    body: String,
+) -> Result<reqwest::Response> {
+    let when = Utc::now();
+    let date = when.format("%Y%m%dT%H%M%SZ").to_string();
+    let mut h = vec![("content-type", content_type), ("host", host), ("x-amz-date", &date)];
+    h.extend(c.token.as_deref().map(|t| ("x-amz-security-token", t)));
+    h.extend(target.map(|t| ("x-amz-target", t)));
+    let auth = sign(c, region, service, when, &h, &body);
+    let mut r = http.post(format!("https://{host}/")).header("authorization", auth);
+    for (k, v) in h.iter().filter(|h| h.0 != "host") {
+        r = r.header(*k, *v);
+    }
+    r.body(body).send().await.context("Cannot reach AWS")
+}
+
 pub struct Client {
+    profile: String,
     http: reqwest::Client,
     creds: Credentials,
     region: String,
@@ -153,14 +320,13 @@ impl Client {
     pub async fn new(profile: &str, region: &str) -> Result<Self> {
         let mut region = region.trim().to_owned();
         if region.is_empty() {
-            let p = if profile.trim().is_empty() { "default" } else { profile.trim() };
-            region = profiles().into_iter().find(|x| x.0 == p).map(|x| x.1).unwrap_or_default();
+            region = profiles().into_iter().find(|x| x.0 == named(profile)).map(|x| x.1).unwrap_or_default();
         }
-        let valid = |c: char| c.is_ascii_alphanumeric() || c == '-';
-        if region.is_empty() || !region.chars().all(valid) {
+        if !valid_region(&region) {
             bail!("Set a region, like ap-southeast-1");
         }
         Ok(Self {
+            profile: named(profile).to_owned(),
             http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
             creds: credentials(profile).await?,
             region,
@@ -170,27 +336,16 @@ impl Client {
     async fn call(&self, action: &str, body: Value) -> Result<Value> {
         let host = format!("logs.{}.amazonaws.com", self.region);
         let target = format!("Logs_20140328.{action}");
-        let when = Utc::now();
-        let date = when.format("%Y%m%dT%H%M%SZ").to_string();
-        let body = body.to_string();
-        let ct = "application/x-amz-json-1.1";
-        let mut h: Vec<(&str, &str)> = vec![("content-type", ct), ("host", &host), ("x-amz-date", &date)];
-        if let Some(t) = &self.creds.token {
-            h.push(("x-amz-security-token", t));
-        }
-        h.push(("x-amz-target", &target));
-        let auth = sign(&self.creds, &self.region, "logs", when, &h, &body);
-        let mut r = self.http.post(format!("https://{host}/")).header("authorization", auth);
-        for (k, v) in h.iter().filter(|h| h.0 != "host") {
-            r = r.header(*k, *v);
-        }
-        let res = r.body(body).send().await.context("Cannot reach CloudWatch")?;
+        let (c, ct) = (&self.creds, "application/x-amz-json-1.1");
+        let res =
+            post(&self.http, c, &host, &self.region, "logs", ct, Some(&target), body.to_string()).await?;
         let ok = res.status().is_success();
         let v: Value = res.json_or_null().await;
         if !ok {
             let kind = v["__type"].as_str().unwrap_or("Error").rsplit('#').next().unwrap_or("");
             let msg = v["message"].as_str().or(v["Message"].as_str()).unwrap_or("request refused");
-            bail!("{kind}: {msg}");
+            let has_key = key_of(&self.profile).is_some();
+            return Err(refusal(&self.profile, kind, msg, self.creds.token.is_some(), has_key));
         }
         Ok(v)
     }
@@ -271,9 +426,10 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
     let LogKind::CloudWatch { profile, region, groups, query, minutes } = &source.kind else {
         return;
     };
-    let status = |ok: bool, text: String| {
-        on(LogEvent::Status { source: source.id.clone(), ok, text });
+    let report = |ok: bool, text: String, mfa: bool| {
+        on(LogEvent::Status { source: source.id.clone(), ok, text, mfa });
     };
+    let status = |ok: bool, text: String| report(ok, text, false);
     if groups.is_empty() {
         return status(false, "Choose a log group".into());
     }
@@ -315,9 +471,12 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                 }
             }
         };
-        status(false, format!("{e:#}"));
-        // Expired sessions recover once the user signs in again.
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        report(false, format!("{e:#}"), wants_mfa(&e));
+        // Expired sessions recover once the user signs in again, here or elsewhere.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+            _ = UNLOCKED.notified() => {}
+        }
     }
 }
 
@@ -378,6 +537,42 @@ mod tests {
         let h = [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")];
         let s = sign(&c, "us-east-1", "service", when, &h, "");
         assert!(s.ends_with("5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"), "{s}");
+    }
+
+    #[test]
+    fn finds_the_key_behind_a_session() {
+        let key = "aws_access_key_id=K\naws_secret_access_key=S\n";
+        let creds = parse_ini(&format!(
+            "[work]\n{key}[work-mfa]\n{key}aws_session_token=T\n[home-long-term]\n{key}[home]\n{key}aws_session_token=T\n[lone]\n{key}aws_session_token=T\n"
+        ));
+        let config = parse_ini("[profile role]\nsource_profile = work\n");
+        let at = |n: &str| key_behind(n, &creds, &config).map(|k| k.0);
+        assert_eq!(at("work").as_deref(), Some("work"));
+        assert_eq!(at("work-mfa").as_deref(), Some("work"));
+        assert_eq!(at("home").as_deref(), Some("home-long-term"));
+        assert_eq!(at("role").as_deref(), Some("work"));
+        assert_eq!(at("lone"), None);
+    }
+
+    #[test]
+    fn knows_when_a_code_helps() {
+        let deny = "not authorized, with an explicit deny: policy/Force_MFA";
+        let e = refusal("work", "AccessDeniedException", deny, false, true);
+        assert!(wants_mfa(&e));
+        assert_eq!(e.to_string(), "work needs an MFA code");
+        assert!(wants_mfa(&refusal("work", "ExpiredTokenException", "expired", true, true)));
+        // Refused although unlocked, or no key to unlock with: a code changes nothing.
+        assert!(!wants_mfa(&refusal("work", "AccessDeniedException", deny, true, true)));
+        assert!(!wants_mfa(&refusal("lone", "ExpiredTokenException", "expired", true, false)));
+        let e = refusal("work", "ResourceNotFoundException", "no group", false, true);
+        assert_eq!((wants_mfa(&e), e.to_string().as_str()), (false, "ResourceNotFoundException: no group"));
+    }
+
+    #[test]
+    fn reads_aws_xml() {
+        let x = "<R><Credentials><AccessKeyId>A</AccessKeyId>\n<SessionToken>t/+=</SessionToken></Credentials></R>";
+        assert_eq!((tag(x, "AccessKeyId"), tag(x, "SessionToken")), (Some("A"), Some("t/+=")));
+        assert_eq!(tag(x, "Message"), None);
     }
 
     #[test]

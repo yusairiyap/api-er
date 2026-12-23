@@ -4,8 +4,10 @@
 use crate::state::settings;
 use crate::suggest;
 use crate::ui::*;
+use api_er_core::history::History;
 use api_er_core::{Id, Param, Var};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Redo, Undo};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kv {
@@ -79,6 +81,11 @@ pub struct KvTable {
     rows: Vec<Row>,
     bulk: Option<Entity<EditorState>>,
     _bulk_sub: Option<Subscription>,
+    history: History<Kv>,
+    /// The rows as of the last change, to tell what the next one did.
+    seen: Vec<Kv>,
+    /// Takes the keyboard when the row that had it is removed, so Ctrl+Z still lands here.
+    focus: FocusHandle,
 }
 
 impl EventEmitter<Changed> for KvTable {}
@@ -91,7 +98,16 @@ impl KvTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut t = Self { kind, owner: owner.into(), rows: vec![], bulk: None, _bulk_sub: None };
+        let mut t = Self {
+            kind,
+            owner: owner.into(),
+            rows: vec![],
+            bulk: None,
+            _bulk_sub: None,
+            history: History::default(),
+            seen: items.clone(),
+            focus: cx.focus_handle(),
+        };
         t.fill(items, window, cx);
         t
     }
@@ -114,7 +130,7 @@ impl KvTable {
                   cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
                 this.pad(w, cx);
-                cx.emit(Changed);
+                this.touched(true, cx);
             }
         };
         let _subs = [cx.subscribe_in(&key, window, on), cx.subscribe_in(&value, window, on)];
@@ -147,6 +163,56 @@ impl KvTable {
             .collect()
     }
 
+    /// Note a change for undo and tell the owner. `typing` joins quick ones into one step.
+    fn touched(&mut self, typing: bool, cx: &mut Context<Self>) {
+        let now = self.items(cx);
+        self.history.record(&self.seen, &now, typing);
+        self.seen = now;
+        cx.emit(Changed);
+        cx.notify();
+    }
+
+    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items = self.items(cx);
+        if if back { self.history.undo(&mut items) } else { self.history.redo(&mut items) } {
+            self.lay(&items, window, cx);
+            self.seen = items;
+            cx.emit(Changed);
+        }
+        cx.notify();
+    }
+
+    /// Show `items`, touching only rows that differ so the caret stays where it is.
+    fn lay(&mut self, items: &[Kv], window: &mut Window, cx: &mut Context<Self>) {
+        for (ix, i) in items.iter().enumerate() {
+            let Some(r) = self.rows.get_mut(ix) else {
+                let r = self.row(i.clone(), window, cx);
+                self.rows.push(r);
+                continue;
+            };
+            for (field, new) in [(&r.key, &i.key), (&r.value, &i.value)] {
+                if field.read(cx).value() != new.as_str() {
+                    field.update(cx, |f, cx| f.set_value(new.clone(), window, cx));
+                }
+            }
+            if r.secret != i.secret {
+                r.value.update(cx, |v, cx| v.set_masked(i.secret, window, cx));
+            }
+            (r.enabled, r.file, r.secret, r.note) = (i.enabled, i.file, i.secret, i.note.clone());
+        }
+        self.rows.truncate(items.len());
+        self.pad(window, cx);
+        self.keep_focus(window, cx);
+    }
+
+    /// The focused row may just have been removed.
+    fn keep_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let has = |e: &Entity<InputState>| e.focus_handle(cx).is_focused(window);
+        if !self.rows.iter().any(|r| has(&r.key) || has(&r.value)) {
+            self.focus.focus(window, cx);
+        }
+    }
+
     pub fn params(&self, cx: &App) -> Vec<Param> {
         self.items(cx).into_iter().map(Kv::param).collect()
     }
@@ -154,6 +220,7 @@ impl KvTable {
     /// Replace the rows without reporting a change.
     pub fn set(&mut self, items: Vec<Kv>, window: &mut Window, cx: &mut Context<Self>) {
         if self.items(cx) != items {
+            self.seen = items.clone();
             self.fill(items, window, cx);
             cx.notify();
         }
@@ -201,7 +268,7 @@ impl KvTable {
                 })
                 .collect();
             this.fill(items, w, cx);
-            cx.emit(Changed);
+            this.touched(true, cx);
         }));
         self.bulk = Some(ed);
         cx.notify();
@@ -263,12 +330,43 @@ impl Render for KvTable {
                 .child(div().flex_1().min_h(rems(8.)).child(suggest::code(ed, cx)))
                 .into_any_element();
         }
+        let (undo, redo) = (self.history.can_undo(), self.history.can_redo());
         let last = self.rows.len().saturating_sub(1);
         let kind = self.kind;
         let eyes = settings(cx).secret_buttons;
         v_flex()
             .w_full()
-            .child(h_flex().justify_end().pb_1().child(switch))
+            .key_context("KvTable")
+            .track_focus(&self.focus)
+            // Before a field's own undo, which knows nothing of the other rows.
+            .capture_action(cx.listener(|this, _: &Undo, w, cx| {
+                cx.stop_propagation();
+                this.step(true, w, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, w, cx| {
+                cx.stop_propagation();
+                this.step(false, w, cx)
+            }))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .pb_1()
+                    .when(undo || redo, |d| {
+                        d.child(
+                            tool("undo", IconName::Undo2, "Undo, Ctrl+Z")
+                                .xsmall()
+                                .disabled(!undo)
+                                .on_click(cx.listener(|this, _, w, cx| this.step(true, w, cx))),
+                        )
+                        .child(
+                            tool("redo", IconName::Redo2, "Redo, Ctrl+Y")
+                                .xsmall()
+                                .disabled(!redo)
+                                .on_click(cx.listener(|this, _, w, cx| this.step(false, w, cx))),
+                        )
+                    })
+                    .child(switch),
+            )
             .children(self.rows.iter().enumerate().map(|(ix, r)| {
                 let spare = ix == last;
                 h_flex()
@@ -284,8 +382,7 @@ impl Render for KvTable {
                         d.child(Checkbox::new(("on", ix)).checked(r.enabled).small().on_click(cx.listener(
                             move |this, on: &bool, _, cx| {
                                 this.rows[ix].enabled = *on;
-                                cx.emit(Changed);
-                                cx.notify();
+                                this.touched(false, cx);
                             },
                         )))
                     }))
@@ -322,8 +419,8 @@ impl Render for KvTable {
                                                 move |this, _, w, cx| {
                                                     this.rows.remove(ix);
                                                     this.pad(w, cx);
-                                                    cx.emit(Changed);
-                                                    cx.notify();
+                                                    this.keep_focus(w, cx);
+                                                    this.touched(false, cx);
                                                 },
                                             )),
                                         )),
@@ -340,8 +437,7 @@ impl Render for KvTable {
                         d.child(tool(("file", ix), IconName::File, "Send a file").selected(r.file).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.rows[ix].file ^= true;
-                                cx.emit(Changed);
-                                cx.notify();
+                                this.touched(false, cx);
                             }),
                         ))
                     })
@@ -356,8 +452,7 @@ impl Render for KvTable {
                             r.secret ^= true;
                             let s = r.secret;
                             r.value.update(cx, |v, cx| v.set_masked(s, w, cx));
-                            cx.emit(Changed);
-                            cx.notify();
+                            this.touched(false, cx);
                         })))
                     })
             }))

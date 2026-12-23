@@ -8,6 +8,7 @@ use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::{Environment, Folder, Id, Var};
+use gpui_kit::component::{resizable_panel, tooltip::Tooltip, v_resizable};
 
 const SETTLE: Duration = Duration::from_millis(300);
 
@@ -277,18 +278,24 @@ impl Render for EnvView {
         let picture = if self.id.is_none() { IconName::Globe } else { IconName::Layers };
         if self.pane {
             let go = self.id.clone().map_or(Go::Globals, Go::Environment);
-            let name = div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD);
+            let name = div()
+                .id("open")
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .underline()
+                .cursor_pointer()
+                .hover(|d| d.text_color(k.accent))
+                .tooltip(|w, cx| Tooltip::new("Open in a tab").build(w, cx))
+                .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(go.clone(), cx)))
+                .test_support();
             return v_flex()
                 .size_full()
                 .child(
                     h_flex()
                         .gap_2()
                         .child(icon(picture).small().text_color(k.accent))
-                        .child(name.child(self.title(cx)))
-                        .child(
-                            tool("tab", IconName::ExternalLink, "Open in a tab")
-                                .on_click(move |_, _, cx| state(cx).update(cx, |s, cx| s.go(go.clone(), cx))),
-                        ),
+                        .child(name.child(self.title(cx))),
                 )
                 .child(scroll("vars", self.vars.clone()));
         }
@@ -371,7 +378,11 @@ impl VarsPane {
 impl Render for VarsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
-        let half = || div().flex_1().min_h_0().w_full();
+        let env = match &self.env {
+            Some(v) => v.clone().into_any_element(),
+            None => empty(IconName::Layers, "Pick an environment at the top right", cx).into_any_element(),
+        };
+        let half = || resizable_panel().size_range(px(110.)..Pixels::MAX);
         v_flex()
             .size_full()
             .p_3()
@@ -384,11 +395,12 @@ impl Render for VarsPane {
                     state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.vars_open = false))
                 }),
             ))
-            .child(match &self.env {
-                Some(v) => half().child(v.clone()),
-                None => half().child(empty(IconName::Layers, "Pick an environment at the top right", cx)),
-            })
-            .child(div().h(px(1.)).w_full().bg(k.border))
-            .child(half().child(self.globals.clone()))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_resizable("vars-split")
+                        .child(half().child(div().size_full().pb_2().child(env)))
+                        .child(half().child(div().size_full().pt_3().child(self.globals.clone()))),
+                ),
+            )
     }
 }

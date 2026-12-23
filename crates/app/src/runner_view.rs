@@ -1,6 +1,7 @@
 //! Run a folder of requests in order, or put it under load and watch it live.
 
 use crate::kv::{PickWhat, pick};
+use crate::log_text::LogText;
 use crate::response_view::save_file;
 use crate::state::{Go, settings, state};
 use crate::ui::*;
@@ -713,35 +714,32 @@ fn tile(value: String, label: &'static str, color: Hsla, cx: &App) -> Div {
 /// The full log of one exchange in a dialog, ready to copy.
 pub fn show_log(x: Rc<Exchange>, window: &mut Window, cx: &mut App) {
     let text = transcript::full(&x, settings(cx).redact_logs);
-    let ed = editor(&text, "text", window, cx);
+    let log = LogText::new(&text, window, cx);
     let st = state(cx);
     window.open_dialog(cx, move |d, _, cx| {
         let (text, id, st) = (text.clone(), x.request_id.clone(), st.clone());
         let saved = st.read(cx).saved(&id).cloned();
         d.title(x.name.clone()).w(px(820.)).child(
-            v_flex()
-                .gap_3()
-                .child(div().h(rems(28.)).child(Editor::new(&ed).readonly(true).h(relative(1.))))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .when_some(saved, |d, r| {
-                            let st = st.clone();
-                            d.child(Button::new("open").label("Open request").on_click(move |_, w, cx| {
-                                w.close_dialog(cx);
-                                let r = Box::new(r.clone());
-                                st.update(cx, |s, cx| s.go(Go::Request(r), cx));
-                            }))
-                        })
-                        .child(
-                            Button::new("copy")
-                                .primary()
-                                .icon(icon(IconName::Copy))
-                                .label("Copy log")
-                                .on_click(move |_, w, cx| copy(text.clone(), "Full log", w, cx)),
-                        ),
-                ),
+            v_flex().gap_3().child(div().h(rems(28.)).child(log.view())).child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .when_some(saved, |d, r| {
+                        let st = st.clone();
+                        d.child(Button::new("open").label("Open request").on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let r = Box::new(r.clone());
+                            st.update(cx, |s, cx| s.go(Go::Request(r), cx));
+                        }))
+                    })
+                    .child(
+                        Button::new("copy")
+                            .primary()
+                            .icon(icon(IconName::Copy))
+                            .label("Copy log")
+                            .on_click(move |_, w, cx| copy(text.clone(), "Full log", w, cx)),
+                    ),
+            ),
         )
     });
 }

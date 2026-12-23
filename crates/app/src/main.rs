@@ -5,8 +5,10 @@
 mod auth;
 mod console;
 mod details;
+mod frost;
 mod jump;
 mod kv;
+mod log_text;
 mod logs_view;
 mod mood;
 mod request_view;
@@ -21,6 +23,8 @@ mod suggest;
 mod theme;
 mod transfer;
 mod ui;
+#[cfg(test)]
+mod window_tests;
 mod wizard;
 
 use api_er_core::store::Store;
@@ -44,6 +48,7 @@ icon_assets!(
         ExternalLink,
         FolderPlus,
         Gauge,
+        KeyRound,
         Layers,
         Library,
         ListChecks,
@@ -54,6 +59,7 @@ icon_assets!(
         Pin,
         PinOff,
         Plug,
+        Redo2,
         Rows2,
         Save,
         ScrollText,
@@ -62,6 +68,7 @@ icon_assets!(
         SunMoon,
         Timer,
         Trash,
+        Undo2,
         Upload,
         WandSparkles,
         X
@@ -140,11 +147,12 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
             window_min_size: Some(size(px(760.), px(520.))),
             app_id: Some("api-er".into()),
-            window_background: theme::backdrop(state::settings(cx).frosted),
             ..TitleBar::window_options()
         };
         cx.open_window(options, |window, cx| {
             window.set_window_title("api-er");
+            frost::smooth(window);
+            frost::backdrop(window, theme::skin(cx).bg);
             let shell = cx.new(|cx| shell::Shell::new(window, cx));
             // The shell paints the backdrop itself. A second one under it would block the glass.
             cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx).bg(transparent_black()))
