@@ -255,6 +255,46 @@ impl LogsView {
         cx.notify();
     }
 
+    pub fn any_open(&self) -> bool {
+        self.touch.open.iter().any(|o| !o.closing)
+    }
+
+    /// Close every opened line. What is on top of the view stays there.
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        let tops: Vec<_> = self
+            .shown
+            .iter()
+            .zip(&self.scroll)
+            .map(|(c, g)| {
+                let y = -g.offset().y;
+                let row = row_at(&c.sizes, y);
+                (row, y - above(&c.sizes, row))
+            })
+            .collect();
+        // Only what can be seen closes smoothly, the lines further up are closed at once.
+        let below = |line: &Rc<LogLine>| {
+            self.shown
+                .iter()
+                .zip(&tops)
+                .any(|(c, (top, _))| c.rows.iter().skip(*top).any(|i| Rc::ptr_eq(&self.lines[*i], line)))
+        };
+        let keep: Vec<bool> = self.touch.open.iter().map(|o| below(&o.line)).collect();
+        let mut keep = keep.into_iter();
+        self.touch.open.retain(|_| keep.next().unwrap_or(false));
+        for o in self.touch.open.iter_mut().filter(|o| !o.closing) {
+            (o.closing, o.since) = (true, Instant::now());
+        }
+        self.size_up(cx);
+        for ((c, g), (row, within)) in self.shown.iter().zip(&self.scroll).zip(tops) {
+            // Deep inside a long opened line, its beginning is what remains.
+            let within = if within < self.row { within } else { px(0.) };
+            let x = g.offset().x;
+            g.list.base_handle().set_offset(point(x, -(above(&c.sizes, row) + within)));
+        }
+        self.settle();
+        cx.notify();
+    }
+
     /// The place in the text that is nearest to a point.
     fn place(&self, column: usize, at: At) -> Option<Place> {
         let texts = self.scroll.get(column)?.texts.borrow();
@@ -685,7 +725,15 @@ impl LogsView {
                         }
                     })
                 },
-            ));
+            ))
+            .when(this.any_open(), |m| {
+                let v = me.clone();
+                m.item(
+                    PopupMenuItem::new("Collapse all")
+                        .icon(icon(IconName::ChevronsDownUp))
+                        .on_click(move |_, _, cx| v.update(cx, |v, cx| v.collapse_all(cx))),
+                )
+            });
         let Some(words) = words else { return m };
         let short: String = words.chars().take(24).collect();
         let short = if short.len() < words.len() { format!("{short}…") } else { short };

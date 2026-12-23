@@ -45,6 +45,7 @@ icon_assets!(
         ArrowDownToLine,
         ArrowUpToLine,
         Braces,
+        ChevronsDownUp,
         Circle,
         Clock,
         Code,

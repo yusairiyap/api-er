@@ -565,6 +565,11 @@ impl Render for LogsView {
                         })),
                     )
                     .child(
+                        tool("collapse", IconName::ChevronsDownUp, "Collapse all")
+                            .disabled(!self.any_open())
+                            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+                    )
+                    .child(
                         tool("copy", IconName::Copy, "Copy shown lines")
                             .on_click(cx.listener(|this, _, w, cx| copy(this.visible_text(), "Log", w, cx))),
                     )
@@ -1214,6 +1219,35 @@ mod tests {
             click(at(window, 1, 100.), window, cx);
             assert_eq!(high(view.read(cx), 1), high(view.read(cx), 0));
             assert!(view.read(cx).stick, "nothing is open, so it follows again");
+
+            // All at once, from the toolbar. Further down, the line on top stays there.
+            view.update(cx, |v, cx| [1, 3].into_iter().for_each(|row| v.toggle(0, row, cx)));
+            (0..2).for_each(|_| window.render_frame(cx));
+            assert!(high(view.read(cx), 3) > high(view.read(cx), 0));
+            window.click("collapse", cx);
+            (0..2).for_each(|_| window.render_frame(cx));
+            assert!(!view.read(cx).any_open() && view.read(cx).stick);
+            assert_eq!(high(view.read(cx), 1), high(view.read(cx), 0));
+            view.update(cx, |v, cx| {
+                v.toggle(0, 1, cx);
+                v.toggle(0, 45, cx);
+            });
+            (0..2).for_each(|_| window.render_frame(cx));
+            view.update(cx, |v, _| {
+                let y = super::above(&v.shown[0].sizes, 40);
+                v.scroll[0].list.base_handle().set_offset(point(px(0.), -y));
+            });
+            window.render_frame(cx);
+            let was = at(window, 40, 0.).y;
+            window.click("collapse", cx);
+            (0..2).for_each(|_| window.render_frame(cx));
+            assert!((at(window, 40, 0.).y - was).abs() < px(1.));
+            assert_eq!(high(view.read(cx), 45), high(view.read(cx), 0));
+            view.update(cx, |v, cx| {
+                v.stick = true;
+                v.refilter(cx);
+            });
+            (0..2).for_each(|_| window.render_frame(cx));
 
             // From within one line to within another.
             window.drag(at(window, 4, 140.), at(window, 2, 140.), cx);
