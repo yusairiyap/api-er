@@ -8,7 +8,7 @@ use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::{Environment, Folder, Id, Var};
-use gpui_kit::component::{resizable_panel, tooltip::Tooltip, v_resizable};
+use gpui_kit::component::{tooltip::Tooltip, v_resizable};
 
 const SETTLE: Duration = Duration::from_millis(300);
 
@@ -387,7 +387,6 @@ impl Render for VarsPane {
             Some(v) => v.clone().into_any_element(),
             None => empty(IconName::Layers, "Pick an environment at the top right", cx).into_any_element(),
         };
-        let half = || resizable_panel().size_range(px(110.)..Pixels::MAX);
         v_flex()
             .size_full()
             .p_3()
@@ -400,12 +399,16 @@ impl Render for VarsPane {
                     state(cx).update(cx, |s, cx| s.edit_settings(cx, |s| s.vars_open = false))
                 }),
             ))
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_resizable("vars-split")
-                        .child(half().child(reveal(("env", used), div().size_full().pb_2().child(env), cx)))
-                        .child(half().child(div().size_full().pt_3().child(self.globals.clone()))),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(split(
+                v_resizable("vars-split"),
+                "vars",
+                |a, b| {
+                    let env = reveal(("env", used), div().size_full().pb_2().child(env), cx);
+                    let globals = div().size_full().pt_3().child(self.globals.clone());
+                    let range = px(110.)..Pixels::MAX;
+                    [a.size_range(range.clone()).child(env), b.size_range(range).child(globals)]
+                },
+                cx,
+            )))
     }
 }

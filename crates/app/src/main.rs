@@ -154,7 +154,8 @@ fn main() {
         cx.open_window(options, |window, cx| {
             window.set_window_title("api-er");
             frost::smooth(window);
-            frost::backdrop(window, theme::skin(cx).bg, true);
+            let k = theme::skin(cx);
+            frost::backdrop(window, k.bg, k.blur, true);
             let shell = cx.new(|cx| shell::Shell::new(window, cx));
             // The shell paints the backdrop itself. A second one under it would block the glass.
             cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx).bg(transparent_black()))

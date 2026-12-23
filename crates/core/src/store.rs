@@ -9,6 +9,7 @@ use crate::http::HttpDefaults;
 use crate::*;
 use anyhow::{Context as _, Result};
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,20 @@ impl Tools {
     }
 }
 
+/// Shares of a split, by its name. They add up to 1.
+pub type Splits = BTreeMap<String, Vec<f32>>;
+
+/// What was dragged to another size. Anything else keeps its usual one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneSizes {
+    /// In pixels, as these stay the same when the window changes.
+    pub sidebar: Option<f32>,
+    pub vars: Option<f32>,
+    pub console: Option<f32>,
+    pub splits: Splits,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -77,6 +92,10 @@ pub struct Settings {
     pub accent: String,
     /// What is behind the window shows through its frame, blurred.
     pub frosted: bool,
+    /// How clear the frosted glass is, from 0 to 1.
+    pub glass_clear: f32,
+    /// How much it blurs: 0 not at all, 1 a little, 2 a lot. Windows has no steps between.
+    pub glass_blur: u8,
     /// 1.0 is 100%.
     pub scale: f32,
     pub code_size: f32,
@@ -100,6 +119,7 @@ pub struct Settings {
     /// How much of a table's width the names take: variables, and everything else.
     pub vars_names: f32,
     pub pair_names: f32,
+    pub panes: PaneSizes,
 }
 
 impl Default for Settings {
@@ -110,6 +130,8 @@ impl Default for Settings {
             look: Look::System,
             accent: "Lagoon".into(),
             frosted: false,
+            glass_clear: 0.4,
+            glass_blur: 2,
             scale: 1.0,
             code_size: 13.0,
             animations: true,
@@ -129,6 +151,7 @@ impl Default for Settings {
             vars_open: false,
             vars_names: Self::NAMES,
             pair_names: Self::NAMES,
+            panes: PaneSizes::default(),
         }
     }
 }
@@ -170,6 +193,9 @@ pub struct Session {
     pub panes: Vec<PaneState>,
     #[serde(default)]
     pub expanded: Vec<Id>,
+    /// How the panes share the space: `columns`, and `rows-<column>`.
+    #[serde(default)]
+    pub splits: Splits,
 }
 
 /// A past request, small enough to keep a few hundred of.

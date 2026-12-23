@@ -9,6 +9,7 @@ pub use gpui_kit::component::scroll::ScrollableElement as _;
 pub use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
+pub use gpui_kit::component::{ResizablePanel, ResizablePanelGroup, ResizableState, resizable_panel};
 pub use gpui_kit::prelude::*;
 pub use gpui_kit::*;
 pub use std::rc::Rc;
@@ -141,6 +142,37 @@ pub fn animate<E: IntoElement + 'static>(
     }
     let a = Animation::new(Duration::from_millis(millis)).with_easing(ease_out_quint());
     el.with_animation(key, a, f).into_any_element()
+}
+
+/// A part of a split that starts at `share` of it, or as large as the others.
+pub fn part(share: Option<f32>) -> ResizablePanel {
+    let p = resizable_panel();
+    // The panel takes this until it is first measured, and its own size from then on.
+    share.map_or(p, |s| resizable_panel().flex_basis(relative(s)))
+}
+
+/// What each part of a split takes of it.
+pub fn shares(split: &Entity<ResizableState>, cx: &App) -> Vec<f32> {
+    let sizes: Vec<f32> = split.read(cx).sizes().iter().map(|s| s.as_f32()).collect();
+    let all = sizes.iter().sum::<f32>().max(1.);
+    sizes.iter().map(|s| s / all).collect()
+}
+
+/// Two parts, `v` or `h`, that keep the shares they were dragged to under `name`.
+pub fn split(
+    group: ResizablePanelGroup,
+    name: &'static str,
+    parts: impl FnOnce(ResizablePanel, ResizablePanel) -> [ResizablePanel; 2],
+    cx: &App,
+) -> ResizablePanelGroup {
+    let kept = crate::state::settings(cx).panes.splits.get(name).filter(|s| s.len() == 2);
+    let at = |i: usize| kept.map(|s| s[i]);
+    group.children(parts(part(at(0)), part(at(1)))).on_resize(move |split, _, cx| {
+        let now = shares(split, cx);
+        crate::settings_view::edit(cx, |s| {
+            s.panes.splits.insert(name.into(), now);
+        })
+    })
 }
 
 /// Content that rises into place when `key` changes.

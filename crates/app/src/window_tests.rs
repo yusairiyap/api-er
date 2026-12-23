@@ -3,13 +3,13 @@
 use crate::state::state;
 use crate::ui::{EditorState, Input, InputState};
 use crate::{shell, state, suggest};
-use api_er_core::store::Store;
+use api_er_core::store::{PaneState, Session, Settings, Store, TabState};
 use api_er_core::{Environment, Var};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Point, Render, Styled as _, TestAppContext, Window, div, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext, Window, div, point, px, size,
 };
 use std::time::Duration;
 
@@ -312,6 +312,95 @@ fn a_pane_comes_back_at_the_width_it_had(cx: &mut TestAppContext) {
     let low = press(cx, &["ctrl-`"]).unwrap();
     assert_eq!((low.left(), low.size.width), (wide.left(), wide.size.width));
     assert_eq!(press(cx, &["ctrl-`"]), Some(wide));
+}
+
+#[gpui_kit::test]
+fn sizes_are_there_after_a_restart(cx: &mut TestAppContext) {
+    let first = open("restart", cx);
+    let tab = || TabState { request: api_er_core::Request::default(), pinned: false, dirty: true };
+    let pane = |column| PaneState { tabs: vec![tab()], active: 0, column };
+    let panes = Session { panes: vec![pane(0), pane(1), pane(1)], ..Default::default() };
+    let store = cx.update(|cx| state(cx).read(cx).store.clone());
+    store.save("session", &panes).unwrap();
+    let start = |cx: &mut TestAppContext| {
+        // Only what is on disk counts.
+        let saved = store.load::<Settings>("settings");
+        cx.update(|cx| state(cx).update(cx, |s, _| s.settings = saved));
+        let w = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
+            let shell = cx.new(|cx| shell::Shell::new(window, cx));
+            Root::new(shell, window, cx)
+        });
+        AnyWindowHandle::from(w)
+    };
+    let look = |cx: &mut TestAppContext, w: AnyWindowHandle| {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(w, |_, window, cx| window.render_frame(cx)).unwrap();
+        }
+        cx.update_window(w, |_, window, _| {
+            let vars = window.find("vars-pane").bounds();
+            let undo = window.find_all_by_label("Bulk edit").iter().map(|e| e.bounds()).collect::<Vec<_>>();
+            // Panes and tabs count together: each pane comes before its tab.
+            let panes = [1usize, 3, 5].map(|id| window.find(("pane", id)).bounds());
+            (vars, undo, panes)
+        })
+        .unwrap()
+    };
+    cx.update_window(first, |_, window, _| window.remove_window()).unwrap();
+    let w = start(cx);
+    let (vars, tables, [a, b, c]) = look(cx, w);
+    assert!((a.size.width - b.size.width).abs() < px(1.) && (b.size.height - c.size.height).abs() < px(1.));
+    let drags = [
+        (point(vars.left() - px(shell::GUTTER), vars.center().y), point(px(70.), px(0.))),
+        (point(a.left() - px(shell::GUTTER), a.center().y), point(px(-40.), px(0.))),
+        (point(b.center().x, c.top() - px(shell::GUTTER)), point(px(0.), px(120.))),
+    ];
+    for (from, by) in drags {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag(from, from + by, cx)
+        })
+        .unwrap();
+        look(cx, w);
+    }
+    // The first two and the split between the variables and the globals.
+    let (_, _, [a, b, _]) = look(cx, w);
+    cx.update_window(w, |_, window, cx| {
+        let from = point(b.left() - px(shell::GUTTER), a.center().y);
+        window.drag(from, from + point(px(35.), px(0.)), cx);
+        let globals = tables[1].top() - px(24.);
+        let from = (0..60).step_by(3).map(|i| point(vars.center().x, globals - px(i as f32)));
+        let before = state(cx).read(cx).settings.panes.splits.clone();
+        for from in from {
+            window.render_frame(cx);
+            window.drag(from, from - point(px(0.), px(80.)), cx);
+            if state(cx).read(cx).settings.panes.splits != before {
+                break;
+            }
+        }
+    })
+    .unwrap();
+    let before = look(cx, w);
+    assert_ne!(before.1, tables);
+    assert_ne!(before.0.size.width, vars.size.width);
+    assert!(before.2[0].size.width > before.2[1].size.width + px(30.), "{before:?}");
+    assert!(before.2[1].size.height > before.2[2].size.height + px(100.));
+    // The open tabs are saved shortly after the last change.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let sizes = store.load::<Settings>("settings").panes;
+    assert!(sizes.sidebar.is_some() && sizes.vars.is_some() && sizes.console.is_none(), "{sizes:?}");
+    cx.update_window(w, |_, window, _| window.remove_window()).unwrap();
+
+    let w = start(cx);
+    let after = look(cx, w);
+    let flat = |(vars, tables, panes): &(Bounds<Pixels>, Vec<Bounds<Pixels>>, [Bounds<Pixels>; 3])| {
+        let all = [vars].into_iter().chain(tables).chain(panes);
+        all.flat_map(|b| [b.left(), b.top(), b.size.width, b.size.height]).collect::<Vec<_>>()
+    };
+    for (x, y) in flat(&before).into_iter().zip(flat(&after)) {
+        assert!((x - y).abs() < px(1.5), "{before:?} {after:?}");
+    }
 }
 
 #[gpui_kit::test]

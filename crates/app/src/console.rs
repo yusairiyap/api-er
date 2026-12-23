@@ -4,7 +4,7 @@ use crate::log_text::LogText;
 use crate::state::{settings, state};
 use crate::ui::*;
 use api_er_core::{Exchange, transcript};
-use gpui_kit::component::{h_resizable, resizable_panel};
+use gpui_kit::component::h_resizable;
 
 pub struct Console {
     picked: Option<Rc<Exchange>>,
@@ -156,10 +156,16 @@ impl Render for Console {
                     reveal(key, el, cx)
                 }
             };
-            h_resizable("console")
-                .child(resizable_panel().child(div().size_full().pr_1().child(list)))
-                .child(resizable_panel().child(div().size_full().pl_1().child(detail)))
-                .into_any_element()
+            split(
+                h_resizable("console"),
+                "console",
+                |a, b| {
+                    let detail = div().size_full().pl_1().child(detail);
+                    [a.child(div().size_full().pr_1().child(list)), b.child(detail)]
+                },
+                cx,
+            )
+            .into_any_element()
         };
         v_flex()
             .size_full()

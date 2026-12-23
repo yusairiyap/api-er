@@ -9,21 +9,26 @@ use gpui_kit::{Hsla, Window, WindowBackgroundAppearance};
 /// Whether the system tints the glass. If not, the shell has to paint the colour over it.
 pub const TINTED: bool = cfg!(windows);
 
-/// Put blurred glass of this colour behind the window, or nothing when it is solid.
+/// Put glass of this colour behind the window, or nothing when it is solid. `blur` is 0 to 2.
 /// `new` when there was no glass before: only then does GPUI have to hear of it, and telling
 /// it again would take the colour away for a moment.
-pub fn backdrop(window: &Window, bg: Hsla, new: bool) {
+pub fn backdrop(window: &Window, bg: Hsla, blur: u8, new: bool) {
     if bg.a >= 1. {
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         return;
     }
     // Without this GPUI fills the picture with white before it draws.
-    if new {
-        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+    if new || !TINTED {
+        let clear = blur == 0 && !TINTED;
+        window.set_background_appearance(if clear {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Blurred
+        });
     }
     // GPUI's own blur has no colour, so the same system call is made again with one.
     #[cfg(windows)]
-    sys::tint(window, bg);
+    sys::tint(window, bg, blur);
 }
 
 /// Draw right after every size change instead of a moment later.
@@ -70,14 +75,16 @@ mod sys {
     }
 
     /// The call GPUI makes for `Blurred`, which cannot be given a colour through GPUI.
-    pub fn tint(window: &Window, bg: Hsla) {
+    pub fn tint(window: &Window, bg: Hsla, blur: u8) {
         const ACRYLIC: u32 = 4;
+        // Only a colour, a light blur, and the strong one. Windows takes no radius.
+        let state = [2, 3, ACRYLIC][blur.min(2) as usize];
         const ACCENT_POLICY: u32 = 0x13;
         let Some(hwnd) = handle(window) else { return };
         let c = bg.to_rgb();
         let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
         let color = byte(c.a).max(1) << 24 | byte(c.b) << 16 | byte(c.g) << 8 | byte(c.r);
-        let mut accent = Accent { state: ACRYLIC, flags: 0, color, animation: 0 };
+        let mut accent = Accent { state, flags: if state == ACRYLIC { 0 } else { 2 }, color, animation: 0 };
         let mut data = Attribute { kind: ACCENT_POLICY, data: &mut accent, size: size_of::<Accent>() };
         // SAFETY: the function has this shape since Windows 10, and copies what it is given.
         unsafe {

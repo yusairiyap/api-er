@@ -114,7 +114,8 @@ impl AppState {
         }
         let looks = |s: &Settings| {
             let sizes = (s.scale.to_bits(), s.code_size.to_bits());
-            (s.look, s.accent.clone(), s.frosted, sizes, s.animations)
+            let glass = (s.frosted, s.glass_clear.to_bits(), s.glass_blur);
+            (s.look, s.accent.clone(), glass, sizes, s.animations)
         };
         if looks(&s) != looks(&before) {
             cx.defer(move |cx| crate::theme::apply(&s, cx));

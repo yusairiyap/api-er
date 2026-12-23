@@ -13,7 +13,7 @@ use api_er_core::vars::{sync_params_from_url, url_with_params};
 use api_er_core::*;
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{h_resizable, v_resizable};
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -1196,14 +1196,20 @@ impl Render for RequestView {
             return div().size_full().child(top);
         }
         let id = SharedString::from(format!("split-{}-{side}", self.req.id));
-        let group = if side { h_resizable(id) } else { v_resizable(id) };
-        div().size_full().child(
-            group.child(resizable_panel().size_range(px(220.)..Pixels::MAX).child(top)).child(
-                resizable_panel()
-                    .size_range(px(120.)..Pixels::MAX)
-                    .child(div().size_full().bg(skin(cx).well).child(bottom)),
-            ),
-        )
+        let (group, name) =
+            if side { (h_resizable(id), "answer-right") } else { (v_resizable(id), "answer-below") };
+        let bottom = div().size_full().bg(skin(cx).well).child(bottom);
+        div().size_full().child(split(
+            group,
+            name,
+            |a, b| {
+                [
+                    a.size_range(px(220.)..Pixels::MAX).child(top),
+                    b.size_range(px(120.)..Pixels::MAX).child(bottom),
+                ]
+            },
+            cx,
+        ))
     }
 }
 

@@ -13,10 +13,10 @@ use crate::state::{Go, settings, state};
 use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
-use api_er_core::store::{PaneState, Session, TabState};
+use api_er_core::store::{PaneState, Session, Splits, TabState};
 use api_er_core::{Id, Request};
 use gpui_kit::component::input::{Redo, Undo};
-use gpui_kit::component::{TitleBar, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{TitleBar, h_resizable, v_resizable};
 
 actions!(
     api_er,
@@ -192,6 +192,9 @@ pub struct Shell {
     hint: Option<Hint>,
     next_id: usize,
     closed: Vec<TabState>,
+    /// How the panes share the space, and the layout that is for. Empty: evenly.
+    splits: Splits,
+    layout: String,
     autosave: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -232,6 +235,8 @@ impl Shell {
             hint: None,
             next_id: 0,
             closed: vec![],
+            splits: session.splits,
+            layout: String::new(),
             autosave: None,
             _subs,
         };
@@ -757,7 +762,8 @@ impl Shell {
             .collect();
         let st = state(cx);
         let s = st.read(cx);
-        let session = Session { panes, expanded: s.expanded.iter().cloned().collect() };
+        let session =
+            Session { panes, expanded: s.expanded.iter().cloned().collect(), splits: self.splits.clone() };
         if let Err(e) = s.store.save("session", &session) {
             eprintln!("api-er: cannot save the session: {e:#}");
         }
@@ -1197,6 +1203,7 @@ impl Shell {
         let telnet = tools.telnet;
         v_flex()
             .id(("pane", pane_id))
+            .test_support()
             .size_full()
             .rounded(px(12.))
             .bg(k.surface)
@@ -1466,36 +1473,88 @@ impl Render for Shell {
         let columns = self.panes.iter().map(|p| p.column).max().unwrap_or(0) + 1;
         // Ids carry the layout, so sizes start even whenever it changes.
         let layout = self.panes.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join("-");
-        let mut body = h_resizable(SharedString::from(format!("columns-{layout}")));
+        if self.layout != layout {
+            // What was saved is for the layout the app starts with.
+            let same = self.splits.get("columns").is_none_or(|s| s.len() == columns);
+            if !self.layout.is_empty() || !same {
+                self.splits.clear();
+            }
+            self.layout = layout.clone();
+        }
+        let kept = |name: &str, n: usize| self.splits.get(name).filter(|s| s.len() == n).cloned();
+        let this = cx.entity();
+        let keep = |name: String| {
+            let this = this.clone();
+            move |split: &Entity<ResizableState>, _: &mut Window, cx: &mut App| {
+                let now = shares(split, cx);
+                this.update(cx, |this, cx| {
+                    this.splits.insert(name.clone(), now);
+                    this.changed(cx);
+                })
+            }
+        };
+        let wide = kept("columns", columns);
+        let mut body =
+            h_resizable(SharedString::from(format!("columns-{layout}"))).on_resize(keep("columns".into()));
         for c in 0..columns {
-            let mut col = v_resizable(SharedString::from(format!("rows-{layout}-{c}")));
-            for ix in (0..self.panes.len()).filter(|i| self.panes[*i].column == c) {
+            let name = format!("rows-{c}");
+            let rows: Vec<_> = (0..self.panes.len()).filter(|i| self.panes[*i].column == c).collect();
+            let high = kept(&name, rows.len());
+            let mut col = v_resizable(SharedString::from(format!("rows-{layout}-{c}"))).on_resize(keep(name));
+            for (n, ix) in rows.into_iter().enumerate() {
                 col = col.child(
-                    resizable_panel()
+                    part(high.as_ref().map(|s| s[n]))
                         .size_range(px(180.)..Pixels::MAX)
                         .child(div().size_full().p(px(GUTTER)).child(self.pane(ix, cx))),
                 );
             }
-            body = body.child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(col));
+            body = body.child(part(wide.as_ref().map(|s| s[c])).size_range(px(280.)..Pixels::MAX).child(col));
         }
         // A closed pane is hidden, not left out, so it comes back at the size it had.
         let side = |open: bool, size: Pixels, range: std::ops::Range<Pixels>| {
             resizable_panel().visible(open).fixed().size(size).size_range(range)
         };
+        let view = window.viewport_size();
+        let sidebar = s.panes.sidebar.map_or(px(280. * s.scale), px);
+        let console = s.panes.console.map_or(px(260.), px).min(view.height * 0.7);
+        // Wide enough to read values, without squeezing the request in a small window. One that
+        // was dragged leaves the request the least it needs.
+        let room = view.width - px(400.) - if s.sidebar_open { sidebar } else { px(0.) };
+        let aside = match s.panes.vars {
+            Some(w) => px(w).min(room).max(px(240.)),
+            None => px(440. * s.scale).min(view.width * 0.32),
+        };
+        // The new size, for a pane that is open and was the one dragged.
+        let moved = |split: &Entity<ResizableState>, i: usize, was: Pixels, cx: &App| {
+            let now = split.read(cx).sizes().get(i).copied().unwrap_or_default();
+            (now > px(0.) && (now - was).abs() > px(0.5)).then(|| now.as_f32())
+        };
         let work = v_resizable("work")
+            .on_resize(move |split, _, cx| {
+                if let Some(h) = moved(split, 1, console, cx) {
+                    edit(cx, |s| s.panes.console = Some(h))
+                }
+            })
             .child(
                 resizable_panel()
                     .child(div().relative().size_full().child(body).children(self.drop_tint(None, cx))),
             )
             .child(
-                side(self.console.is_some(), px(260.), px(120.)..px(900.)).children(
+                side(self.console.is_some(), console, px(120.)..px(900.)).children(
                     self.console
                         .clone()
                         .map(|c| slide("console-in", 0., 28., div().size_full().p(px(GUTTER)).child(c), cx)),
                 ),
             );
         let main = h_resizable("main")
-            .child(side(s.sidebar_open, px(280. * s.scale), px(180.)..px(640.)).child(slide(
+            .on_resize(move |split, _, cx| {
+                let (left, right) = (moved(split, 0, sidebar, cx), moved(split, 2, aside, cx));
+                edit(cx, |s| {
+                    s.panes.sidebar = left.or(s.panes.sidebar);
+                    s.panes.vars = right.or(s.panes.vars);
+                })
+            })
+            .child(side(s.sidebar_open, sidebar, px(180.)..px(640.)).child(slide(
                 "sidebar-in",
                 -28.,
                 0.,
@@ -1503,26 +1562,18 @@ impl Render for Shell {
                 cx,
             )))
             .child(resizable_panel().child(work))
-            .child(
-                // Wide enough to read values, without squeezing the request in a small window.
-                side(
-                    vars.is_some(),
-                    px(440. * s.scale).min(window.viewport_size().width * 0.32),
-                    px(240.)..px(760.),
+            .child(side(vars.is_some(), aside, px(240.)..px(760.)).children(vars.map(|v| {
+                slide(
+                    "vars-in",
+                    28.,
+                    0.,
+                    div()
+                        .size_full()
+                        .p(px(GUTTER))
+                        .child(div().id("vars-pane").test_support().size_full().child(v)),
+                    cx,
                 )
-                .children(vars.map(|v| {
-                    slide(
-                        "vars-in",
-                        28.,
-                        0.,
-                        div()
-                            .size_full()
-                            .p(px(GUTTER))
-                            .child(div().id("vars-pane").test_support().size_full().child(v)),
-                        cx,
-                    )
-                })),
-            );
+            })));
         base.key_context("Shell")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Send, w, cx| {
