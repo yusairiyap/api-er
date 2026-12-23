@@ -37,6 +37,7 @@ crates/app    the window
   log_lines.rs  the lines inside logs_view.rs: opened in place, selected like text, panned
   float.rs      menus and tooltips: ours, so they are themed and fade out too
   env_menu.rs   the environment picker with its search
+  zoom.rs       Ctrl with +, - or the wheel over an editor, an answer or a log: the size of that text
   usage.rs      processor and memory in the status bar
   soft.rs       text that does not fit a field: faded where it is cut, glides under the pointer
   tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there
@@ -74,6 +75,7 @@ cargo fmt --all
 - Colours come from `skin(cx)`, never hex in views. Shades go from `bg` (behind everything) to `well` (tab strips, code, response, sidebar), `surface` (cards), `raised` (inputs, hover). `glass` is `well` for the side panes: it and `bg` turn see-through when the window is frosted, so never put a second fill of `bg` on top.
 - A drag hint must show the space the drop will really take: `landing()` in shell.rs mirrors `place()`.
 - Draw fields with `entry` and `area`, menus with `.dropdown_menu`/`.context_menu` and tooltips with `.tip`, all from ui.rs. The library's own menus are the system's and do not fade.
+- Wrap an editor or anything in `CODE_FONT` that can be long in `zooms`, so its text can be zoomed.
 - What pops up also fades out: keep it for `LEAVE` and draw it with `unpop`.
 - Sizes are `rems` so the interface scale works. Chart hues are colour-blind checked in their order; do not reorder or cycle them.
 - Words: sentence case, few, plain. An icon with a tooltip beats a label, a picture beats a paragraph. An empty state says what to do next. Errors say what happened and how to fix it.

@@ -118,6 +118,8 @@ pub struct Settings {
     pub tray: bool,
     /// What api-er takes of processor and memory, in the status bar.
     pub usage: bool,
+    /// Sending one request many times: the first one wakes the server up and is not counted.
+    pub warm_up: bool,
     pub active_env: Option<Id>,
     pub sidebar_open: bool,
     /// The variables pane on the right.
@@ -155,6 +157,7 @@ impl Default for Settings {
             secret_buttons: false,
             tray: false,
             usage: false,
+            warm_up: false,
             active_env: None,
             sidebar_open: true,
             vars_open: false,
@@ -205,6 +208,9 @@ pub struct TabState {
     pub dirty: bool,
     /// The section of the request that was in front, once someone picked one.
     pub section: String,
+    /// For `Page::Runner`: the requests in the order they run, if someone changed it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<Id>,
     /// Its group, as a place in the pane's `groups`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<usize>,

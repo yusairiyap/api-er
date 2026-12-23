@@ -144,7 +144,7 @@ impl Render for Console {
                 Some(x) => {
                     let x = x.clone();
                     let key = SharedString::from(format!("log-{}", x.id));
-                    let el = div().size_full().child(self.log.view().bordered(false)).child(
+                    let el = div().size_full().child(self.log.view(cx)).child(
                         div().absolute().top_1().right_3().child(
                             Button::new("copy-log")
                                 .small()

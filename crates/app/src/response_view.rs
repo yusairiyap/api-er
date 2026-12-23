@@ -4,6 +4,7 @@ use crate::log_text::LogText;
 use crate::mood::{Mood, mood};
 use crate::state::{Go, settings, state};
 use crate::ui::*;
+use crate::zoom::zooms;
 use api_er_core::telnet::{hex_dump, printable};
 use api_er_core::{Exchange, Protocol, transcript};
 
@@ -236,12 +237,13 @@ impl ResponseView {
         v_flex()
             .size_full()
             .relative()
-            .child(
+            .child(zooms(
                 div()
                     .flex_1()
                     .min_h_0()
                     .child(area(&self.body).readonly(true).bordered(false).h(relative(1.))),
-            )
+                cx,
+            ))
             .child(
                 h_flex()
                     .absolute()
@@ -315,11 +317,14 @@ impl ResponseView {
             .child(if x.sent.body.is_empty() {
                 div().px_4().text_sm().text_color(k.muted).child("Sent without a body").into_any_element()
             } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(area(&self.sent).readonly(true).bordered(false).h(relative(1.)))
-                    .into_any_element()
+                zooms(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(area(&self.sent).readonly(true).bordered(false).h(relative(1.))),
+                    cx,
+                )
+                .into_any_element()
             })
             .into_any_element()
     }
@@ -663,7 +668,7 @@ impl Render for ResponseView {
             Tab::Log => v_flex()
                 .size_full()
                 .relative()
-                .child(self.log.view().bordered(false))
+                .child(self.log.view(cx))
                 // A popup has this button at its foot.
                 .when(!self.alone, |d| {
                     d.child(

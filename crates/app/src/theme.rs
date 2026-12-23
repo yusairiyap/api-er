@@ -280,16 +280,22 @@ impl Global for Fade {}
 pub fn apply(s: &Settings, cx: &mut App) {
     let from = skin(cx);
     let to = Skin::of(s, cx);
-    let s = s.clone();
-    if from == to || !s.animations {
+    let mut s = s.clone();
+    // Zooming text grows it, unless the whole window changes its size.
+    let t = Theme::global(cx);
+    let (size, goal) = (f32::from(t.mono_font_size) / s.scale, s.code_size);
+    let size = if t.font_size == px(15. * s.scale) { size } else { goal };
+    if (from == to && size == goal) || !s.animations {
         wear(from, to, &s, cx);
         return;
     }
     let start = Instant::now();
+    let long = if from == to { 0.14 } else { 0.28 };
     let task = cx.spawn(async move |cx| {
         loop {
-            let t = (start.elapsed().as_secs_f32() / 0.28).min(1.0);
+            let t = (start.elapsed().as_secs_f32() / long).min(1.0);
             let eased = t * t * (3.0 - 2.0 * t);
+            s.code_size = if t >= 1.0 { goal } else { size + (goal - size) * eased };
             cx.update(|cx| {
                 let k = if t >= 1.0 { to } else { Skin::blend(&from, &to, eased) };
                 wear(skin(cx), k, &s, cx);

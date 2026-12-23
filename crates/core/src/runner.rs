@@ -3,7 +3,7 @@
 
 use crate::send::{Job, Progress, send};
 use crate::vars::{Scope, VarMap};
-use crate::{Exchange, Inherited, Request};
+use crate::{Exchange, Id, Inherited, Request};
 use anyhow::{Context as _, Result};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,31 @@ impl Cancel {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+/// Put requests in the order someone chose. Ones that were added since go behind the one they
+/// follow in the collection.
+pub fn arrange(saved: Vec<Request>, order: &[Id]) -> Vec<Request> {
+    if order.is_empty() {
+        return saved;
+    }
+    let (mut known, mut new) = (vec![], vec![]);
+    let mut before = None;
+    for r in saved {
+        let id = r.id.clone();
+        match order.iter().position(|o| *o == id) {
+            Some(at) => known.push((at, r)),
+            None => new.push((before, r)),
+        }
+        before = Some(id);
+    }
+    known.sort_by_key(|k| k.0);
+    let mut out: Vec<Request> = known.into_iter().map(|k| k.1).collect();
+    for (before, r) in new {
+        let at = before.and_then(|b| out.iter().position(|o| o.id == b)).map_or(0, |i| i + 1);
+        out.insert(at, r);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -431,6 +456,21 @@ pub async fn load(plan: Plan, spec: LoadSpec, cancel: Cancel, stats: Arc<Mutex<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_order_survives_changes() {
+        let all = |ids: &str| -> Vec<crate::Request> {
+            ids.chars().map(|c| crate::Request { id: c.into(), ..Default::default() }).collect()
+        };
+        let run = |saved: &str, order: &str| -> String {
+            let order: Vec<_> = order.chars().map(String::from).collect();
+            super::arrange(all(saved), &order).into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(run("abc", ""), "abc");
+        assert_eq!(run("abc", "cab"), "cab");
+        // b is gone; x and y came after a, z before everything.
+        assert_eq!(run("zaxyc", "cba"), "zcaxy");
+    }
 
     #[test]
     fn percentiles_are_close() {

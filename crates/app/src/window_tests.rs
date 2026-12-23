@@ -934,3 +934,98 @@ fn the_greys_take_another_base(cx: &mut TestAppContext) {
     assert_eq!(base, "Cocoa");
     assert!(now.surface != before.surface && now.accent == before.accent);
 }
+
+#[gpui_kit::test]
+fn requests_run_in_the_order_they_are_dragged_to(cx: &mut TestAppContext) {
+    let w = open("order", cx);
+    let mut c = api_er_core::Collection::new("Shop");
+    for n in ["a", "b", "c"] {
+        let r = api_er_core::Request { id: n.into(), name: n.into(), ..Default::default() };
+        c.root.items.push(api_er_core::Item::Request(Box::new(r)));
+    }
+    let id = c.root.id.clone();
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.add_collection(c, cx)));
+    go(state::Go::Runner(Some(id)), cx);
+    let order = |s: &Session| s.panes[0].tabs[0].order.join("");
+    let at = |w: &Window, i: usize| w.find(("item", i)).bounds().center();
+    assert_eq!(order(&after(w, cx, |_, _| {})), "");
+    // To the very top, and then to the very end.
+    let s = after(w, cx, |w, cx| w.drag(at(w, 2), at(w, 0) - point(px(0.), px(8.)), cx));
+    assert_eq!(order(&s), "cab");
+    let s = after(w, cx, |w, cx| w.drag(at(w, 0), at(w, 2) + point(px(0.), px(8.)), cx));
+    assert_eq!(order(&s), "abc");
+    let s = after(w, cx, |w, cx| w.drag(at(w, 0), at(w, 1) + point(px(0.), px(8.)), cx));
+    assert_eq!(order(&s), "bac");
+    // Beside the list nothing happens.
+    let s = after(w, cx, |w, cx| w.drag(at(w, 0), at(w, 1) + point(px(500.), px(8.)), cx));
+    assert_eq!(order(&s), "bac");
+}
+
+#[gpui_kit::test]
+fn a_double_click_beside_the_tabs_opens_a_request(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("room", cx);
+    let twice = |w: &mut Window, cx: &mut App| {
+        let b = w.find("room").bounds();
+        assert!(b.size.width > px(50.) && b.size.height > px(20.), "{b:?}");
+        w.double_click("room", cx)
+    };
+    let s = after(w, cx, |w, cx| w.click("room", cx));
+    assert_eq!(s.panes[0].tabs.len(), 3);
+    let s = after(w, cx, twice);
+    assert_eq!((s.panes[0].tabs.len(), s.panes[0].active), (4, 3));
+}
+
+#[gpui_kit::test]
+fn text_under_the_pointer_is_zoomed_and_else_the_window(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("zoom", cx);
+    let sizes = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let s = &state(cx).read(cx).settings;
+            (s.code_size, (s.scale * 100.).round())
+        })
+    };
+    after(w, cx, |w, cx| w.press("ctrl-=", cx));
+    assert_eq!(sizes(cx), (13., 105.));
+    after(w, cx, |w, cx| w.press("ctrl-0", cx));
+    cx.update(|cx| crate::settings_view::set_mode(api_er_core::store::Mode::Power, cx));
+    after(w, cx, |w, cx| click(w.find_all("Scripts")[0].bounds().center(), w, cx));
+    let text = |w: &Window| w.find_all("Scripts")[0].bounds().center() + point(px(0.), px(110.));
+    let over = |w: &mut Window, cx: &mut App| {
+        let at = text(w);
+        w.pointer_move(at, None, cx)
+    };
+    after(w, cx, over);
+    after(w, cx, |w, cx| w.press("ctrl-=", cx));
+    after(w, cx, |w, cx| w.press("ctrl-=", cx));
+    assert_eq!(sizes(cx), (15., 100.));
+    after(w, cx, |w, cx| w.press("ctrl--", cx));
+    assert_eq!(sizes(cx), (14., 100.));
+    let wheel = |y: f32, control: bool, w: &mut Window, cx: &mut App| {
+        let e = gpui_kit::ScrollEvent {
+            position: text(w),
+            delta: gpui_kit::ScrollDelta::Lines(point(0., y)),
+            modifiers: gpui_kit::Modifiers { control, ..Default::default() },
+            ..Default::default()
+        };
+        w.dispatch_event(gpui_kit::InputEvent::to_platform_input(e), cx);
+    };
+    after(w, cx, |w, cx| wheel(3., true, w, cx));
+    after(w, cx, |w, cx| wheel(3., false, w, cx));
+    assert_eq!(sizes(cx), (15., 100.));
+    after(w, cx, |w, cx| w.press("ctrl-0", cx));
+    assert_eq!(sizes(cx), (13., 100.));
+    // Over the tabs it is the window again.
+    after(w, cx, |w, cx| w.pointer_move(w.find("room").bounds().center(), None, cx));
+    after(w, cx, |w, cx| w.press("ctrl--", cx));
+    assert_eq!(sizes(cx), (13., 95.));
+}
+
+#[gpui_kit::test]
+fn the_warm_up_is_switched_on_where_one_sends_many(cx: &mut TestAppContext) {
+    let (w, _) = with_tabs("warm-many", cx);
+    let on = |cx: &mut TestAppContext| cx.update(|cx| state(cx).read(cx).settings.warm_up);
+    after(w, cx, |w, cx| w.click("many", cx));
+    after(w, cx, |w, cx| w.press("up", cx));
+    after(w, cx, |w, cx| w.press("enter", cx));
+    assert!(on(cx), "the last one in the menu");
+}

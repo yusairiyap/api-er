@@ -2,7 +2,7 @@
 
 use crate::mood::{Mood, mood};
 use crate::runner_view::{Flights, tile};
-use crate::state::state;
+use crate::state::{settings, state};
 use crate::ui::*;
 use api_er_core::runner::*;
 use api_er_core::vars::Scope;
@@ -24,6 +24,8 @@ pub struct Repeat {
     cancel: Cancel,
     pub running: bool,
     planned: usize,
+    /// The first answer only wakes the server up, its time does not count.
+    warm: bool,
     results: Vec<Rc<Exchange>>,
     flights: Flights,
     /// The one on show. Follows the latest until someone picks one.
@@ -50,6 +52,7 @@ impl Repeat {
             cancel: Cancel::default(),
             running: false,
             planned: 0,
+            warm: false,
             results: vec![],
             flights: Flights::default(),
             front: 0,
@@ -70,12 +73,15 @@ impl Repeat {
     /// Send what is in `plan`, one request, as often as asked.
     pub fn start(&mut self, plan: Plan, cx: &mut Context<Self>) {
         let Some((req, _)) = plan.items.first().cloned() else { return };
+        let times = num(&self.times, cx).clamp(1, MOST);
+        // Of one there would be nothing left to count.
+        self.warm = settings(cx).warm_up && times > 1;
         let spec = FunctionalSpec {
-            iterations: num(&self.times, cx).clamp(1, MOST),
+            iterations: times,
             delay_ms: num(&self.delay, cx) as u64,
             stop_on_error: false,
             parallel: num(&self.parallel, cx).clamp(1, 100),
-            warm_up: false,
+            warm_up: self.warm,
             data: vec![],
         };
         self.cancel.cancel();
@@ -162,7 +168,7 @@ impl Repeat {
         let k = skin(cx);
         let bad = self.results.iter().filter(|x| !x.ok()).count();
         // Without an answer there is no response time to speak of.
-        let answered = self.results.iter().filter(|x| x.response.is_some());
+        let answered = self.results.iter().skip(self.warm as usize).filter(|x| x.response.is_some());
         let s = spread(&answered.map(|x| x.timing.total_ms).collect::<Vec<_>>());
         let time = |f: fn(&Spread) -> f64| s.as_ref().map_or("–".to_owned(), |s| ms(f(s)));
         let field = |label: &'static str, e: &Entity<InputState>, wide: f32| {
@@ -208,7 +214,8 @@ impl Repeat {
 impl Render for Repeat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
-        let slowest = self.results.iter().map(|x| x.timing.total_ms).fold(1., f64::max);
+        let warm = self.warm;
+        let slowest = self.results.iter().skip(warm as usize).map(|x| x.timing.total_ms).fold(1., f64::max);
         let list = uniform_list(
             "sends",
             self.results.len(),
@@ -244,15 +251,18 @@ impl Render for Repeat {
                                 })
                                 .child(div().w(rems(2.)).text_color(k.muted).child((i + 1).to_string()))
                                 .child(div().w(rems(2.8)).text_color(color).child(status))
-                                .child(
-                                    div().flex_1().h(rems(0.4)).rounded_full().bg(k.raised).child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(part.clamp(0.02, 1.)))
-                                            .rounded_full()
-                                            .bg(color.opacity(0.7)),
-                                    ),
-                                )
+                                .child(if warm && i == 0 {
+                                    let el = div().id("warm-up").flex_1().text_xs().text_color(k.muted);
+                                    el.child("warm-up").test_support().into_any_element()
+                                } else {
+                                    let bar = div()
+                                        .h_full()
+                                        .w(relative(part.clamp(0.02, 1.)))
+                                        .rounded_full()
+                                        .bg(color.opacity(0.7));
+                                    let all = div().flex_1().h(rems(0.4)).rounded_full().bg(k.raised);
+                                    all.child(bar).into_any_element()
+                                })
                                 .child(
                                     div().w(rems(4.4)).flex_none().text_right().child(ms(x.timing.total_ms)),
                                 )

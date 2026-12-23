@@ -85,13 +85,8 @@ const ROW: f32 = 2.;
 struct Open(AnyWindowHandle);
 impl Global for Open {}
 
-fn open_menu(cx: &mut App) {
-    if let Some(Open(old)) = cx.try_global::<Open>() {
-        let _ = old.update(cx, |_, window, _| window.remove_window());
-    }
-    let rem = 16. * settings(cx).scale;
-    let size = size(px(WIDE * rem), px((ROW * ITEMS.len() as f32 + 0.5) * rem + 2.));
-    let options = WindowOptions {
+fn menu_window(size: Size<Pixels>) -> WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(Point::default(), size))),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -102,13 +97,21 @@ fn open_menu(cx: &mut App) {
         show: false,
         focus: false,
         ..Default::default()
-    };
-    cx.open_window(options, |window, cx| {
+    }
+}
+
+fn open_menu(cx: &mut App) {
+    if let Some(Open(old)) = cx.try_global::<Open>() {
+        let _ = old.update(cx, |_, window, _| window.remove_window());
+    }
+    let rem = 16. * settings(cx).scale;
+    let size = size(px(WIDE * rem), px((ROW * ITEMS.len() as f32 + 0.5) * rem + 2.));
+    cx.open_window(menu_window(size), move |window, cx| {
         cx.set_global(Open(window.window_handle()));
         window.set_rem_size(px(16. * settings(cx).scale));
         let m = cx.new(|cx| TrayMenu { at: None, focus: cx.focus_handle(), pick: sys::ask });
         m.read(cx).focus.clone().focus(window, cx);
-        sys::beside_pointer(window);
+        sys::beside_pointer(window, size);
         // Gone as soon as the person turns to something else.
         window
             .spawn(cx, async move |cx| {
@@ -197,6 +200,35 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, px, size};
     use std::sync::Mutex;
 
+    /// A real window, never shown. It needs a graphics card, so it runs when asked for:
+    /// `cargo test -p api-er -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_hidden_window_gets_its_size() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
+        gpui_kit::application().run(|cx| {
+            cx.open_window(super::menu_window(size(px(176.), px(74.))), |window, _cx| {
+                let h = crate::frost::handle(window).unwrap();
+                super::sys::resize(h, size(px(176.), px(74.)));
+                let mut r = RECT::default();
+                // SAFETY: a live window of this thread.
+                let (dots, seen) = unsafe {
+                    GetClientRect(h, &mut r);
+                    (GetDpiForWindow(h) as f32 / 96., IsWindowVisible(h))
+                };
+                let want = ((176. * dots).ceil() as i32, (74. * dots).ceil() as i32);
+                println!("inside {}x{} at {dots}", r.right, r.bottom);
+                let good = (r.right, r.bottom) == want && seen == 0;
+                std::process::exit(!good as i32);
+                #[allow(unreachable_code)]
+                gpui_kit::AppContext::new(_cx, |_| gpui_kit::Empty)
+            })
+            .detach();
+        });
+    }
+
     static PICKED: Mutex<Vec<Ask>> = Mutex::new(vec![]);
 
     #[gpui_kit::test]
@@ -235,7 +267,7 @@ mod sys {
     pub fn show(_: &Window) {}
     pub fn hide(_: &Window) {}
     pub fn gone() {}
-    pub fn beside_pointer(_: &Window) {}
+    pub fn beside_pointer(_: &Window, _: Size<Pixels>) {}
     pub fn in_front(_: &Window) -> bool {
         false
     }
@@ -260,6 +292,7 @@ mod sys {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     use windows_sys::{core::BOOL, w};
@@ -408,8 +441,35 @@ mod sys {
         }
     }
 
+    /// Make the inside of a window this large. One that starts hidden does not get the size it
+    /// was opened with.
+    pub fn resize(h: HWND, size: Size<Pixels>) {
+        // SAFETY: plain calls on a live window of this thread, with structures made here.
+        unsafe {
+            let dots = GetDpiForWindow(h) as f32 / 96.;
+            let want = [size.width, size.height].map(|v| (f32::from(v) * dots).ceil() as i32);
+            let mut edge = [0, 0];
+            // The second time with what its frame takes, if it has one.
+            for _ in 0..2 {
+                let (wide, high) = (want[0] + edge[0], want[1] + edge[1]);
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    wide,
+                    high,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                let mut inside = RECT::default();
+                GetClientRect(h, &mut inside);
+                edge = [wide - inside.right, high - inside.bottom];
+            }
+        }
+    }
+
     /// Put the menu's window beside the pointer, inside the screen, and in front.
-    pub fn beside_pointer(window: &Window) {
+    pub fn beside_pointer(window: &Window, size: Size<Pixels>) {
         let Some(h) = handle(window) else { return };
         // SAFETY: plain calls on a live window of this thread, with structures made here.
         unsafe {
@@ -422,6 +482,7 @@ mod sys {
             // Onto that screen first: its scale may be another, which changes the size.
             let quiet = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
             SetWindowPos(h, std::ptr::null_mut(), at.x, at.y, 0, 0, quiet);
+            resize(h, size);
             let mut r = RECT::default();
             GetWindowRect(h, &mut r);
             let (wide, high) = (r.right - r.left, r.bottom - r.top);

@@ -9,6 +9,7 @@ use crate::response_view::ResponseView;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
+use crate::zoom::zooms;
 use api_er_core::runner::Plan;
 use api_er_core::send::{Job, Progress, Stage, send};
 use api_er_core::vars::{sync_params_from_url, url_with_params};
@@ -675,7 +676,8 @@ impl RequestView {
                     .disabled(busy)
                     .accessibility_label("Send many times")
                     .tip("Send many times")
-                    .dropdown_menu(move |mut m, _, _| {
+                    .dropdown_menu(move |mut m, _, cx| {
+                        let warm = settings(cx).warm_up;
                         let item = |label: String, n: Option<usize>| {
                             let this = this.clone();
                             PopupMenuItem::new(label)
@@ -688,7 +690,7 @@ impl RequestView {
                             m = m.item(item(format!("Send {n} times"), Some(n)));
                         }
                         let this = this.clone();
-                        m.separator().item(PopupMenuItem::new("Other number…").on_click(move |_, w, cx| {
+                        let other = PopupMenuItem::new("Other number…").on_click(move |_, w, cx| {
                             let this = this.clone();
                             ask_for(
                                 "Send how many times?",
@@ -702,7 +704,11 @@ impl RequestView {
                                     _ => toast_err("That is not a number", w, cx),
                                 },
                             )
-                        }))
+                        });
+                        let first = PopupMenuItem::new("First request is a warm-up")
+                            .checked(warm)
+                            .on_click(|_, _, cx| crate::settings_view::edit(cx, |s| s.warm_up ^= true));
+                        m.separator().item(other).separator().item(first)
                     }),
             )
     }
@@ -1294,7 +1300,9 @@ impl Render for RequestView {
             Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
             Section::Body => self.body_section(cx),
             Section::Scripts => self.scripts_section(cx),
-            Section::Docs => area(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Docs => {
+                zooms(div().size_full().child(area(&self.docs).h(relative(1.))), cx).into_any_element()
+            }
             Section::Options => self.options_section(cx),
             Section::Steps => self.steps_section(cx),
             Section::Logs => match &self.logs {

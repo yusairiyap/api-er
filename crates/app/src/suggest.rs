@@ -7,6 +7,7 @@ use crate::soft;
 use crate::state::{settings, state};
 use crate::theme::Skin;
 use crate::ui::*;
+use crate::zoom::zooms;
 use api_er_core::Id;
 use api_er_core::complete::{Hint, Offer, script as in_script, variables};
 use api_er_core::insights::{self, Token};
@@ -218,7 +219,7 @@ fn painted(
 pub fn code(e: &Entity<EditorState>, cx: &App) -> Stateful<Div> {
     let open = e.read(cx).completion_menu_state().open;
     let target = e.clone();
-    let base = div().size_full().child(area(e).h(relative(1.)));
+    let base = zooms(div().size_full().child(area(e).h(relative(1.))), cx);
     peek::under(e, base, !open, cx).when(open, |d| {
         d.capture_action(move |_: &IndentInline, window, cx| {
             let enter = Box::new(Enter { secondary: false, shift: false });
@@ -264,6 +265,7 @@ impl Global for Lists {}
 pub fn init(cx: &mut App) {
     cx.set_global(Lists::default());
     crate::float::init(cx);
+    crate::zoom::init(cx);
     soft::init(cx);
     peek::init(cx);
 }

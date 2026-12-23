@@ -108,8 +108,9 @@ impl LogText {
         self.ed.read(cx).value().to_string()
     }
 
-    pub fn view(&self) -> Editor {
-        area(&self.ed).readonly(true).h(relative(1.))
+    pub fn view(&self, cx: &App) -> Div {
+        let text = area(&self.ed).readonly(true).bordered(false).h(relative(1.));
+        crate::zoom::zooms(div().size_full().child(text), cx)
     }
 }
 

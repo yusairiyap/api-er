@@ -6,7 +6,7 @@ use crate::jump::{Closed, Jump, flip_look};
 use crate::logs_view::{LogsView, SourcesChanged};
 use crate::mood::{Mood, mood, wordmark};
 use crate::request_view::{DraftChanged, RequestView};
-use crate::runner_view::RunnerView;
+use crate::runner_view::{Arranged, RunnerView};
 use crate::settings_view::{SettingsView, edit};
 use crate::sidebar::{DragItem, Side, Sidebar};
 use crate::state::{Go, settings, state};
@@ -74,9 +74,18 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-shift-l", FlipLook, c),
         ]);
     }
+    // Also in dialogs, which are not in the shell.
+    cx.bind_keys([
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+    ]);
 }
 
 const MAX_PANES: usize = 4;
+/// In place of the number of a tab: the room beside them.
+const ROOM: usize = usize::MAX;
 /// Height of the title bar in rems.
 const TITLE_HEIGHT: f32 = 2.7;
 /// Space around each card, in pixels.
@@ -321,6 +330,9 @@ impl Shell {
                 if t.page != Page::Request {
                     // Nothing when its folder or environment is gone.
                     if let Some(tab) = s.page_tab(t.page, window, cx) {
+                        if let Content::Runner(v) = &tab.content {
+                            v.update(cx, |v, cx| v.set_order(t.order, cx));
+                        }
                         s.panes[ix].tabs.push(Tab { pinned: t.pinned, group, ..tab });
                     }
                     continue;
@@ -491,7 +503,9 @@ impl Shell {
             }
             Page::Runner(id) => {
                 st.read(cx).collection_of(&id)?;
-                Content::Runner(cx.new(|cx| RunnerView::new(id, w, cx)))
+                let v = cx.new(|cx| RunnerView::new(id, w, cx));
+                _subs.push(cx.subscribe(&v, |this, _, _: &Arranged, cx| this.changed(cx)));
+                Content::Runner(v)
             }
             Page::Logs => {
                 let sources = st.read(cx).logs.clone();
@@ -517,12 +531,16 @@ impl Shell {
                     pinned: t.pinned,
                     dirty: v.dirty,
                     section: v.picked().unwrap_or_default(),
-                    group: None,
+                    ..Default::default()
                 };
             }
             Content::Folder(v) => Page::Folder(v.read(cx).id.clone()),
             Content::Env(v) => Page::Environment(v.read(cx).id.clone()),
-            Content::Runner(v) => Page::Runner(v.read(cx).folder.clone()),
+            Content::Runner(v) => {
+                let v = v.read(cx);
+                let (page, order) = (Page::Runner(v.folder.clone()), v.order().to_vec());
+                return TabState { page, order, pinned: t.pinned, ..Default::default() };
+            }
             Content::Logs(_) => Page::Logs,
             Content::Settings(_) => Page::Settings,
         };
@@ -639,6 +657,7 @@ impl Shell {
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clicked = None;
         let Some((p, t)) = self.find_tab(id) else { return };
         if let Content::Request(v) = &self.panes[p].tabs[t].content {
             let v = v.read(cx);
@@ -1570,6 +1589,24 @@ impl Shell {
                 this.place(d.id, pane_id, Spot::Last, Some(pinned), Zone::Middle, cx);
             }))
             .children(tabs)
+            // The room beside the tabs. The one with the pinned tabs above it needs none.
+            .when(!pinned || pane.tabs.iter().all(|t| t.pinned), |d| {
+                d.child(
+                    div()
+                        .id("room")
+                        .flex_1()
+                        .self_stretch()
+                        .min_h(rems(1.8))
+                        .on_click(cx.listener(|this, e: &ClickEvent, w, cx| {
+                            // Both clicks have to land here: a tab may have closed under the first.
+                            if this.clicked.replace(ROOM) == Some(ROOM) && e.click_count() == 2 {
+                                this.clicked = None;
+                                this.open_request(Request::default(), w, cx);
+                            }
+                        }))
+                        .test_support(),
+                )
+            })
     }
 
     fn pane(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1896,9 +1933,14 @@ impl Shell {
         .detach();
     }
 
+    /// Over an editor, an answer or a log it is the text there that changes.
     fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
+        if crate::zoom::over(cx) {
+            crate::zoom::text(by, cx);
+            return;
+        }
         edit(cx, |s| {
-            s.scale = if by == 0. { 1. } else { ((s.scale + by) * 20.).round().clamp(16., 32.) / 20. }
+            s.scale = if by == 0. { 1. } else { (s.scale * 20. + by).round().clamp(16., 32.) / 20. }
         });
     }
 }
@@ -2098,11 +2140,12 @@ impl Render for Shell {
             }))
             .on_action(|_: &OpenSettings, _, cx| state(cx).update(cx, |s, cx| s.go(Go::Settings, cx)))
             .on_action(|_: &ImportFiles, w, cx| transfer::import(w, cx))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(0.05, cx)))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-0.05, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-1., cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(0., cx)))
             .on_action(|_: &FlipLook, _, cx| flip_look(cx))
             .on_drop(|f: &ExternalPaths, w, cx| transfer::import_files(f.paths().to_vec(), w, cx))
+            .child(crate::zoom::watch(cx))
             .child(self.title_bar(cx))
             .child(
                 h_flex()

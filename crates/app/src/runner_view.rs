@@ -16,6 +16,34 @@ use gpui_kit::component::switch::Switch;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Someone changed the order, which the session keeps.
+pub struct Arranged;
+impl EventEmitter<Arranged> for RunnerView {}
+
+/// A request on its way to another place in the run.
+#[derive(Clone)]
+struct DragRow {
+    from: usize,
+    name: SharedString,
+}
+
+impl Render for DragRow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(8.))
+            .bg(k.accent)
+            .text_color(k.on_accent)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
+
+/// How high a request in the list is, in rems.
+const ITEM: f32 = 2.;
+
 struct Entry {
     req: Request,
     on: bool,
@@ -73,6 +101,11 @@ pub struct RunnerView {
     pub folder: Id,
     pub title: String,
     items: Vec<Entry>,
+    /// The order someone put them in. Empty: as in the collection.
+    order: Vec<Id>,
+    list: ScrollHandle,
+    /// Where the dragged one would go: before the item with this number.
+    gap: Option<usize>,
     load: bool,
     /// Leave the first request out of the times: a server that slept answers it late.
     warm_up: bool,
@@ -132,7 +165,10 @@ impl RunnerView {
         let (title, reqs) = Self::read(&self.folder, cx);
         let off: Vec<Id> = self.items.iter().filter(|e| !e.on).map(|e| e.req.id.clone()).collect();
         self.title = title;
-        self.items = reqs.into_iter().map(|req| Entry { on: !off.contains(&req.id), req }).collect();
+        self.items = arrange(reqs, &self.order)
+            .into_iter()
+            .map(|req| Entry { on: !off.contains(&req.id), req })
+            .collect();
         cx.notify();
     }
 
@@ -142,6 +178,9 @@ impl RunnerView {
             folder,
             title,
             items: reqs.into_iter().map(|req| Entry { req, on: true }).collect(),
+            order: vec![],
+            list: ScrollHandle::new(),
+            gap: None,
             load: false,
             warm_up: false,
             iterations: input("1", "1", window, cx),
@@ -171,15 +210,43 @@ impl RunnerView {
         }
     }
 
-    /// Nothing ran and nothing is unticked, so another folder can take this tab.
+    pub fn order(&self) -> &[Id] {
+        &self.order
+    }
+
+    pub fn set_order(&mut self, order: Vec<Id>, cx: &mut Context<Self>) {
+        self.order = order;
+        self.refresh(cx);
+        cx.emit(Arranged);
+    }
+
+    /// Put an item before the one numbered `gap`.
+    fn put(&mut self, from: usize, gap: usize, cx: &mut Context<Self>) {
+        self.gap = None;
+        cx.notify();
+        if from >= self.items.len() || gap == from || gap == from + 1 {
+            return;
+        }
+        let e = self.items.remove(from);
+        self.items.insert(if gap > from { gap - 1 } else { gap }.min(self.items.len()), e);
+        self.order = self.items.iter().map(|e| e.req.id.clone()).collect();
+        cx.emit(Arranged);
+    }
+
+    /// Nothing ran and nothing was chosen, so another folder can take this tab.
     pub fn is_fresh(&self) -> bool {
-        !self.running && self.results.is_empty() && self.stats.is_none() && self.items.iter().all(|e| e.on)
+        !self.running
+            && self.order.is_empty()
+            && self.results.is_empty()
+            && self.stats.is_none()
+            && self.items.iter().all(|e| e.on)
     }
 
     /// Show another folder, with the settings as they are.
     pub fn aim(&mut self, folder: Id, cx: &mut Context<Self>) {
         self.folder = folder;
         self.items.clear();
+        self.order.clear();
         self.refresh(cx);
     }
 
@@ -534,16 +601,19 @@ impl RunnerView {
                 )))
             })
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(form)
-                    .child(div().h(rems(0.5)))
-                    .child(toggle("warm", "First request is a warm-up", self.warm_up, |t, v| t.warm_up = v))
-                    .child(div().text_xs().text_color(k.muted).child(if self.load {
-                        "One request goes ahead of the test and is not counted."
-                    } else {
-                        "Its time is left out of the average."
-                    })),
+                // The switches are one list, so they keep one distance.
+                v_flex().gap_3().child(form).child(
+                    v_flex()
+                        .gap_1()
+                        .child(toggle("warm", "First request is a warm-up", self.warm_up, |t, v| {
+                            t.warm_up = v
+                        }))
+                        .child(div().text_xs().text_color(k.muted).child(if self.load {
+                            "One request goes ahead of the test and is not counted."
+                        } else {
+                            "Its time is left out of the average."
+                        })),
+                ),
             )
             .child(
                 Button::new("go")
@@ -552,24 +622,102 @@ impl RunnerView {
                     .label(if self.running { "Stop" } else { "Start" })
                     .on_click(cx.listener(|this, _, w, cx| this.start(w, cx))),
             )
-            .child(v_flex().id("list").flex_1().min_h_0().overflow_y_scroll().children(
-                self.items.iter().enumerate().map(|(i, e)| {
-                    h_flex()
-                        .gap_2()
-                        .py_1()
-                        .text_sm()
-                        .when(!e.on, |d| d.opacity(0.5))
-                        .child(Checkbox::new(i).small().checked(e.on).on_click(cx.listener(
-                            move |this, v: &bool, _, cx| {
-                                this.items[i].on = *v;
-                                cx.notify();
-                            },
-                        )))
-                        .child(badge(e.req.badge(), cx))
-                        .child(div().flex_1().min_w_0().truncate().child(e.req.name.clone()))
-                }),
-            ))
+            .child(self.requests(cx))
             .into_any_element()
+    }
+
+    /// What runs, from top to bottom. Dragging a request changes when it is its turn.
+    fn requests(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let k = skin(cx);
+        let this = cx.entity();
+        let count = self.items.len();
+        let custom = !self.order.is_empty();
+        let mut turn = 0;
+        let rows = self.items.iter().enumerate().map(|(i, e)| {
+            turn += e.on as usize;
+            let drag = DragRow { from: i, name: e.req.name.clone().into() };
+            let this = this.clone();
+            h_flex()
+                .id(("item", i))
+                .h(rems(ITEM))
+                .flex_none()
+                .gap_2()
+                .text_sm()
+                .rounded(px(6.))
+                .hover(|d| d.bg(k.raised))
+                .child(Checkbox::new(i).small().checked(e.on).on_click(cx.listener(
+                    move |this, v: &bool, _, cx| {
+                        this.items[i].on = *v;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .when(!e.on, |d| d.opacity(0.5))
+                        .child(badge(e.req.badge(), cx))
+                        .child(div().flex_1().min_w_0().truncate().child(e.req.name.clone())),
+                )
+                .when(e.on, |d| {
+                    d.child(div().flex_none().pr_2().text_xs().text_color(k.muted).child(turn.to_string()))
+                })
+                .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                .context_menu(move |m, _, _| {
+                    let to = |label, i, f: fn(&mut Self, usize, &mut Context<Self>), at: usize| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label)
+                            .icon(icon(i))
+                            .on_click(move |_, _, cx| this.update(cx, |t, cx| f(t, at, cx)))
+                    };
+                    m.item(to("Run first", IconName::ArrowUpToLine, |t, i, cx| t.put(i, 0, cx), i))
+                        .item(to(
+                            "Run last",
+                            IconName::ArrowDownToLine,
+                            |t, i, cx| t.put(i, t.items.len(), cx),
+                            i,
+                        ))
+                        .when(custom, |m| {
+                            m.separator().item(to(
+                                "Order of the collection",
+                                IconName::Undo2,
+                                |t, _, cx| t.set_order(vec![], cx),
+                                i,
+                            ))
+                        })
+                })
+                .test_support()
+        });
+        let gap = self.gap.filter(|_| cx.has_active_drag());
+        let line = gap.map(|g| {
+            let line = div().absolute().left_0().right_0().h(px(2.)).rounded_full().bg(k.accent);
+            line.top(rems(ITEM * g as f32)).when(g == count, |d| d.mt(px(-2.)))
+        });
+        let inner = v_flex().relative().children(rows).children(line).on_drag_move(cx.listener(
+            move |this, e: &DragMoveEvent<DragRow>, _, cx| {
+                let at = e.event.position;
+                let row = e.bounds.size.height / count.max(1) as f32;
+                let gap = ((at.y - e.bounds.top()) / row).round().clamp(0., count as f32) as usize;
+                let gap = this.list.bounds().contains(&at).then_some(gap);
+                if this.gap != gap {
+                    this.gap = gap;
+                    cx.notify();
+                }
+            },
+        ));
+        v_flex()
+            .id("list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.list)
+            .on_drop(cx.listener(|this, d: &DragRow, _, cx| {
+                if let Some(gap) = this.gap {
+                    this.put(d.from, gap, cx)
+                }
+            }))
+            .child(inner)
     }
 
     fn functional_results(&self, cx: &mut Context<Self>) -> AnyElement {

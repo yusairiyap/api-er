@@ -33,6 +33,7 @@ mod usage;
 #[cfg(test)]
 mod window_tests;
 mod wizard;
+mod zoom;
 
 use api_er_core::store::Store;
 use gpui_kit::assets::{Assets as DefaultAssets, icon_assets};

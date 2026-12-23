@@ -3,6 +3,7 @@
 use crate::state::{Go, settings, state};
 use crate::theme::{ACCENTS, BASES, Skin};
 use crate::ui::*;
+use crate::zoom::{LEAST, MOST};
 use api_er_core::store::{Look, Mode, Settings, Tools};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -236,7 +237,7 @@ impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = settings(cx).clone();
         let scale = cx.new(|_| SliderState::new().min(80.).max(160.).step(5.).default_value(s.scale * 100.));
-        let code = cx.new(|_| SliderState::new().min(10.).max(20.).step(1.).default_value(s.code_size));
+        let code = cx.new(|_| SliderState::new().min(LEAST).max(MOST).step(1.).default_value(s.code_size));
         let timeout = input(&(s.timeout_ms / 1000).to_string(), "0 waits forever", window, cx);
         let proxy = input(&s.proxy, "System default", window, cx);
         let history = input(&s.history_limit.to_string(), "200", window, cx);
@@ -291,6 +292,10 @@ impl SettingsView {
                 let now = settings(cx).scale * 100.;
                 if (this.scale.read(cx).value().start() - now).abs() > 0.5 {
                     this.scale.update(cx, |s, cx| s.set_value(now, w, cx));
+                }
+                let now = settings(cx).code_size;
+                if (this.code.read(cx).value().start() - now).abs() > 0.5 {
+                    this.code.update(cx, |s, cx| s.set_value(now, w, cx));
                 }
                 // One of the named ones was clicked. The picker's own colour comes back a
                 // little rounded, and setting that would fight the drag.

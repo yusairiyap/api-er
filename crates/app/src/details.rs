@@ -7,6 +7,7 @@ use crate::request_view::scroll;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
+use crate::zoom::zooms;
 use api_er_core::{Environment, Folder, Id, Var};
 use gpui_kit::component::v_resizable;
 
@@ -137,7 +138,9 @@ impl Render for FolderView {
         let content = match self.section {
             Section::Variables => scroll("vars", self.vars.clone()).into_any_element(),
             Section::Auth => scroll("auth", self.auth.clone()).into_any_element(),
-            Section::Docs => area(&self.docs).h(relative(1.)).into_any_element(),
+            Section::Docs => {
+                zooms(div().size_full().child(area(&self.docs).h(relative(1.))), cx).into_any_element()
+            }
             Section::Scripts => v_flex()
                 .size_full()
                 .gap_2()

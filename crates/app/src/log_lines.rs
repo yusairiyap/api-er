@@ -178,7 +178,16 @@ impl LogsView {
     fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mono = Theme::global(cx).mono_font_size;
         let row = mono * 1.65;
-        let mut dirty = std::mem::replace(&mut self.row, row) != row;
+        let was = std::mem::replace(&mut self.row, row);
+        let mut dirty = was != row;
+        if dirty {
+            // Zoomed: measure what is open again, and stay with the lines that are in sight.
+            self.touch.open.iter_mut().for_each(|o| o.wrap = px(0.));
+            for g in self.scroll.iter().filter(|_| was > px(0.)) {
+                let to = g.offset();
+                g.list.base_handle().set_offset(point(to.x * (row / was), to.y * (row / was)));
+            }
+        }
         let animations = settings(cx).animations;
         let wide = self.wrap(0);
         for o in &mut self.touch.open {
@@ -769,7 +778,7 @@ impl LogsView {
                 .child(icon(IconName::Move).xsmall().text_color(k.accent));
             deferred(anchored().position(p.from - point(half, half)).child(sign))
         });
-        h_flex()
+        let lines = h_flex()
             .id("columns")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -778,7 +787,7 @@ impl LogsView {
             .items_stretch()
             .gap_2()
             .children((0..self.shown.len()).map(|i| self.column(i, cx)))
-            .children(pan)
-            .into_any_element()
+            .children(pan);
+        crate::zoom::zooms(lines, cx).into_any_element()
     }
 }
