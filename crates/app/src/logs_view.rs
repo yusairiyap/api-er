@@ -11,7 +11,7 @@ use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::logs::{
-    Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first,
+    Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first, trim,
 };
 use api_er_core::store::{LineClick, LogSet};
 use api_er_core::telnet::{Shown, spell, spelled, unspell};
@@ -24,6 +24,7 @@ use gpui_kit::component::scroll::ScrollbarHandle as _;
 use log_lines::{Grip, Touch, above, row_at};
 use std::collections::HashMap;
 
+/// Lines to hold, of all logs together.
 const KEEP: usize = 50_000;
 
 /// The list of sources was edited and should be saved by the owner.
@@ -259,12 +260,19 @@ impl LogsView {
         crate::usage::came(fresh.len(), fresh.iter().map(|l| l.text.len()).sum());
         if self.paused {
             self.held.extend(fresh);
-            let extra = self.held.len().saturating_sub(KEEP);
-            self.held.drain(..extra);
+            let asked = self.asked();
+            trim(&mut self.held, KEEP, &asked);
         } else {
             self.push(fresh, cx);
         }
         cx.notify();
+    }
+
+    /// The logs that show what a query found, which comes only once.
+    fn asked(&self) -> Vec<Id> {
+        let asks =
+            |s: &&LogSource| matches!(&s.kind, LogKind::CloudWatch { query, .. } if !query.trim().is_empty());
+        self.sources.iter().filter(asks).map(|s| s.id.clone()).collect()
     }
 
     fn push(&mut self, fresh: Vec<LogLine>, cx: &mut Context<Self>) {
@@ -275,9 +283,8 @@ impl LogsView {
         self.lines.extend(fresh.into_iter().map(Rc::new));
         // Several logs arrive in turns, each with a past of its own.
         self.lines.sort_by_key(|l| l.at);
-        let extra = self.lines.len().saturating_sub(KEEP);
-        self.lines.drain(..extra);
-        if extra > 0 {
+        let asked = self.asked();
+        if trim(&mut self.lines, KEEP, &asked) {
             self.forget();
         }
         self.refilter(cx);

@@ -24,6 +24,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Drag the space** between log columns to make one wider.
 - **A new version** is mentioned in the status bar. api-er asks GitHub once a day and sends nothing about you. Switch it off under Settings, Data.
 - **Less memory**: about 98 MB with its window open, it was 116.
+- Fixed: a busy log pushed the lines of a quiet one out of view, such as those a CloudWatch query found. Each log now has its share.
 - Fixed: exports without secrets still had the sign-in details under Auth, and secret headers, fields and parts of addresses.
 - Fixed: the ring around a telnet message was cut off at the top.
 

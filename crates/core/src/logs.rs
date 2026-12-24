@@ -454,6 +454,46 @@ pub async fn rest(pace: &mut watch::Receiver<Pace>, usual: Duration, least: Dura
     }
 }
 
+/// Let go of the oldest lines once there are more than `most`, oldest first in `lines`. The logs
+/// with the most lines give theirs up first, so a busy one never pushes out a quiet one. Those in
+/// `asked` hold what a query found: they have room of their own, as big. Says whether any went.
+pub fn trim<L: std::borrow::Borrow<LogLine>>(lines: &mut Vec<L>, most: usize, asked: &[Id]) -> bool {
+    if lines.len() <= most {
+        return false;
+    }
+    let mut count: HashMap<Id, usize> = HashMap::new();
+    for l in lines.iter() {
+        let source = &l.borrow().source;
+        match count.get_mut(source) {
+            Some(n) => *n += 1,
+            None => drop(count.insert(source.clone(), 1)),
+        }
+    }
+    // Share it evenly. What a quiet log leaves over is for the others.
+    let mut sizes: Vec<usize> = count.iter().filter(|(s, _)| !asked.contains(s)).map(|(_, n)| *n).collect();
+    sizes.sort_unstable();
+    let (mut room, mut left, mut share) = (most, sizes.len(), most);
+    for n in sizes {
+        share = room / left;
+        if n > share {
+            break;
+        }
+        (room, left, share) = (room - n, left - 1, most);
+    }
+    for (source, n) in &mut count {
+        *n = n.saturating_sub(if asked.contains(source) { most } else { share });
+    }
+    let before = lines.len();
+    lines.retain(|l| match count.get_mut(&l.borrow().source) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    });
+    lines.len() < before
+}
+
 /// Follow a source until the returned future is dropped.
 pub async fn follow(
     source: LogSource,
@@ -527,6 +567,37 @@ mod tests {
         std::fs::write(&a, "x\n").unwrap();
         assert_eq!(texts(t.poll().unwrap()), ["x"]);
         assert!(texts(t.poll().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_busy_log_does_not_push_out_a_quiet_one() {
+        let line = |source: &str, n: usize| LogLine {
+            source: source.into(),
+            origin: String::new(),
+            at: Local::now(),
+            level: Level::Info,
+            text: n.to_string(),
+        };
+        let many = |source: &str, n: usize| (0..n).map(|i| line(source, i)).collect::<Vec<_>>();
+        let left = |all: Vec<Vec<LogLine>>, most: usize, asked: &[Id]| {
+            let mut all: Vec<_> = all.into_iter().flatten().collect();
+            let went = trim(&mut all, most, asked);
+            let of = |s: &str| {
+                let mut of = all.iter().filter(|l| l.source == s);
+                let first = of.next().map_or(String::new(), |l| l.text.clone());
+                (usize::from(!first.is_empty()) + of.count(), first)
+            };
+            (went, of("a"), of("b"), of("c"))
+        };
+        let is = |n: usize, first: &str| (n, first.to_owned());
+        // The quiet one is the oldest, and stays whole. The others share what is left.
+        let all = || vec![many("a", 10), many("b", 100), many("c", 60)];
+        assert_eq!(left(all(), 100, &[]), (true, is(10, "0"), is(45, "55"), is(45, "15")));
+        assert_eq!(left(all(), 170, &[]), (false, is(10, "0"), is(100, "0"), is(60, "0")));
+        // What a query found does not count.
+        assert_eq!(left(all(), 100, &["c".into()]), (true, is(10, "0"), is(90, "10"), is(60, "0")));
+        assert_eq!(left(vec![many("a", 30)], 20, &[]).1, is(20, "10"));
+        assert_eq!(left(vec![many("a", 30)], 20, &["a".into()]).1, is(20, "10"));
     }
 
     #[test]
