@@ -297,6 +297,13 @@ impl LogsView {
         Some(self.hue(self.terms.iter().position(|t| t.text == j.text)?, cx))
     }
 
+    /// The same for the log it is in, when each has a column of its own.
+    pub fn led(&self, column: usize, cx: &App) -> Option<Hsla> {
+        let j = self.touch.jump.as_ref()?;
+        let source = self.shown.get(column)?.source.as_ref()?;
+        self.found(&j.line, cx).filter(|_| *source == j.line.source)
+    }
+
     /// Bring a part of a line into view, if it is not there yet.
     fn show(&self, column: usize, row: usize, text: &str, part: Range<usize>, window: &Window, cx: &App) {
         let (c, g) = (&self.shown[column], &self.scroll[column]);
@@ -828,9 +835,16 @@ impl LogsView {
                 }
             }))
             .context_menu(move |m, _, cx| Self::menu(&me, m, cx));
+        let led = self.led(ix, cx);
         v_flex()
+            .relative()
             .size_full()
             .min_w_0()
+            .children(
+                led.map(|c| {
+                    div().absolute().inset_0().rounded(px(8.)).border_1().border_color(c.opacity(0.6))
+                }),
+            )
             .when_some(title, |d, s| {
                 d.child(
                     h_flex()
@@ -838,6 +852,9 @@ impl LogsView {
                         .px_2()
                         .py_1()
                         .text_sm()
+                        .when_some(led, |d, c| {
+                            d.rounded_t(px(8.)).bg(c.opacity(0.16)).font_weight(FontWeight::MEDIUM)
+                        })
                         .child(div().size(rems(0.5)).rounded_full().bg(self.color(&s.id, cx)))
                         .child(s.name.clone()),
                 )

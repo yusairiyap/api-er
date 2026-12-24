@@ -2372,6 +2372,7 @@ mod tests {
                 // That line alone is marked, in the colour of the chip.
                 let marked: Vec<_> = v.lines.iter().filter_map(|l| v.found(l, cx)).collect();
                 assert_eq!(marked, [v.hue(0, cx)]);
+                assert!(v.led(0, cx).is_none(), "one column needs no mark");
                 let top = super::row_at(&c.sizes, -g.offset().y);
                 (v.jumped("\u{5}0\u{5}").unwrap(), top)
             })
@@ -2385,6 +2386,17 @@ mod tests {
         act(cx, &|window, cx| window.click(("term", 0usize), cx));
         assert_eq!(at(cx).0, "1/2");
 
+        // With a column for each log, the one it is in is marked too.
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.sources.push(LogSource { id: "t".into(), ..v.sources[0].clone() });
+                v.split = true;
+                v.refilter(cx);
+            });
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!([v.led(0, cx), v.led(1, cx)], [Some(v.hue(0, cx)), None]);
+        });
         // A click elsewhere takes the mark away.
         act(cx, &|window, cx| {
             view.update(cx, |v, _| v.touch.selection = None);
