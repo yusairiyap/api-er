@@ -655,6 +655,12 @@ impl Shell {
                 window,
                 cx,
             ),
+            Go::About => {
+                self.handle(Go::Settings, window, cx);
+                if let Some(Content::Settings(v)) = self.active() {
+                    v.update(cx, |v, cx| v.show_about(cx));
+                }
+            }
             Go::Import => transfer::import(window, cx),
             Go::Export => transfer::export(window, cx),
             Go::Wizard => self.open_wizard(window, cx),

@@ -1,13 +1,14 @@
 //! Everything adjustable, one group at a time. Changes apply at once.
 
 use crate::kv::{PickWhat, pick};
+use crate::mood::{Mood, wordmark};
 use crate::state::{Go, settings, state};
 use crate::theme::{ACCENTS, BASES, Skin};
 use crate::ui::*;
 use crate::zoom::{LEAST, MOST};
 use api_er_core::certs::ClientCert;
 use api_er_core::store::{LineClick, Look, Mode, Settings, Tools};
-use api_er_core::update;
+use api_er_core::{cloudwatch, update};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -214,9 +215,10 @@ enum Group {
     Certificates,
     Secrets,
     Data,
+    About,
 }
 
-const GROUPS: [(Group, &str, IconName); 7] = [
+const GROUPS: [(Group, &str, IconName); 8] = [
     (Group::Look, "Look", IconName::SunMoon),
     (Group::Editor, "Editor", IconName::Code),
     (Group::Tools, "Tools", IconName::WandSparkles),
@@ -224,6 +226,7 @@ const GROUPS: [(Group, &str, IconName); 7] = [
     (Group::Certificates, "Certificates", IconName::BadgeCheck),
     (Group::Secrets, "Secrets", IconName::EyeOff),
     (Group::Data, "Data", IconName::FolderOpen),
+    (Group::About, "About", IconName::Info),
 ];
 
 /// A client certificate as it is typed.
@@ -415,6 +418,83 @@ impl SettingsView {
         }));
     }
 
+    pub fn show_about(&mut self, cx: &mut Context<Self>) {
+        self.group = Group::About;
+        cx.notify();
+    }
+
+    fn about_page(&self, page: Div, cx: &App) -> Div {
+        let k = skin(cx);
+        let s = state(cx).read(cx);
+        let latest = s.updates.latest.clone();
+        let quiet = |t: &str| div().text_sm().text_color(k.muted).child(t.to_owned()).into_any_element();
+        let news = if s.asking {
+            quiet("Asking GitHub")
+        } else if s.unanswered {
+            quiet("GitHub did not answer. Check your connection and try again")
+        } else if update::newer(&latest, update::HERE) {
+            let page = update::page(&latest);
+            Button::new("get-latest")
+                .primary()
+                .small()
+                .label(format!("Get {latest}"))
+                .on_click(move |_, _, cx| cx.open_url(&page))
+                .into_any_element()
+        } else if latest.is_empty() {
+            quiet("")
+        } else {
+            quiet("This is the latest version")
+        };
+        let link = |id: &'static str, i: IconName, name: &'static str, to: &'static str| {
+            Button::new(id)
+                .icon(icon(i))
+                .label(name)
+                .on_click(move |_, _, cx| cx.open_url(&format!("{}{to}", update::HOME)))
+        };
+        page.child(wordmark(2.6, Mood::Happy, "about", cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .id("version")
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Version {}", update::HERE)),
+                            )
+                            .child(
+                                tool("copy-version", IconName::Copy, "Copy the version").xsmall().on_click(
+                                    |_, w, cx| copy(format!("api-er {}", update::HERE), "Version", w, cx),
+                                ),
+                            )
+                            .test_support(),
+                    )
+                    .child(quiet("The API client that smiles back. Native Rust, free and MIT licensed.")),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        Button::new("ask-update")
+                            .small()
+                            .label("Check for updates")
+                            .loading(s.asking)
+                            .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.ask_for_update(cx))),
+                    )
+                    .child(news),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(link("changes", IconName::Sparkles, "What is new", "/blob/main/CHANGELOG.md"))
+                    .child(link("home", IconName::Globe, "GitHub", ""))
+                    .child(link("problem", IconName::TriangleAlert, "Report a problem", "/issues/new")),
+            )
+    }
+
     fn certs_page(&self, page: Div, cx: &mut Context<Self>) -> Div {
         let k = skin(cx);
         let add = Button::new("add-cert").icon(icon(IconName::Plus)).label("Add certificate").on_click(
@@ -550,6 +630,7 @@ impl Render for SettingsView {
         let past = state(cx).read(cx).past.count();
         let cookies = state(cx).read(cx).jar.list().len();
         let page = v_flex().w_full().gap_3();
+        let aws = cloudwatch::sessions();
         let page = match self.group {
             Group::Look => page
                 .child(row("Theme", h_flex().child(look_picker(cx)).into_any_element()))
@@ -712,7 +793,34 @@ impl Render for SettingsView {
                 .when(cfg!(windows), |d| {
                     let how = "Encrypted, only your Windows account can read them".to_owned();
                     d.child(row("On disk", div().text_sm().text_color(k.muted).child(how).into_any_element()))
+                })
+                .when_some(aws.first().map(|k| k.until), |d, until| {
+                    let names = aws.iter().map(|k| k.profile.as_str()).collect::<Vec<_>>().join(", ");
+                    let until = until.with_timezone(&chrono::Local).format("%H:%M");
+                    d.child(row(
+                        "AWS sign-in with MFA",
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(k.muted)
+                                    .child(format!("{names}, kept until {until}")),
+                            )
+                            .child(
+                                Button::new("aws-out")
+                                    .small()
+                                    .label("Forget")
+                                    .tip("Logs that are open go on. The next ones ask for a code")
+                                    .on_click(|_, _, cx| {
+                                        cloudwatch::sign_out();
+                                        state(cx).update(cx, |s, cx| s.save_aws(cx))
+                                    }),
+                            )
+                            .into_any_element(),
+                    ))
                 }),
+            Group::About => self.about_page(page, cx),
             Group::Data => page
                 .child(row("Keep in history", small(&self.history, "requests")))
                 .child(row(

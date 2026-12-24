@@ -3,8 +3,9 @@
 use super::Sidebar;
 use crate::logs_view::LOGS_TAB;
 use crate::state::{Go, state};
+use crate::transfer;
 use crate::ui::*;
-use api_er_core::store::LogSet;
+use api_er_core::store::{KeptLogs, LogSet};
 use api_er_core::{Id, LogSource, new_id};
 use gpui_kit::component::menu::PopupMenu;
 
@@ -43,6 +44,39 @@ fn keep(name: String, from: &str, logs: Vec<LogSource>, cx: &mut App) {
     });
 }
 
+/// Logs on their way out of the window, with their filter.
+#[derive(Clone)]
+struct DragLogs(LogSet);
+
+impl Render for DragLogs {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let d = div().px_3().py_1().rounded(px(8.)).bg(k.accent).text_color(k.on_accent).text_sm();
+        d.child(self.0.name.clone())
+    }
+}
+
+fn kept(set: &LogSet, cx: &App) -> KeptLogs {
+    KeptLogs { set: set.clone(), look: state(cx).read(cx).log_look(&set.id) }
+}
+
+fn export(set: &LogSet) -> PopupMenuItem {
+    let set = set.clone();
+    PopupMenuItem::new("Export")
+        .icon(icon(IconName::Upload))
+        .on_click(move |_, w, cx| transfer::export_one(transfer::log_parcel(kept(&set, cx)), w, cx))
+}
+
+fn import() -> PopupMenuItem {
+    PopupMenuItem::new("Import").icon(icon(IconName::Download)).on_click(|_, w, cx| transfer::import(w, cx))
+}
+
+fn drags<E: StatefulInteractiveElement>(row: E, set: LogSet) -> E {
+    row.on_drag(DragLogs(set), |d, _, _, cx| cx.new(|_| d.clone())).external_drag_payload(
+        |d: &DragLogs, _, cx| transfer::carry(Some(transfer::log_parcel(kept(&d.0, cx)))),
+    )
+}
+
 fn set_menu(m: PopupMenu, set: &LogSet) -> PopupMenu {
     let (a, b, c) = (set.clone(), set.clone(), set.clone());
     m.item(PopupMenuItem::new("Rename").icon(icon(IconName::Pencil)).on_click(move |_, w, cx| {
@@ -61,6 +95,8 @@ fn set_menu(m: PopupMenu, set: &LogSet) -> PopupMenu {
             .icon(icon(IconName::Copy))
             .on_click(move |_, _, cx| keep(format!("{} copy", b.name), &b.id, b.logs.clone(), cx)),
     )
+    .item(export(set))
+    .item(import())
     .separator()
     .item(PopupMenuItem::new("Delete").icon(icon(IconName::Trash)).on_click(move |_, w, cx| {
         let id = c.id.clone();
@@ -154,12 +190,19 @@ impl Sidebar {
         match row {
             Row::Main(n) => {
                 let on = current == Some(LOGS_TAB);
-                line(0.5, on)
+                let logs = state(cx).read(cx).logs.clone();
+                let set = LogSet { id: LOGS_TAB.into(), name: "Logs".into(), logs };
+                let row = line(0.5, on)
                     .child(sign(on))
                     .child(title("Logs".into()))
                     .child(small(n.to_string()))
-                    .on_click(|_, _, cx| go(Go::Logs, cx))
-                    .into_any_element()
+                    .on_click(|_, _, cx| go(Go::Logs, cx));
+                let row = if set.logs.is_empty() { row } else { drags(row, set.clone()) };
+                row.context_menu(move |m, _, _| {
+                    let m = if set.logs.is_empty() { m } else { m.item(export(&set)) };
+                    m.item(import())
+                })
+                .into_any_element()
             }
             Row::Group(name, n, open) => {
                 let name = *name;
@@ -174,12 +217,13 @@ impl Sidebar {
                         }
                         cx.notify();
                     }))
+                    .context_menu(|m, _, _| m.item(import()))
                     .into_any_element()
             }
             Row::Saved(set) => {
                 let on = current == Some(&*set.id);
                 let (id, menu, tip) = (set.id.clone(), set.clone(), SharedString::from(names(&set.logs)));
-                line(1., on)
+                drags(line(1., on), set.clone())
                     .child(sign(on))
                     .child(title(set.name.clone().into()))
                     .child(small(set.logs.len().to_string()))
@@ -192,7 +236,8 @@ impl Sidebar {
                 let on = current == Some(&**id);
                 let tip = SharedString::from(format!("{folder}: {}", names(logs)));
                 let (open, from, name2, logs2) = (id.clone(), id.clone(), name.clone(), logs.clone());
-                line(1., on)
+                let set = LogSet { id: id.clone(), name: name.to_string(), logs: logs.clone() };
+                drags(line(1., on), set.clone())
                     .child(badge(method, cx))
                     .child(title(name.clone()))
                     .child(small(logs.len().to_string()))
@@ -205,6 +250,8 @@ impl Sidebar {
                                 .icon(icon(IconName::Save))
                                 .on_click(move |_, _, cx| keep(name.to_string(), &from, logs.clone(), cx)),
                         )
+                        .item(export(&set))
+                        .item(import())
                     })
                     .into_any_element()
             }

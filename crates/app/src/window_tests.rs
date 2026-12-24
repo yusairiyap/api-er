@@ -1362,3 +1362,81 @@ fn logs_have_a_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(session(cx).panes[0].tabs.iter().all(|t| t.page != Page::LogSet(set.clone())));
 }
+
+#[gpui_kit::test]
+fn about_tells_the_version(cx: &mut TestAppContext) {
+    let w = open("about", cx);
+    let see = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            let new = window.try_find_by_label("Get 999.0.0").is_some();
+            (window.try_find("version").is_some(), new)
+        })
+        .unwrap()
+    };
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(crate::state::Go::About, cx)));
+    assert_eq!(see(cx), (true, false));
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            // Closing the notice does not hide it here.
+            s.updates.latest = "999.0.0".into();
+            s.updates.closed = "999.0.0".into();
+            cx.notify();
+        })
+    });
+    assert_eq!(see(cx), (true, true));
+}
+
+#[gpui_kit::test]
+fn a_request_is_shared_as_a_file(cx: &mut TestAppContext) {
+    use crate::transfer;
+    use api_er_core::{Collection, Folder, Item, Request};
+    let w = open("share", cx);
+    let mut pay = Request { name: "Pay: now".into(), url: "http://a".into(), ..Default::default() };
+    pay.headers = vec![api_er_core::Param::new("Authorization", "Bearer abc")];
+    let id = pay.id.clone();
+    let mut till = Folder::new("Till");
+    till.items = vec![Item::Request(Box::new(pay))];
+    let folder = till.id.clone();
+    let mut shop = Collection::new("Shop");
+    shop.root.items = vec![Item::Folder(till)];
+    let root = shop.root.id.clone();
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            s.expanded.extend([root.clone(), folder.clone()]);
+            s.add_collection(shop, cx);
+            assert_eq!(s.folder_at(&id).as_ref(), Some(&folder));
+            assert_eq!(s.folder_at(&folder).as_ref(), Some(&folder));
+            assert_eq!(s.folder_at(&root).as_ref(), Some(&root));
+        });
+        let name = |id: &str| transfer::parcel(id, cx).unwrap().0;
+        assert_eq!(name(&folder), "Till.postman_collection.json");
+        assert_eq!(name(&root), "Shop.postman_collection.json");
+    });
+    cx.run_until_parked();
+    // Pulled out of the window, the row becomes a file.
+    let file = std::env::temp_dir().join("api-er-shared").join("Pay- now.request.json");
+    let _ = std::fs::remove_file(&file);
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        let from = window.find(("row", 2usize)).bounds().center();
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(from + point(px(20.), px(0.)), Some(MouseButton::Left), cx);
+        window.render_frame(cx);
+        window.pointer_move(point(px(-30.), px(300.)), Some(MouseButton::Left), cx);
+    })
+    .unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("abc"));
+    // It comes back into the folder it is dropped on, else as a tab to be saved.
+    for (at, inside) in [(Some(folder.clone()), 2), (None, 2)] {
+        let file = file.clone();
+        cx.update_window(w, |_, window, cx| transfer::import_into(vec![file], at, window, cx)).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(state(cx).read(cx).collections[0].requests(None).len(), inside));
+    }
+    let s = after(w, cx, |_, _| ());
+    let open = |t: &&api_er_core::store::TabState| t.request.as_ref().is_some_and(|r| r.name == "Pay: now");
+    assert_eq!(s.panes[0].tabs.iter().filter(open).count(), 2);
+}

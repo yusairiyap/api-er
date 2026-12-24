@@ -23,6 +23,11 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Telnet answers in colour**, with control characters shown by name, such as `ENQ` and `ETX`.
 - **Drag the space** between log columns to make one wider.
 - **A new version** is mentioned in the status bar. api-er asks GitHub once a day and sends nothing about you. Switch it off under Settings, Data.
+- **Share one request** or folder: drag it out of the window to a folder, a mail or a chat, or right click it and choose Export. Drop such a file on a folder to put it there, or anywhere else to open it in a tab.
+- **Share logs** the same way, with their filter: drag them out of the panel, or right click them for Export and Import.
+- **An AWS MFA code lasts** its 12 hours, also when you close api-er. The session is encrypted on disk, and Settings, Secrets forgets it.
+- **Logs say what they are doing** while they unlock, connect and search.
+- **About** in the settings: the version, what is new and a check for updates.
 - **Less memory**: about 98 MB with its window open, it was 116.
 - Fixed: a busy log pushed the lines of a quiet one out of view, such as those a CloudWatch query found. Each log now has its share.
 - Fixed: exports without secrets still had the sign-in details under Auth, and secret headers, fields and parts of addresses.

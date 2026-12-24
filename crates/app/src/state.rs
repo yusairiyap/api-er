@@ -44,6 +44,8 @@ pub enum Go {
     RequestLogs(Id),
     Cookies,
     Settings,
+    /// The version and where to find more, in the settings.
+    About,
     Import,
     Export,
     Wizard,
@@ -81,6 +83,9 @@ pub struct AppState {
     kept: (u64, u64),
     net_save: Option<Task<()>>,
     pub updates: Updates,
+    /// Asking for the latest version right now, and whether the last time nobody answered.
+    pub asking: bool,
+    pub unanswered: bool,
 }
 
 impl EventEmitter<Go> for AppState {}
@@ -97,6 +102,7 @@ pub fn init(store: Store, cx: &mut App) {
     let settings: Settings = store.load("settings");
     crate::theme::init(&settings, cx);
     let session: store::Session = store.load("session");
+    cloudwatch::resume(store.load("aws"));
     let st = cx.new(|_| AppState {
         collections: store.collections(),
         environments: store.environments(),
@@ -116,6 +122,8 @@ pub fn init(store: Store, cx: &mut App) {
         kept: (0, 0),
         net_save: None,
         updates: store.load("update"),
+        asking: false,
+        unanswered: false,
         settings,
         store,
     });
@@ -228,6 +236,15 @@ impl AppState {
         self.net_changed(cx);
     }
 
+    /// Keep the sessions opened with an MFA code for the next start, where they can be sealed.
+    pub fn save_aws(&mut self, cx: &mut Context<Self>) {
+        if vault::SEALS {
+            let r = self.store.save("aws", &cloudwatch::sessions());
+            self.check(r, cx);
+        }
+        cx.notify();
+    }
+
     fn save_updates(&mut self, cx: &mut Context<Self>) {
         let r = self.store.save("update", &self.updates);
         self.check(r, cx);
@@ -237,20 +254,31 @@ impl AppState {
     /// Ask for the latest version if that is wanted and due. No answer is no trouble: tomorrow
     /// is another day.
     pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.updates || !self.updates.is_due() {
+        if self.settings.updates && self.updates.is_due() {
+            self.ask_for_update(cx);
+        }
+    }
+
+    /// Ask now, wanted or not: someone pressed the button.
+    pub fn ask_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.asking {
             return;
         }
+        self.asking = true;
         self.updates.asked = Some(chrono::Local::now());
         self.save_updates(cx);
         let proxy = self.settings.proxy.clone();
         let task = RT.spawn(async move { update::latest(&proxy).await });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(v)) = task.await {
-                let _ = this.update(cx, |this, cx| {
+            let v = task.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.asking = false;
+                this.unanswered = v.is_none();
+                if let Some(v) = v {
                     this.updates.latest = v;
-                    this.save_updates(cx);
-                });
-            }
+                }
+                this.save_updates(cx);
+            });
         })
         .detach();
     }
@@ -307,6 +335,15 @@ impl AppState {
                 f.items.push(item);
             }
         });
+    }
+
+    /// The folder to put something in that was dropped on `id`, which can be a request.
+    pub fn folder_at(&self, id: &str) -> Option<Id> {
+        let c = self.collection_of(id)?;
+        match c.find(id) {
+            Some(_) => c.path_to(id)?.last().map(|f| f.id.clone()),
+            None => Some(id.to_owned()),
+        }
     }
 
     pub fn save_request(&mut self, r: &Request, cx: &mut Context<Self>) -> bool {

@@ -127,12 +127,16 @@ struct Status {
     ok: bool,
     text: String,
     mfa: bool,
+    /// Connecting or searching.
+    busy: bool,
 }
 
 pub struct LogsView {
     sources: Vec<LogSource>,
     tasks: HashMap<Id, tokio::task::AbortHandle>,
     status: HashMap<Id, Status>,
+    /// An MFA code is on its way to AWS.
+    unlocking: bool,
     hidden: Vec<Id>,
     lines: Vec<Rc<LogLine>>,
     shown: Vec<Column>,
@@ -206,6 +210,7 @@ impl LogsView {
             sources,
             tasks: HashMap::new(),
             status: HashMap::new(),
+            unlocking: false,
             hidden: vec![],
             lines: vec![],
             shown: vec![],
@@ -251,8 +256,8 @@ impl LogsView {
         let mut fresh: Vec<LogLine> = vec![];
         for e in batch {
             match e {
-                LogEvent::Status { source, ok, text, mfa } => {
-                    self.status.insert(source, Status { ok, text, mfa });
+                LogEvent::Status { source, ok, text, mfa, busy } => {
+                    self.status.insert(source, Status { ok, text, mfa, busy });
                 }
                 LogEvent::Lines(l) => fresh.extend(l),
             }
@@ -912,6 +917,21 @@ impl LogsView {
         }
         out
     }
+
+    /// What the logs that are not there yet are doing.
+    fn searching(&self) -> Option<String> {
+        if self.unlocking {
+            return Some("Unlocking with your code".into());
+        }
+        let all = self.sources.iter().filter(|s| !self.hidden.contains(&s.id));
+        let mut busy = all.filter_map(|s| self.status.get(&s.id).filter(|st| st.busy).map(|st| (s, st)));
+        let (s, st) = busy.next()?;
+        Some(match busy.count() {
+            0 => format!("{}: {}", s.name, st.text),
+            n => format!("{} and {n} more: {}", s.name, st.text),
+        })
+    }
+
     fn chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let k = skin(cx);
         self.sources
@@ -936,6 +956,8 @@ impl LogsView {
                     .hover(|d| d.bg(k.raised))
                     .child(if bad {
                         icon(IconName::TriangleAlert).xsmall().text_color(k.bad).into_any_element()
+                    } else if st.is_some_and(|s| s.busy) {
+                        mood(format!("busy-{}", s.id), Mood::Busy, 0.9, cx)
                     } else {
                         div().size(rems(0.5)).rounded_full().bg(self.color(&s.id, cx)).into_any_element()
                     })
@@ -999,7 +1021,8 @@ impl Render for LogsView {
         }
         let count: usize = self.shown.iter().map(|c| c.rows.len()).sum();
         let level = |l: Option<Level>, name: &'static str| (l, SharedString::from(name));
-        let (this, typer) = (me.clone(), me.clone());
+        let (this, typer, asks) = (me.clone(), me.clone(), me.clone());
+        let searching = self.searching();
         let locked = self.sources.iter().find(|s| self.status.get(&s.id).is_some_and(|s| s.mfa)).cloned();
         v_flex()
             .size_full()
@@ -1015,8 +1038,9 @@ impl Render for LogsView {
                                 .primary()
                                 .small()
                                 .icon(icon(IconName::KeyRound))
-                                .label("Enter MFA code")
-                                .on_click(move |_, w, cx| ask_code(s.clone(), w, cx)),
+                                .label(if self.unlocking { "Unlocking" } else { "Enter MFA code" })
+                                .loading(self.unlocking)
+                                .on_click(move |_, w, cx| ask_code(s.clone(), asks.clone(), w, cx)),
                         )
                     })
                     .child(add("more").ghost().small())
@@ -1142,6 +1166,18 @@ impl Render for LogsView {
                     .flex_wrap()
                     .children(self.follow_chip(cx))
                     .children(self.terms(cx))
+                    .when_some(searching.clone().filter(|_| count > 0), |d, what| {
+                        d.child(
+                            h_flex()
+                                .id("searching")
+                                .gap_2()
+                                .text_xs()
+                                .text_color(k.muted)
+                                .child(mood("searching", Mood::Busy, 1.2, cx))
+                                .child(what)
+                                .test_support(),
+                        )
+                    })
                     .when(
                         count < self.lines.len()
                             && (!self.filter.terms.is_empty() || self.filter.must.is_some()),
@@ -1156,7 +1192,7 @@ impl Render for LogsView {
                     format!("Paused, {} new lines waiting", self.held.len())
                 } else if self.lines.is_empty() {
                     let why = self.status.values().find(|s| !s.ok).map(|s| s.text.clone());
-                    why.unwrap_or_else(|| {
+                    searching.clone().or(why).unwrap_or_else(|| {
                         let answered = self.sources.iter().all(|s| self.status.contains_key(&s.id));
                         if answered { "Waiting for new lines" } else { "Opening the logs" }.into()
                     })
@@ -1165,7 +1201,7 @@ impl Render for LogsView {
                 } else {
                     "Nothing matches the filter".into()
                 };
-                let bad = self.status.values().any(|s| !s.ok);
+                let bad = searching.is_none() && self.status.values().any(|s| !s.ok);
                 let look = match (self.lines.is_empty(), self.paused) {
                     (true, false) => Some(if bad { Mood::Sad } else { Mood::Busy }),
                     _ => None,
@@ -1215,7 +1251,7 @@ fn clip(value: &str) -> String {
 }
 
 /// Ask for the code from the person's authenticator app. The logs carry on by themselves.
-fn ask_code(s: LogSource, window: &mut Window, cx: &mut App) {
+fn ask_code(s: LogSource, view: Entity<LogsView>, window: &mut Window, cx: &mut App) {
     let LogKind::CloudWatch { profile, region, .. } = s.kind else { return };
     ask_for(
         "MFA code",
@@ -1225,14 +1261,27 @@ fn ask_code(s: LogSource, window: &mut Window, cx: &mut App) {
         window,
         cx,
         move |code, w, cx| {
-            let (profile, region) = (profile.clone(), region.clone());
+            let (profile, region, view) = (profile.clone(), region.clone(), view.clone());
+            let busy = move |on: bool, view: &Entity<LogsView>, cx: &mut App| {
+                view.update(cx, |v, cx| {
+                    v.unlocking = on;
+                    cx.notify();
+                })
+            };
+            busy(true, &view, cx);
             let task = RT.spawn(async move { cloudwatch::unlock(&profile, &region, &code).await });
             w.spawn(cx, async move |cx| {
                 let r = task.await;
-                let _ = cx.update(|w, cx| match r {
-                    Ok(Ok(())) => toast_ok("Unlocked for 12 hours", w, cx),
-                    Ok(Err(e)) => toast_err(format!("{e:#}"), w, cx),
-                    Err(e) => toast_err(e.to_string(), w, cx),
+                let _ = cx.update(|w, cx| {
+                    busy(false, &view, cx);
+                    match r {
+                        Ok(Ok(())) => {
+                            state(cx).update(cx, |s, cx| s.save_aws(cx));
+                            toast_ok("Unlocked for 12 hours", w, cx)
+                        }
+                        Ok(Err(e)) => toast_err(format!("{e:#}"), w, cx),
+                        Err(e) => toast_err(e.to_string(), w, cx),
+                    }
                 });
             })
             .detach();
@@ -1421,6 +1470,7 @@ impl SourceForm {
                     Ok(Ok(())) => {
                         this.mfa = false;
                         this.next = Some(this.find.clone());
+                        state(cx).update(cx, |s, cx| s.save_aws(cx));
                         this.search(cx);
                     }
                     Ok(Err(e)) => {
@@ -1718,7 +1768,7 @@ impl Render for SourceForm {
 #[cfg(test)]
 mod tests {
     use super::{LogsView, SourceForm, Use};
-    use api_er_core::logs::{Chip, Every, Level, LogLine, Look, Term};
+    use api_er_core::logs::{Chip, Every, Level, LogEvent, LogLine, Look, Term};
     use api_er_core::store::LineClick;
     use api_er_core::{Collection, Follow, Item, LogKind, LogSource, Request, Response};
     use gpui_kit::base::{Root, ScrollbarHandle as _};
@@ -2271,6 +2321,53 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn searching_shows(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-busy", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "till".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let status = |ok: bool, busy: bool| LogEvent::Status {
+            source: "s".into(),
+            ok,
+            text: if busy { "Searching" } else { "Live" }.into(),
+            mfa: !ok,
+            busy,
+        };
+        let line = LogLine {
+            source: "s".into(),
+            origin: String::new(),
+            at: chrono::Local::now(),
+            level: Level::Info,
+            text: "one".into(),
+        };
+        cx.update_window(w.into(), |_, window, cx| {
+            let mut after = |e: Vec<LogEvent>, unlocking: bool| {
+                view.update(cx, |v, cx| {
+                    v.unlocking = unlocking;
+                    v.take(e, cx)
+                });
+                window.render_frame(cx);
+                (view.read(cx).searching(), window.try_find("searching").is_some())
+            };
+            assert_eq!(after(vec![status(false, false)], false), (None, false));
+            // From the code to the first answer something is always said.
+            let code = Some("Unlocking with your code".to_owned());
+            assert_eq!(after(vec![], true), (code, false));
+            assert_eq!(after(vec![status(true, true)], false), (Some("till: Searching".into()), false));
+            // With lines already there it stands above them.
+            assert!(after(vec![LogEvent::Lines(vec![line])], false).1);
+            assert_eq!(after(vec![status(true, false)], false), (None, false));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

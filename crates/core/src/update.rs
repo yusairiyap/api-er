@@ -6,6 +6,8 @@ use chrono::{DateTime, Local, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 pub const HERE: &str = env!("CARGO_PKG_VERSION");
+/// Where api-er lives.
+pub const HOME: &str = "https://github.com/yusairiyap/api-er";
 const ASK: &str = "https://api.github.com/repos/yusairiyap/api-er/releases/latest";
 
 /// What is known, kept between starts.
@@ -34,7 +36,7 @@ impl Updates {
 
 /// Where someone can read about a version and get it.
 pub fn page(version: &str) -> String {
-    format!("https://github.com/yusairiyap/api-er/releases/tag/v{version}")
+    format!("{HOME}/releases/tag/v{version}")
 }
 
 /// `1.2.3`, with or without a `v`. Nothing for anything else, previews included.

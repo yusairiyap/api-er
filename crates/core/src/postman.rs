@@ -11,11 +11,15 @@ use std::io::{Cursor, Read as _, Write as _};
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 /// Holds the saved logs, in a file of their own.
 const LOGS: &str = "_apier_logs";
+/// On a collection that only carries what someone shared out of a bigger one.
+const LOOSE: &str = "_apier_loose";
 const MAX_ENTRY: u64 = 256 << 20;
 
 #[derive(Default, Debug)]
 pub struct Imported {
     pub collections: Vec<Collection>,
+    /// Requests that were shared one by one, without a collection of their own.
+    pub requests: Vec<Request>,
     pub environments: Vec<Environment>,
     pub globals: Vec<Var>,
     pub logs: Vec<KeptLogs>,
@@ -26,6 +30,7 @@ pub struct Imported {
 impl Imported {
     pub fn is_empty(&self) -> bool {
         self.collections.is_empty()
+            && self.requests.is_empty()
             && self.environments.is_empty()
             && self.globals.is_empty()
             && self.logs.is_empty()
@@ -33,6 +38,7 @@ impl Imported {
 
     fn absorb(&mut self, o: Imported) {
         self.collections.extend(o.collections);
+        self.requests.extend(o.requests);
         self.environments.extend(o.environments);
         self.globals.extend(o.globals);
         self.logs.extend(o.logs);
@@ -48,6 +54,7 @@ impl Imported {
         };
         [
             n(self.collections.len(), "collection"),
+            n(self.requests.len(), "request"),
             n(self.environments.len(), "environment"),
             n(self.globals.len(), "global variable"),
             n(self.logs.len(), "saved log"),
@@ -103,7 +110,12 @@ fn import_json(data: &[u8]) -> Result<Imported> {
     if let Some(logs) = v.get(LOGS) {
         out.logs = serde_json::from_value(logs.clone()).context("Cannot read the saved logs")?;
     } else if v.get("item").is_some() {
-        out.collections.push(collection_in(&v));
+        let c = collection_in(&v);
+        if v[LOOSE] == true {
+            out.requests = c.requests(None).into_iter().cloned().collect();
+        } else {
+            out.collections.push(c);
+        }
     } else if v.get("values").is_some_and(Value::is_array) {
         let vars = vars_in(&v["values"]);
         if v["_postman_variable_scope"] == "globals" {
@@ -594,6 +606,19 @@ pub fn export_collection(c: &Collection, secrets: bool) -> String {
     serde_json::to_string_pretty(&o).unwrap_or_default()
 }
 
+/// One request as a file of its own. For Postman it is a collection with one request in it.
+pub fn export_request(r: &Request, secrets: bool) -> String {
+    let mut c = Collection::new(&r.name);
+    c.root.items = vec![Item::Request(Box::new(r.clone()))];
+    let mut v: Value = serde_json::from_str(&export_collection(&c, secrets)).unwrap_or_default();
+    v[LOOSE] = json!(true);
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+pub fn export_logs(logs: &[KeptLogs]) -> String {
+    serde_json::to_string_pretty(&json!({ LOGS: logs })).unwrap_or_default()
+}
+
 pub fn export_environment(e: &Environment, secrets: bool) -> String {
     let o = json!({"id": e.id, "name": e.name, "values": vars_out(&e.vars, secrets),
         "_postman_variable_scope": "environment"});
@@ -639,7 +664,7 @@ pub fn export_zip(
         add("globals.json".into(), export_globals(globals, secrets))?;
     }
     if !logs.is_empty() {
-        add("logs.json".into(), serde_json::to_string_pretty(&json!({ LOGS: logs }))?)?;
+        add("logs.json".into(), export_logs(logs))?;
     }
     Ok(z.finish()?.into_inner())
 }
@@ -687,6 +712,27 @@ mod tests {
         let i = import("x.zip", &export_zip(&[], &[], &[], &all, false).unwrap()).unwrap();
         assert_eq!((i.logs.as_slice(), i.summary().as_str()), (&all[..], "1 saved log"));
         assert!(import("x.json", br#"{"_apier_logs": [{"id": 1}]}"#).is_err());
+        assert_eq!(import("till.json", export_logs(&all).as_bytes()).unwrap().logs, all);
+    }
+
+    #[test]
+    fn one_request_travels_alone() {
+        let r = Request {
+            name: "Pay".into(),
+            url: "{{url}}/pay".into(),
+            auth: Auth::Bearer { token: "abc".into() },
+            ..Request::default()
+        };
+        let i = import("pay.json", export_request(&r, false).as_bytes()).unwrap();
+        assert_eq!((i.summary().as_str(), i.collections.len()), ("1 request", 0));
+        let got = &i.requests[0];
+        assert_eq!((got.name.as_str(), got.url.as_str()), ("Pay", "{{url}}/pay"));
+        assert_ne!(got.id, r.id);
+        assert_eq!(got.auth, Auth::Bearer { token: String::new() }, "its secrets stay here");
+        // A telnet request goes along as a whole, and gets a new id too.
+        let t = Request { name: "Ping".into(), ..Request::telnet() };
+        let i = import("ping.json", export_request(&t, false).as_bytes()).unwrap();
+        assert!(i.requests[0].protocol == Protocol::Telnet && i.requests[0].id != t.id);
     }
 
     #[test]

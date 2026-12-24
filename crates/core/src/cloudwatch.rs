@@ -1,13 +1,14 @@
 //! CloudWatch Logs without the AWS SDK: four JSON calls signed with SigV4.
 //! Credentials come from `~/.aws/credentials`, or from the AWS CLI for SSO,
 //! assume-role and other profile types. An account that insists on MFA is unlocked
-//! with a code: STS trades it and the access key for a session, kept in memory only.
+//! with a code: STS trades it and the access key for a session of 12 hours. The app keeps it, sealed.
 
 use crate::logs::{Every, LogEvent, LogLine, Pace, level_of, rest};
 use crate::{LogKind, LogSource};
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeZone as _, Utc};
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -230,6 +231,49 @@ pub async fn unlock(profile: &str, region: &str, code: &str) -> Result<()> {
     SESSIONS.lock().unwrap().insert(name, (session, until));
     UNLOCKED.notify_waiters();
     Ok(())
+}
+
+/// A session on its way to the disk or back. `vault.rs` seals all of it that is secret.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "aws")]
+pub struct Kept {
+    pub profile: String,
+    access: String,
+    secret: String,
+    token: String,
+    pub until: DateTime<Utc>,
+}
+
+/// The sessions that still work.
+pub fn sessions() -> Vec<Kept> {
+    let all = SESSIONS.lock().unwrap();
+    all.iter()
+        .filter(|(_, (_, until))| *until > Utc::now())
+        .map(|(profile, (c, until))| Kept {
+            profile: profile.clone(),
+            access: c.key.clone(),
+            secret: c.secret.clone(),
+            token: c.token.clone().unwrap_or_default(),
+            until: *until,
+        })
+        .collect()
+}
+
+/// Go on with the sessions of the last time. Those that ended, or were sealed elsewhere, are left out.
+pub fn resume(kept: Vec<Kept>) {
+    let mut all = SESSIONS.lock().unwrap();
+    for k in kept {
+        let whole = [&k.access, &k.secret, &k.token].iter().all(|s| !s.is_empty() && !crate::vault::shut(s));
+        if whole && k.until > Utc::now() {
+            let c = Credentials { key: k.access, secret: k.secret, token: Some(k.token) };
+            all.insert(k.profile, (c, k.until));
+        }
+    }
+}
+
+/// Forget every session. The logs ask for a code again.
+pub fn sign_out() {
+    SESSIONS.lock().unwrap().clear();
 }
 
 pub async fn credentials(profile: &str) -> Result<Credentials> {
@@ -467,22 +511,30 @@ pub async fn follow(
     let LogKind::CloudWatch { profile, region, groups, query, minutes } = &source.kind else {
         return;
     };
-    let report = |ok: bool, text: String, mfa: bool| {
-        on(LogEvent::Status { source: source.id.clone(), ok, text, mfa });
+    let report = |ok: bool, text: String, mfa: bool, busy: bool| {
+        on(LogEvent::Status { source: source.id.clone(), ok, text, mfa, busy });
     };
-    let status = |ok: bool, text: String| report(ok, text, false);
+    let status = |ok: bool, text: String| report(ok, text, false, false);
+    let busy = |text: String| report(true, text, false, true);
     if groups.is_empty() {
         return status(false, "Choose a log group".into());
     }
     let mut seen: HashSet<String> = HashSet::new();
     loop {
-        status(true, "Connecting".into());
+        busy("Connecting to AWS".into());
         let e = match Client::new(profile, region).await {
             Err(e) => e,
             Ok(c) => {
                 let live = query.trim().is_empty();
                 let mut since = Utc::now().timestamp_millis() - (*minutes).clamp(1, 60) as i64 * 60_000;
+                // Worth telling for the first look and for each that someone asks for.
+                let mut told = None;
                 loop {
+                    let asked = pace.borrow().asked;
+                    if told.replace(asked) != Some(asked) {
+                        let back = if live { (*minutes).clamp(1, 60) } else { (*minutes).max(1) };
+                        busy(format!("Searching the last {back} min"));
+                    }
                     let r = if live {
                         live_tail(&c, &source.id, groups, &mut since).await
                     } else {
@@ -521,7 +573,7 @@ pub async fn follow(
                 }
             }
         };
-        report(false, format!("{e:#}"), wants_mfa(&e));
+        report(false, format!("{e:#}"), wants_mfa(&e), false);
         // Expired sessions recover once the user signs in again, here or elsewhere.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(20)) => {}
@@ -621,6 +673,26 @@ mod tests {
         assert!(!wants_mfa(&refusal("lone", "ExpiredTokenException", "expired", true, false)));
         let e = refusal("work", "ResourceNotFoundException", "no group", false, true);
         assert_eq!((wants_mfa(&e), e.to_string().as_str()), (false, "ResourceNotFoundException: no group"));
+    }
+
+    #[test]
+    fn a_session_goes_on_after_a_restart() {
+        let kept = |profile: &str, secret: &str, hours: i64| Kept {
+            profile: profile.into(),
+            access: "K".into(),
+            secret: secret.into(),
+            token: "T".into(),
+            until: Utc::now() + chrono::Duration::hours(hours),
+        };
+        let good = kept("till", "S", 3);
+        // One that ended, and one from another computer.
+        let all = vec![good.clone(), kept("old", "S", -1), kept("far", "sealed:1:abc", 3)];
+        let file = serde_json::to_string(&all).unwrap();
+        assert!(sessions().is_empty());
+        resume(serde_json::from_str(&file).unwrap());
+        assert_eq!(sessions(), [good]);
+        sign_out();
+        assert!(sessions().is_empty());
     }
 
     #[test]

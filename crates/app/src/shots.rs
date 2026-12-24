@@ -1,10 +1,12 @@
 //! Takes the pictures for the banner in the README, see docs/BRAND.md: the real window on its real renderer, which is never shown.
 //! `cargo test -p api-er -- --ignored take_the_pictures`
 
+use crate::logs_view::LOGS_TAB;
 use crate::state::{Go, state};
 use crate::ui::*;
 use crate::{shell, state, suggest};
-use api_er_core::store::{Look, Mode, Settings, Store, Tools};
+use api_er_core::logs::{Chip, Term, Use};
+use api_er_core::store::{LogSet, Look, Mode, Settings, Store, Tools};
 use api_er_core::*;
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -277,8 +279,11 @@ async fn album(c: Camera, cx: &mut AsyncApp) {
         c.shoot(cx, &format!("load{end}"));
         c.set(cx, |s| s.sidebar_open = true).await;
         c.go(cx, Go::Logs).await;
+        // With the logs in the left panel.
+        c.click(cx, 200, |w| w.find("Logs").bounds().center()).await;
         c.act(cx, 9000, |_, _| ()).await;
         c.shoot(cx, &format!("logs{end}"));
+        c.click(cx, 200, |w| w.find("Requests").bounds().center()).await;
     }
 }
 fn prepare(sources: Vec<LogSource>, cx: &mut App) {
@@ -310,6 +315,21 @@ fn prepare(sources: Vec<LogSource>, cx: &mut App) {
             }
         }
         s.add_collection(c, cx);
+        let set =
+            |name: &str, logs: &[LogSource]| LogSet { id: new_id(), name: name.into(), logs: logs.to_vec() };
+        s.save_log_set(set("Payments that failed", &sources[1..]), cx);
+        s.save_log_set(set("Morning rush", &sources), cx);
+        let chip = |text: &str, how: Use, hue: Option<usize>| {
+            let mut t = Term::typed(text, how).unwrap();
+            t.hue = hue;
+            Chip::from(&t)
+        };
+        let chips = vec![
+            chip("order=", Use::Mark, None),
+            chip("did not answer", Use::Mark, Some(4)),
+            chip("cache hit", Use::Hide, None),
+        ];
+        s.save_log_look(LOGS_TAB, api_er_core::logs::Look { chips, ..Default::default() }, cx);
         s.save_logs(sources, cx);
     });
 }

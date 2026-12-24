@@ -47,6 +47,8 @@ pub enum LogEvent {
         text: String,
         /// An MFA code would help, see `cloudwatch::unlock`.
         mfa: bool,
+        /// It is still getting there: connecting or searching.
+        busy: bool,
     },
 }
 
@@ -530,7 +532,7 @@ pub async fn follow(
                 };
                 if last.as_ref() != Some(&state) {
                     let (ok, text) = state.clone();
-                    on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false });
+                    on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false, busy: false });
                     last = Some(state);
                 }
                 rest(&mut pace, POLL, POLL).await;

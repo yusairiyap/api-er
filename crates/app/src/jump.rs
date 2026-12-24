@@ -109,6 +109,7 @@ impl Jump {
         cmd("Import", IconName::Download, To::Go(Go::Import));
         cmd("Export", IconName::Upload, To::Go(Go::Export));
         cmd("Settings", IconName::Settings, To::Go(Go::Settings));
+        cmd("About api-er", IconName::Info, To::Go(Go::About));
         cmd("Switch light and dark", IconName::SunMoon, To::Look);
         v
     }

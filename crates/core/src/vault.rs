@@ -89,6 +89,14 @@ impl Vault {
     }
 }
 
+/// Whether secrets are really sealed on this system.
+pub const SEALS: bool = sys::THERE;
+
+/// A value that was sealed for someone else and did not open.
+pub(crate) fn shut(s: &str) -> bool {
+    s.starts_with(MARK)
+}
+
 /// Fields that hold an address.
 const ADDRESSES: [&str; 4] = ["url", "proxy", "auth_url", "token_url"];
 
@@ -148,6 +156,7 @@ fn secret_in(o: &Map<String, Value>) -> &'static [&'static str] {
         Some("oauth2") => return &["client_secret", "password"],
         Some("token") => return &["access", "refresh"],
         Some("certificate") => return &["passphrase"],
+        Some("aws") => return &["access", "secret", "token"],
         _ => {}
     }
     let named = o.get("key").and_then(Value::as_str).is_some_and(private);
@@ -297,6 +306,7 @@ mod tests {
                 { "type": "basic", "username": "ada", "password": "tea" },
                 { "type": "bearer", "token": "abc" },
                 { "type": "apikey", "key": "X-Shop", "value": "milk", "in_query": false },
+                { "type": "aws", "profile": "shop", "access": "AK1", "secret": "tea", "token": "bun" },
             ],
             "requests": [
                 { "url": "http://a.test/?api_key=77&page=2" },
@@ -315,6 +325,9 @@ mod tests {
             "/auth/0/password",
             "/auth/1/token",
             "/auth/2/value",
+            "/auth/3/access",
+            "/auth/3/secret",
+            "/auth/3/token",
             "/requests/0/url",
             "/requests/1/url",
             "/proxy",
@@ -327,6 +340,7 @@ mod tests {
             "/headers/1/value",
             "/headers/2/value",
             "/auth/0/username",
+            "/auth/3/profile",
             "/requests/2/url",
         ] {
             assert!(!sealed(p), "{p}");
