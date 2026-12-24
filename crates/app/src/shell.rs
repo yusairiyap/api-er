@@ -4,7 +4,7 @@ use crate::console::Console;
 use crate::cookies_view::CookiesView;
 use crate::details::{EnvView, FolderView, VarsPane};
 use crate::jump::{Closed, Jump, flip_look};
-use crate::logs_view::{LogsView, SourcesChanged};
+use crate::logs_view::{LOGS_TAB, LogsView, SourcesChanged};
 use crate::mood::{Mood, mood, wordmark};
 use crate::request_view::{DraftChanged, RequestView};
 use crate::runner_view::{Arranged, RunnerView};
@@ -520,6 +520,7 @@ impl Shell {
             Page::Logs => {
                 let sources = st.read(cx).logs.clone();
                 let v = cx.new(|cx| LogsView::new(sources, w, cx));
+                v.update(cx, |v, cx| v.recall(LOGS_TAB, w, cx));
                 _subs.push(cx.subscribe(&v, |_, _, e: &SourcesChanged, cx| {
                     let list = e.0.clone();
                     state(cx).update(cx, |s, cx| s.save_logs(list, cx));

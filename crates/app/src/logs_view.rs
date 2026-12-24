@@ -10,7 +10,9 @@ use crate::mood::{Mood, mood};
 use crate::state::{settings, state};
 use crate::suggest;
 use crate::ui::*;
-use api_er_core::logs::{Every, Filter, Level, LogEvent, LogLine, Pace, Term, Use, follow, newest_first};
+use api_er_core::logs::{
+    Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first,
+};
 use api_er_core::trace::{self, Found};
 use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -48,8 +50,16 @@ const EVERY: [(Every, &str, &str); 8] = [
     (Every::Hand, "By hand", "Only when I refresh"),
 ];
 
-/// The logs of a saved request, or of the Logs tab: where they are and what they are.
-type Lent = (String, Vec<LogSource>);
+/// Where the state of the Logs tab is kept, beside those of the requests.
+pub const LOGS_TAB: &str = "logs";
+
+/// The logs of a saved request, or of the Logs tab.
+struct Lent {
+    /// The request.
+    id: Id,
+    name: String,
+    logs: Vec<LogSource>,
+}
 
 /// The same files or groups, whatever they are called.
 fn has(all: &[LogSource], s: &LogSource) -> bool {
@@ -64,11 +74,11 @@ fn lenders(here: &[LogSource], cx: &App) -> Vec<Lent> {
     let requests = st.collections.iter().flat_map(|c| {
         c.requests(None).into_iter().filter(|r| !r.logs.is_empty()).map(|r| {
             let folder = c.path_to(&r.id).and_then(|p| p.last().map(|f| f.name.clone())).unwrap_or_default();
-            (format!("{folder} / {}", r.name), new(&r.logs))
+            Lent { id: r.id.clone(), name: format!("{folder} / {}", r.name), logs: new(&r.logs) }
         })
     });
-    let tab = [("Logs tab".to_owned(), new(&st.logs))];
-    tab.into_iter().chain(requests).filter(|l| !l.1.is_empty()).collect()
+    let tab = [Lent { id: LOGS_TAB.into(), name: "Logs tab".into(), logs: new(&st.logs) }];
+    tab.into_iter().chain(requests).filter(|l| !l.logs.is_empty()).collect()
 }
 
 /// What an empty filter field says.
@@ -114,6 +124,8 @@ pub struct LogsView {
     /// What is typed hides lines instead of picking them.
     hide: bool,
     filter: Filter,
+    /// Whose logs these are. How they are left is kept under this name.
+    whose: Option<Id>,
     /// Only beside a request.
     trail: Option<Trail>,
     split: bool,
@@ -178,6 +190,7 @@ impl LogsView {
             terms: vec![],
             hide: false,
             filter: Filter::default(),
+            whose: None,
             trail: None,
             split: false,
             held: vec![],
@@ -266,7 +279,37 @@ impl LogsView {
             .collect()
     }
 
+    /// Look as these logs were left the last time, and keep how they are left from now on.
+    pub fn recall(&mut self, whose: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let look = state(cx).read(cx).log_look(whose);
+        self.whose = Some(whose.into());
+        self.hidden = look.off;
+        self.hidden.retain(|h| self.sources.iter().any(|s| s.id == *h));
+        self.terms = look.chips.iter().filter_map(Chip::term).collect();
+        (self.filter.any, self.filter.min) = (look.any, look.min);
+        (self.split, self.hide) = (look.split, look.hide);
+        self.typed.update(cx, |t, cx| t.set_placeholder(hint(look.hide), window, cx));
+        self.refilter(cx);
+    }
+
+    fn remember(&self, cx: &mut Context<Self>) {
+        let Some(whose) = &self.whose else { return };
+        let look = Look {
+            off: self.hidden.clone(),
+            chips: self.terms.iter().map(Chip::from).collect(),
+            any: self.filter.any,
+            min: self.filter.min,
+            split: self.split,
+            hide: self.hide,
+        };
+        // New lines come this way too, and change nothing.
+        if state(cx).read(cx).log_look(whose) != look {
+            state(cx).update(cx, |s, cx| s.save_log_look(whose, look, cx));
+        }
+    }
+
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.remember(cx);
         self.filter.terms = self.terms.clone();
         self.filter.terms.extend(self.typing(cx));
         self.filter.must = self.followed().and_then(|f| Term::plain(&f.value, Use::Keep));
@@ -344,11 +387,24 @@ impl LogsView {
         self.changed(cx);
     }
 
-    /// Watch what another request watches, as logs of our own.
-    fn borrow_logs(&mut self, all: &[LogSource], cx: &mut Context<Self>) {
+    /// Watch what another request watches, as logs of our own. They look as they do there, but
+    /// chips that are here already stay.
+    fn borrow_logs(&mut self, from: &str, all: &[LogSource], cx: &mut Context<Self>) {
+        let look = state(cx).read(cx).log_look(from);
+        if self.terms.is_empty() {
+            self.terms = look.chips.iter().filter_map(Chip::term).collect();
+            self.filter.any = look.any;
+        }
+        if self.sources.is_empty() {
+            (self.split, self.filter.min) = (look.split, look.min);
+        }
         for s in all {
             if !has(&self.sources, s) {
+                let off = look.off.contains(&s.id);
                 let s = LogSource { id: new_id(), ..s.clone() };
+                if off {
+                    self.hidden.push(s.id.clone());
+                }
                 self.sources.push(s.clone());
                 self.start(s);
             }
@@ -360,12 +416,12 @@ impl LogsView {
     fn lending(&self, b: Button, all: Vec<Lent>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let me = cx.entity();
         b.dropdown_menu(move |m, _, _| {
-            all.iter().fold(m.max_h(px(360.)).scrollable(true), |m, (from, logs)| {
-                let names = logs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
-                let (me, logs) = (me.clone(), logs.clone());
+            all.iter().fold(m.max_h(px(360.)).scrollable(true), |m, l| {
+                let names = l.logs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+                let (me, from, logs) = (me.clone(), l.id.clone(), l.logs.clone());
                 m.item(
-                    PopupMenuItem::new(format!("{from}   {}", clip(&names)))
-                        .on_click(move |_, _, cx| me.update(cx, |v, cx| v.borrow_logs(&logs, cx))),
+                    PopupMenuItem::new(format!("{}   {}", l.name, clip(&names)))
+                        .on_click(move |_, _, cx| me.update(cx, |v, cx| v.borrow_logs(&from, &logs, cx))),
                 )
             })
         })
@@ -376,6 +432,7 @@ impl LogsView {
             t.abort();
         }
         self.sources.retain(|s| s.id != id);
+        self.hidden.retain(|h| h != id);
         self.lines.retain(|l| l.source != id);
         self.forget();
         self.changed(cx);
@@ -1487,11 +1544,11 @@ impl Render for SourceForm {
 #[cfg(test)]
 mod tests {
     use super::{LogsView, SourceForm, Use};
-    use api_er_core::logs::{Every, Level, LogLine};
+    use api_er_core::logs::{Chip, Every, Level, LogLine, Look, Term};
     use api_er_core::{Collection, Follow, Item, LogKind, LogSource, Request, Response};
     use gpui_kit::base::{Root, ScrollbarHandle as _};
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, point, px, size};
+    use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, point, px, size};
 
     #[gpui_kit::test]
     fn long_logs_scroll_both_ways(cx: &mut TestAppContext) {
@@ -1687,6 +1744,61 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn logs_look_as_they_were_left(cx: &mut TestAppContext) {
+        crate::window_tests::open("logs-look", cx);
+        let log = |name: &str| LogSource {
+            id: name.into(),
+            name: name.into(),
+            kind: LogKind::Local { path: format!("no such {name}"), pattern: String::new() },
+        };
+        // Opens the logs of a request, does something and closes them.
+        let visit =
+            |of: &'static str, cx: &mut TestAppContext, f: &dyn Fn(&mut LogsView, &mut Context<LogsView>)| {
+                let logs = vec![log("bar"), log("till")];
+                let w = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+                    let v = cx.new(|cx| LogsView::new(logs, window, cx));
+                    v.update(cx, |v, cx| {
+                        v.recall(of, window, cx);
+                        f(v, cx);
+                        v.refilter(cx);
+                    });
+                    Root::new(v, window, cx)
+                });
+                cx.update_window(w.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.remove_window();
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+        visit("one", cx, &|v, cx| {
+            assert!(v.terms.is_empty() && v.hidden.is_empty());
+            v.hidden = vec!["till".into()];
+            v.add_term("a /b/", Use::Hide, cx);
+            v.terms.extend(Term::parse("/c+/ d"));
+            v.terms[2].on = false;
+            (v.filter.any, v.filter.min, v.split, v.hide) = (true, Some(Level::Warn), true, true);
+        });
+        visit("two", cx, &|v, _| {
+            assert!(v.terms.is_empty() && v.hidden.is_empty() && !v.split, "each request has its own")
+        });
+        // Read back from the disk, as after a restart.
+        let kept: std::collections::HashMap<String, Look> =
+            cx.update(|cx| crate::state::state(cx).read(cx).store.load("log_looks"));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["one"].chips.iter().map(|c| c.pattern).collect::<Vec<_>>(), [false, true, false]);
+        visit("one", cx, &|v, _| {
+            assert_eq!(v.hidden, ["till"]);
+            let terms: Vec<_> = v.terms.iter().map(|t| (t.text.as_str(), t.how, t.on)).collect();
+            assert_eq!(
+                terms,
+                [("a /b/", Use::Hide, true), ("/c+/", Use::Keep, true), ("d", Use::Keep, false)]
+            );
+            assert_eq!((v.filter.any, v.filter.min, v.split, v.hide), (true, Some(Level::Warn), true, true));
+        });
+    }
+
+    #[gpui_kit::test]
     fn logs_come_from_another_request_too(cx: &mut TestAppContext) {
         crate::window_tests::open("logs-lend", cx);
         let log = |name: &str| LogSource {
@@ -1720,13 +1832,23 @@ mod tests {
         assert!(offered(cx));
         cx.update(|cx| {
             let all = super::lenders(&[log("bar")], cx);
-            assert_eq!((all.len(), all[0].0.as_str(), all[0].1.len()), (1, "Shop / Order", 1));
+            assert_eq!((all.len(), all[0].name.as_str(), all[0].logs.len()), (1, "Shop / Order", 1));
+            // As they were left there.
+            let look = Look {
+                off: vec!["till".into()],
+                chips: Term::parse("-health").iter().map(Chip::from).collect(),
+                ..Default::default()
+            };
+            let from = all[0].id.clone();
+            crate::state::state(cx).update(cx, |s, cx| s.save_log_look(&from, look, cx));
             view.update(cx, |v, cx| {
                 v.sources.push(log("bar"));
-                v.borrow_logs(&[log("bar"), log("till")], cx);
+                v.borrow_logs(&from, &[log("bar"), log("till")], cx);
                 let names: Vec<_> = v.sources.iter().map(|s| s.name.as_str()).collect();
                 assert_eq!(names, ["bar", "till"]);
                 assert_ne!(v.sources[1].id, "till", "a log of its own");
+                assert_eq!(v.hidden, [v.sources[1].id.clone()]);
+                assert_eq!(v.terms[0].how, Use::Hide);
             });
         });
         assert!(!offered(cx), "nothing new is left");

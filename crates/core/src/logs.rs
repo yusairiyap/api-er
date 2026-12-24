@@ -18,7 +18,8 @@ const BACKLOG: u64 = 32 * 1024;
 const MAX_READ: u64 = 4 << 20;
 const MAX_FILES: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Debug,
     Info,
@@ -126,7 +127,8 @@ pub fn level_of(text: &str) -> Level {
 }
 
 /// What a filter does with the lines it finds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Use {
     /// Show only those.
     Keep,
@@ -202,6 +204,45 @@ impl Term {
         }
         out
     }
+}
+
+/// A [`Term`] as it is saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chip {
+    pub text: String,
+    pub how: Use,
+    pub on: bool,
+    #[serde(default)]
+    pub pattern: bool,
+}
+
+impl From<&Term> for Chip {
+    fn from(t: &Term) -> Self {
+        let pattern = t.find.as_str() != regex::escape(&t.text);
+        Self { text: t.text.clone(), how: t.how, on: t.on, pattern }
+    }
+}
+
+impl Chip {
+    pub fn term(&self) -> Option<Term> {
+        let make = if self.pattern { Term::pattern } else { Term::plain };
+        make(&self.text, self.how).map(|t| Term { on: self.on, ..t })
+    }
+}
+
+/// How someone left the logs of a request: it is there again the next time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// The logs that are switched off.
+    pub off: Vec<Id>,
+    pub chips: Vec<Chip>,
+    pub any: bool,
+    pub min: Option<Level>,
+    /// A column for each log.
+    pub split: bool,
+    /// What is typed next hides lines.
+    pub hide: bool,
 }
 
 /// Which lines to show, and what to mark in them.

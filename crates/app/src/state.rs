@@ -4,6 +4,7 @@ use crate::ui::*;
 use api_er_core::complete::{Known, known};
 use api_er_core::cookies::{Cookie, Jar};
 use api_er_core::http::HttpDefaults;
+use api_er_core::logs::Look;
 use api_er_core::oauth::Tokens;
 use api_er_core::past::Past;
 use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
@@ -60,6 +61,8 @@ pub struct AppState {
     /// Variables as scripts left them, by name. They are not worth offering again.
     scripted: HashMap<String, String>,
     pub logs: Vec<LogSource>,
+    /// How the logs of each request were left, and those of the Logs tab.
+    log_looks: HashMap<Id, Look>,
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
     pub expanded: HashSet<Id>,
@@ -96,6 +99,7 @@ pub fn init(store: Store, cx: &mut App) {
         past: store.load("past"),
         scripted: HashMap::new(),
         logs: store.load("logs"),
+        log_looks: store.load("log_looks"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
         jar: Arc::new(Jar::new(store.load("cookies"))),
@@ -406,6 +410,23 @@ impl AppState {
     pub fn save_logs(&mut self, v: Vec<LogSource>, cx: &mut Context<Self>) {
         self.logs = v;
         let r = self.store.save("logs", &self.logs);
+        self.check(r, cx);
+    }
+
+    pub fn log_look(&self, of: &str) -> Look {
+        self.log_looks.get(of).cloned().unwrap_or_default()
+    }
+
+    pub fn save_log_look(&mut self, of: &str, look: Look, cx: &mut Context<Self>) {
+        if self.log_look(of) == look {
+            return;
+        }
+        if look == Look::default() {
+            self.log_looks.remove(of);
+        } else {
+            self.log_looks.insert(of.into(), look);
+        }
+        let r = self.store.save("log_looks", &self.log_looks);
         self.check(r, cx);
     }
 

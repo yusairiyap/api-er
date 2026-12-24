@@ -10,7 +10,8 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Logs follow the answer.** Send a request and its logs show the lines with its id. api-er picks the value, or you choose one, such as `referenceId`.
 - **Show or hide lines** with a switch before the filter field. Use both at once, and turn one into the other with a click.
 - **Refresh logs** by hand, and choose how often they are looked at.
-- **Use the logs of another request**, without filling them in again.
+- **Logs stay as you left them**: which ones are switched off, the filter chips, level and columns, for each request and after a restart.
+- **Use the logs of another request**, filter included, without filling them in again.
 - **Telnet messages in parts**: one with `ENQ`, `|` or the like between its parts gets a field for each. Paste a message and it falls apart by itself.
 - **Telnet answers in colour**, with control characters shown by name, such as `ENQ` and `ETX`.
 - **Drag the space** between log columns to make one wider.

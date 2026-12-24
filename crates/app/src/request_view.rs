@@ -949,7 +949,10 @@ impl RequestView {
             this.req.follow = e.0.clone();
             this.touched(cx);
         }));
-        v.update(cx, |v, cx| v.beside(self.req.follow.clone(), cx));
+        v.update(cx, |v, cx| {
+            v.recall(&self.req.id, window, cx);
+            v.beside(self.req.follow.clone(), cx);
+        });
         self.followed = None;
         self.logs = Some(v);
         self.tell_logs(cx);
