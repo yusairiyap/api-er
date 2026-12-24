@@ -395,12 +395,15 @@ fn params_out(p: &[Param]) -> Value {
         .collect()
 }
 
-/// A secret for an export: only when asked for, or when it is just the name of a variable.
-fn hushed(v: &str, secrets: bool) -> &str {
-    if secrets || !crate::vault::telling(v) { v } else { "" }
+/// Everything in a collection without its secrets. The variables are left to `vars_out`: someone
+/// marked which of those are secret.
+fn hushed(root: &Folder) -> Folder {
+    let mut v = serde_json::to_value(root).expect("folders are written to disk like this");
+    crate::vault::hush(&mut v);
+    serde_json::from_value(v).expect("folders are read from disk like this")
 }
 
-fn auth_out(a: &Auth, secrets: bool) -> Option<Value> {
+fn auth_out(a: &Auth) -> Option<Value> {
     let kv = |l: &[(&str, &str)]| -> Value {
         l.iter().map(|(k, v)| json!({"key": k, "value": v, "type": "string"})).collect()
     };
@@ -420,8 +423,8 @@ fn auth_out(a: &Auth, secrets: bool) -> Option<Value> {
                 Grant::Password => "password_credentials",
             }),
             ("authUrl", &o.auth_url), ("accessTokenUrl", &o.token_url),
-            ("clientId", &o.client_id), ("clientSecret", hushed(&o.client_secret, secrets)),
-            ("username", &o.username), ("password", hushed(&o.password, secrets)),
+            ("clientId", &o.client_id), ("clientSecret", &o.client_secret),
+            ("username", &o.username), ("password", &o.password),
             ("scope", &o.scope), ("audience", &o.audience), ("redirect_uri", &o.redirect),
             ("client_authentication", if o.in_body { "body" } else { "header" }),
             ("addTokenTo", "header")])}),
@@ -488,14 +491,14 @@ fn put(o: &mut Value, k: &str, v: Option<Value>) {
     }
 }
 
-fn request_out(r: &Request, secrets: bool) -> Value {
+fn request_out(r: &Request) -> Value {
     let mut q = json!({
         "method": r.method,
         "header": params_out(&r.headers),
         "url": url_out(&r.url, &r.params),
     });
     put(&mut q, "body", body_out(&r.body));
-    put(&mut q, "auth", auth_out(&r.auth, secrets));
+    put(&mut q, "auth", auth_out(&r.auth));
     put(&mut q, "description", (!r.docs.is_empty()).then(|| json!(r.docs)));
     let examples: Vec<Value> = r
         .examples
@@ -528,24 +531,19 @@ fn request_out(r: &Request, secrets: bool) -> Value {
     };
     if r.protocol == Protocol::Telnet || !r.logs.is_empty() || r.follow != Follow::Auto || r.options != plain
     {
-        let mut r = r.clone();
-        if let Auth::OAuth2(o) = &mut r.auth {
-            o.client_secret = hushed(&o.client_secret, secrets).to_owned();
-            o.password = hushed(&o.password, secrets).to_owned();
-        }
         o["_apier"] = serde_json::to_value(r).unwrap_or_default();
     }
     o
 }
 
-fn items_out(items: &[Item], secrets: bool) -> Value {
+fn items_out(items: &[Item]) -> Value {
     items
         .iter()
         .map(|i| match i {
-            Item::Request(r) => request_out(r, secrets),
+            Item::Request(r) => request_out(r),
             Item::Folder(f) => {
-                let mut o = json!({"name": f.name, "item": items_out(&f.items, secrets)});
-                put(&mut o, "auth", auth_out(&f.auth, secrets));
+                let mut o = json!({"name": f.name, "item": items_out(&f.items)});
+                put(&mut o, "auth", auth_out(&f.auth));
                 put(&mut o, "event", events_out(&f.scripts));
                 put(&mut o, "description", (!f.docs.is_empty()).then(|| json!(f.docs)));
                 o
@@ -565,13 +563,15 @@ fn vars_out(v: &[Var], secrets: bool) -> Value {
 }
 
 pub fn export_collection(c: &Collection, secrets: bool) -> String {
+    let quiet = (!secrets).then(|| hushed(&c.root));
+    let root = quiet.as_ref().unwrap_or(&c.root);
     let mut o = json!({
-        "info": {"_postman_id": c.root.id, "name": c.root.name, "schema": SCHEMA},
-        "item": items_out(&c.root.items, secrets),
+        "info": {"_postman_id": root.id, "name": root.name, "schema": SCHEMA},
+        "item": items_out(&root.items),
     });
-    put(&mut o["info"], "description", (!c.root.docs.is_empty()).then(|| json!(c.root.docs)));
-    put(&mut o, "auth", auth_out(&c.root.auth, secrets));
-    put(&mut o, "event", events_out(&c.root.scripts));
+    put(&mut o["info"], "description", (!root.docs.is_empty()).then(|| json!(root.docs)));
+    put(&mut o, "auth", auth_out(&root.auth));
+    put(&mut o, "event", events_out(&root.scripts));
     if !c.vars.is_empty() {
         o["variable"] = vars_out(&c.vars, secrets);
         for v in o["variable"].as_array_mut().into_iter().flatten() {
@@ -701,6 +701,49 @@ mod tests {
 
         let z = export_zip(&[c], &[e], &g, false).unwrap();
         assert_eq!(import("w.zip", &z).unwrap().environments[0].vars[1].value, "");
+    }
+
+    #[test]
+    fn secrets_leave_only_when_asked() {
+        let hush = || "hush".to_owned();
+        let auths = [
+            Auth::Basic { username: "ada".into(), password: hush() },
+            Auth::Bearer { token: hush() },
+            Auth::ApiKey { key: "X-Shop".into(), value: hush(), in_query: false },
+        ];
+        // Telnet requests are also written whole.
+        let both = |a: Auth| [(a.clone(), Protocol::Http), (a, Protocol::Telnet)];
+        for (auth, protocol) in auths.into_iter().flat_map(both) {
+            let r = Request {
+                auth: auth.clone(),
+                protocol,
+                url: format!("http://ada:{0}@a.test/?api_key={0}&page=2", hush()),
+                params: vec![Param::new("api_key", hush()), Param::new("page", "2")],
+                headers: vec![Param::new("Cookie", hush()), Param::new("Accept", "*/*")],
+                body: Body::Form { fields: vec![Param::new("user_token", hush())] },
+                ..Default::default()
+            };
+            let mut c = Collection::new("Shop");
+            let mut inner = c.root.clone();
+            inner.id = "inner".into();
+            inner.auth = auth.clone();
+            inner.items = vec![Item::Request(Box::new(r))];
+            c.root.auth = auth;
+            c.root.items = vec![Item::Folder(inner)];
+            c.vars =
+                vec![Var { secret: true, ..Var::new("pin", hush()) }, Var::new("token_url", "http://t.test")];
+            let out = export_collection(&c, false);
+            assert!(!out.contains("hush"), "{out}");
+            for kept in ["*/*", "page=2", "http://t.test", "http://ada@a.test"] {
+                assert!(out.contains(kept), "{kept}: {out}");
+            }
+            assert!(import("a", out.as_bytes()).is_ok());
+            assert!(export_collection(&c, true).matches("hush").count() >= 8);
+        }
+        // The name of a variable gives nothing away.
+        let mut c = Collection::new("Shop");
+        c.root.auth = Auth::Bearer { token: "{{pin}}".into() };
+        assert!(export_collection(&c, false).contains("{{pin}}"));
     }
 
     #[test]

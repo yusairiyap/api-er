@@ -89,6 +89,9 @@ impl Vault {
     }
 }
 
+/// Fields that hold an address.
+const ADDRESSES: [&str; 4] = ["url", "proxy", "auth_url", "token_url"];
+
 /// Every secret in a file: variables marked so, passwords and tokens of a sign-in, and what has a
 /// telling name in headers, fields and addresses.
 fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
@@ -102,7 +105,7 @@ fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
                     f(s);
                 }
             }
-            for name in ["url", "proxy", "auth_url", "token_url"] {
+            for name in ADDRESSES {
                 if let Some(Value::String(s)) = o.get_mut(name)
                     && (s.starts_with(MARK) || in_address(s))
                 {
@@ -113,6 +116,27 @@ fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
         }
         _ => {}
     }
+}
+
+/// Empty every secret in something to be shared, by the same rules. An address only loses the secret
+/// parts, and what is just the name of a variable stays.
+pub(crate) fn hush(v: &mut Value) {
+    fn addresses(v: &mut Value) {
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(addresses),
+            Value::Object(o) => {
+                for name in ADDRESSES {
+                    if let Some(Value::String(s)) = o.get_mut(name) {
+                        *s = without_secrets(s);
+                    }
+                }
+                o.values_mut().for_each(addresses);
+            }
+            _ => {}
+        }
+    }
+    addresses(v);
+    secrets(v, &mut |s| s.clear());
 }
 
 /// Which fields of this object are secrets.
@@ -157,6 +181,32 @@ fn in_address(s: &str) -> bool {
             .split(['&', '#'])
             .filter_map(|p| p.split_once('='))
             .any(|(name, value)| private(name) && telling(value))
+}
+
+/// The same address without what [`in_address`] finds.
+fn without_secrets(s: &str) -> String {
+    let (path, query) = s.split_at(s.find('?').unwrap_or(s.len()));
+    let from = path.find("://").map_or(0, |i| i + 3);
+    let to = path[from..].find('/').map_or(path.len(), |i| from + i);
+    let login = path[from..to].rsplit_once('@').and_then(|(who, host)| Some((who.split_once(':')?, host)));
+    let mut out = match login {
+        Some(((name, hidden), host)) if telling(hidden) => {
+            format!("{}{name}@{host}{}", &path[..from], &path[to..])
+        }
+        _ => path.to_owned(),
+    };
+    const ENDS: [char; 2] = ['&', '#'];
+    let query = query.strip_prefix('?').inspect(|_| out.push('?')).unwrap_or(query);
+    for part in query.split_inclusive(ENDS) {
+        let end = part.trim_end_matches(ENDS).len();
+        match part[..end].split_once('=') {
+            Some((name, value)) if private(name) && telling(value) => {
+                out.push_str(&format!("{name}={}", &part[end..]))
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -284,6 +334,20 @@ mod tests {
         assert!(!vault.open_with(&mut v, |s| Some(turned(s))), "nothing was left as it is");
         assert_eq!(v, before);
         assert!(vault.open_with(&mut v, |s| Some(turned(s))), "now there is");
+    }
+
+    #[test]
+    fn a_shared_address_only_loses_its_secrets() {
+        for (from, to) in [
+            ("http://ada:tea@a.test/x?page=2", "http://ada@a.test/x?page=2"),
+            ("{{host}}/x?api_key=77&page=2#a", "{{host}}/x?api_key=&page=2#a"),
+            ("http://a.test?page=2&token=a=b?c", "http://a.test?page=2&token="),
+            ("http://a.test/?token={{t}}", "http://a.test/?token={{t}}"),
+        ] {
+            let mut v = json!({ "url": from });
+            hush(&mut v);
+            assert_eq!(v["url"], to);
+        }
     }
 
     #[test]
