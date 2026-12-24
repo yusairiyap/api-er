@@ -21,7 +21,13 @@ use std::sync::LazyLock;
 
 /// Network and scripts run here; the UI thread only awaits results.
 pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime")
+    // One per core would be dozens on a large computer, and waiting for answers is not much work.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.clamp(2, 8))
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
 });
 
 pub fn icon(i: IconName) -> Icon {
@@ -90,7 +96,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                 .child(label)
                 .on_click(move |_, w, cx| on(v.clone(), w, cx));
             if !active {
-                return el.into_any_element();
+                return el.test_support().into_any_element();
             }
             let key = SharedString::from(format!("on-{id}-{i}"));
             animate(key, 200, el, cx, move |d, t| d.bg(k.surface.opacity(t)))

@@ -2,11 +2,16 @@
 
 use crate::ui::*;
 use api_er_core::complete::{Known, known};
+use api_er_core::cookies::{Cookie, Jar};
+use api_er_core::http::HttpDefaults;
+use api_er_core::oauth::Tokens;
 use api_er_core::past::Past;
 use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
+use api_er_core::update::{self, Updates};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct Handle(Entity<AppState>);
 impl Global for Handle {}
@@ -31,6 +36,7 @@ pub enum Go {
     /// Run this collection or folder. `None` shows the list to pick from.
     Runner(Option<Id>),
     Logs,
+    Cookies,
     Settings,
     Import,
     Export,
@@ -57,12 +63,21 @@ pub struct AppState {
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
     pub expanded: HashSet<Id>,
+    /// Cookies and tokens change while requests run, away from here. See `net_changed`.
+    pub jar: Arc<Jar>,
+    pub tokens: Arc<Tokens>,
+    /// Their turns as last drawn, and as last saved.
+    seen: (u64, u64),
+    kept: (u64, u64),
+    net_save: Option<Task<()>>,
+    pub updates: Updates,
 }
 
 impl EventEmitter<Go> for AppState {}
 
-/// Console entries keep whole bodies, so cap them.
+/// Console entries keep whole bodies, so cap their number and what they weigh together.
 const CONSOLE_LIMIT: usize = 500;
+const CONSOLE_BYTES: usize = 32 << 20;
 
 /// Past runs to keep, and answers of each.
 const RUNS: usize = 50;
@@ -83,6 +98,12 @@ pub fn init(store: Store, cx: &mut App) {
         logs: store.load("logs"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
+        jar: Arc::new(Jar::new(store.load("cookies"))),
+        tokens: Arc::new(Tokens::new(store.load("tokens"))),
+        seen: (0, 0),
+        kept: (0, 0),
+        net_save: None,
+        updates: store.load("update"),
         settings,
         store,
     });
@@ -123,7 +144,7 @@ impl AppState {
         }
         let r = self.store.save("settings", &s);
         self.check(r, cx);
-        if (s.verify_tls, &s.proxy) != (before.verify_tls, &before.proxy) {
+        if (s.verify_tls, &s.proxy, &s.certs) != (before.verify_tls, &before.proxy, &before.certs) {
             api_er_core::http::reset_clients();
         }
         let looks = |s: &Settings| {
@@ -134,6 +155,98 @@ impl AppState {
             cx.defer(move |cx| crate::theme::apply(&s, cx));
         }
         cx.notify();
+    }
+
+    // ---- cookies, tokens and updates ----
+
+    /// What every request is sent with.
+    pub fn http(&self) -> HttpDefaults {
+        HttpDefaults { jar: self.jar.clone(), tokens: self.tokens.clone(), ..self.settings.http() }
+    }
+
+    fn turns(&self) -> (u64, u64) {
+        (self.jar.turn(), self.tokens.turn())
+    }
+
+    /// Something was sent or signed in: draw and save what that left. Saving waits a moment,
+    /// because a run brings many answers.
+    pub fn net_changed(&mut self, cx: &mut Context<Self>) {
+        if self.turns() == self.seen {
+            return;
+        }
+        self.seen = self.turns();
+        cx.notify();
+        self.net_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| this.save_net(cx));
+        }));
+    }
+
+    /// Write cookies and tokens now, if they changed.
+    pub fn save_net(&mut self, cx: &mut Context<Self>) {
+        let now = self.turns();
+        if now.0 != self.kept.0 {
+            let r = self.store.save("cookies", &self.jar.lasting());
+            self.check(r, cx);
+        }
+        if now.1 != self.kept.1 {
+            let r = self.store.save("tokens", &self.tokens.lasting());
+            self.check(r, cx);
+        }
+        self.kept = now;
+    }
+
+    /// Put a cookie in the jar, in place of `was`.
+    pub fn put_cookie(&mut self, was: Option<&Cookie>, c: Cookie, cx: &mut Context<Self>) {
+        if let Some(w) = was {
+            self.jar.remove(w);
+        }
+        self.jar.put(c);
+        self.net_changed(cx);
+    }
+
+    pub fn remove_cookie(&mut self, c: &Cookie, cx: &mut Context<Self>) {
+        self.jar.remove(c);
+        self.net_changed(cx);
+    }
+
+    /// Of one site, or all.
+    pub fn clear_cookies(&mut self, site: Option<&str>, cx: &mut Context<Self>) {
+        self.jar.clear(site);
+        self.net_changed(cx);
+    }
+
+    fn save_updates(&mut self, cx: &mut Context<Self>) {
+        let r = self.store.save("update", &self.updates);
+        self.check(r, cx);
+        cx.notify();
+    }
+
+    /// Ask for the latest version if that is wanted and due. No answer is no trouble: tomorrow
+    /// is another day.
+    pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.updates || !self.updates.is_due() {
+            return;
+        }
+        self.updates.asked = Some(chrono::Local::now());
+        self.save_updates(cx);
+        let proxy = self.settings.proxy.clone();
+        let task = RT.spawn(async move { update::latest(&proxy).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(v)) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.updates.latest = v;
+                    this.save_updates(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The notice was closed: it comes back for the next version.
+    pub fn close_update(&mut self, cx: &mut Context<Self>) {
+        self.updates.closed = self.updates.latest.clone();
+        self.save_updates(cx);
     }
 
     // ---- collections ----
@@ -357,8 +470,17 @@ impl AppState {
             self.check(r, cx);
         }
         self.console.push(x);
-        let extra = self.console.len().saturating_sub(CONSOLE_LIMIT);
+        let weight = |x: &Exchange| x.response.as_ref().map_or(0, |r| r.body.len()) + x.sent.body.len();
+        let mut all = 0;
+        // The newest stay, and the last one whatever its size.
+        let keep = self.console.iter().rev().take(CONSOLE_LIMIT).take_while(|x| {
+            let first = all == 0;
+            all += weight(x).max(1);
+            first || all <= CONSOLE_BYTES
+        });
+        let extra = self.console.len() - keep.count();
         self.console.drain(..extra);
+        self.net_changed(cx);
         cx.notify();
     }
 
@@ -416,6 +538,7 @@ impl AppState {
         self.runs.insert(0, Rc::new(run));
         self.runs.truncate(RUNS.min(self.settings.history_limit));
         self.save_runs(cx);
+        self.net_changed(cx);
     }
 
     pub fn clear_history(&mut self, cx: &mut Context<Self>) {

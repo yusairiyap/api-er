@@ -7,10 +7,12 @@ mod log_lines;
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
 use crate::mood::{Mood, mood};
+use crate::state::{settings, state};
 use crate::suggest;
 use crate::ui::*;
-use api_er_core::logs::{Filter, Level, LogEvent, LogLine, Term, Use, follow, newest_first};
-use api_er_core::{Id, LogKind, LogSource, cloudwatch, new_id};
+use api_er_core::logs::{Every, Filter, Level, LogEvent, LogLine, Pace, Term, Use, follow, newest_first};
+use api_er_core::trace::{self, Found};
+use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, RopeExt as _};
 use gpui_kit::component::scroll::ScrollbarHandle as _;
@@ -21,6 +23,58 @@ const KEEP: usize = 50_000;
 
 /// The list of sources was edited and should be saved by the owner.
 pub struct SourcesChanged(pub Vec<LogSource>);
+
+/// Another part of the answer was chosen to follow.
+pub struct FollowChanged(pub Follow);
+
+/// The lines that belong to the last answer of a request.
+struct Trail {
+    how: Follow,
+    /// What the last answer has. `None` before the first one.
+    found: Option<Vec<Found>>,
+    /// Someone wants to see all lines, until the next answer.
+    rests: bool,
+}
+
+/// How often to refresh: on the button, and in its menu.
+const EVERY: [(Every, &str, &str); 8] = [
+    (Every::Usual, "Auto", "Auto, as fast as the log allows"),
+    (Every::Seconds(1), "1 s", "Every second"),
+    (Every::Seconds(5), "5 s", "Every 5 seconds"),
+    (Every::Seconds(10), "10 s", "Every 10 seconds"),
+    (Every::Seconds(30), "30 s", "Every 30 seconds"),
+    (Every::Seconds(60), "1 min", "Every minute"),
+    (Every::Seconds(300), "5 min", "Every 5 minutes"),
+    (Every::Hand, "By hand", "Only when I refresh"),
+];
+
+/// The logs of a saved request, or of the Logs tab: where they are and what they are.
+type Lent = (String, Vec<LogSource>);
+
+/// The same files or groups, whatever they are called.
+fn has(all: &[LogSource], s: &LogSource) -> bool {
+    all.iter().any(|x| x.kind == s.kind)
+}
+
+/// Whose logs could be watched here too. Those with nothing new are left out.
+fn lenders(here: &[LogSource], cx: &App) -> Vec<Lent> {
+    let st = state(cx).read(cx);
+    let new =
+        |all: &[LogSource]| -> Vec<LogSource> { all.iter().filter(|s| !has(here, s)).cloned().collect() };
+    let requests = st.collections.iter().flat_map(|c| {
+        c.requests(None).into_iter().filter(|r| !r.logs.is_empty()).map(|r| {
+            let folder = c.path_to(&r.id).and_then(|p| p.last().map(|f| f.name.clone())).unwrap_or_default();
+            (format!("{folder} / {}", r.name), new(&r.logs))
+        })
+    });
+    let tab = [("Logs tab".to_owned(), new(&st.logs))];
+    tab.into_iter().chain(requests).filter(|l| !l.1.is_empty()).collect()
+}
+
+/// What an empty filter field says.
+fn hint(hide: bool) -> &'static str {
+    if hide { "Hide lines with this, then Enter" } else { "Show only lines with this, then Enter" }
+}
 
 /// Room for a scrollbar beside the lines.
 const BAR: Pixels = px(12.);
@@ -57,7 +111,11 @@ pub struct LogsView {
     typed: Entity<InputState>,
     /// Entered before. Together with what is typed they make the filter.
     terms: Vec<Term>,
+    /// What is typed hides lines instead of picking them.
+    hide: bool,
     filter: Filter,
+    /// Only beside a request.
+    trail: Option<Trail>,
     split: bool,
     /// New lines wait here while paused.
     held: Vec<LogLine>,
@@ -70,21 +128,32 @@ pub struct LogsView {
     focus: FocusHandle,
     scroll: Vec<Grip>,
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
+    pace: tokio::sync::watch::Sender<Pace>,
     _pump: Task<()>,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
 }
 
 impl EventEmitter<SourcesChanged> for LogsView {}
+impl EventEmitter<FollowChanged> for LogsView {}
 
 impl LogsView {
     pub fn new(sources: Vec<LogSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let typed = input("", "Filter: word \"a phrase\" -not /regex/, Enter adds it", window, cx);
-        let _sub = cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
-            InputEvent::Change => this.refilter(cx),
-            InputEvent::PressEnter { .. } => this.enter(w, cx),
-            _ => {}
-        });
+        let typed = input("", hint(false), window, cx);
+        let _subs = [
+            cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
+                InputEvent::Change => this.refilter(cx),
+                InputEvent::PressEnter { .. } => this.enter(w, cx),
+                _ => {}
+            }),
+            cx.observe(&state(cx), |this, _, cx| {
+                let every = settings(cx).log_every;
+                if this.pace.borrow().every != every {
+                    this.pace.send_modify(|p| p.every = every);
+                    cx.notify();
+                }
+            }),
+        ];
         let _pump = cx.spawn(async move |this, cx| {
             while let Some(e) = rx.recv().await {
                 // Drain bursts so a busy log costs one redraw, not thousands.
@@ -107,7 +176,9 @@ impl LogsView {
             shown: vec![],
             typed,
             terms: vec![],
+            hide: false,
             filter: Filter::default(),
+            trail: None,
             split: false,
             held: vec![],
             paused: false,
@@ -117,8 +188,9 @@ impl LogsView {
             focus: cx.focus_handle(),
             scroll: vec![],
             tx,
+            pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, asked: 0 }),
             _pump,
-            _sub,
+            _subs,
         };
         for s in v.sources.clone() {
             v.start(s);
@@ -130,7 +202,7 @@ impl LogsView {
     fn start(&mut self, s: LogSource) {
         let tx = self.tx.clone();
         let id = s.id.clone();
-        let task = RT.spawn(follow(s, move |e| {
+        let task = RT.spawn(follow(s, self.pace.subscribe(), move |e| {
             let _ = tx.send(e);
         }));
         if let Some(old) = self.tasks.insert(id, task.abort_handle()) {
@@ -196,7 +268,8 @@ impl LogsView {
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
         self.filter.terms = self.terms.clone();
-        self.filter.terms.extend(Term::parse(&self.typed.read(cx).value()));
+        self.filter.terms.extend(self.typing(cx));
+        self.filter.must = self.followed().and_then(|f| Term::plain(&f.value, Use::Keep));
         let f = &self.filter;
         let columns: Vec<Option<Id>> = if self.split {
             self.sources.iter().filter(|s| !self.hidden.contains(&s.id)).map(|s| Some(s.id.clone())).collect()
@@ -271,6 +344,33 @@ impl LogsView {
         self.changed(cx);
     }
 
+    /// Watch what another request watches, as logs of our own.
+    fn borrow_logs(&mut self, all: &[LogSource], cx: &mut Context<Self>) {
+        for s in all {
+            if !has(&self.sources, s) {
+                let s = LogSource { id: new_id(), ..s.clone() };
+                self.sources.push(s.clone());
+                self.start(s);
+            }
+        }
+        self.changed(cx);
+    }
+
+    /// Adds a menu of the requests that have logs to a button.
+    fn lending(&self, b: Button, all: Vec<Lent>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let me = cx.entity();
+        b.dropdown_menu(move |m, _, _| {
+            all.iter().fold(m.max_h(px(360.)).scrollable(true), |m, (from, logs)| {
+                let names = logs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+                let (me, logs) = (me.clone(), logs.clone());
+                m.item(
+                    PopupMenuItem::new(format!("{from}   {}", clip(&names)))
+                        .on_click(move |_, _, cx| me.update(cx, |v, cx| v.borrow_logs(&logs, cx))),
+                )
+            })
+        })
+    }
+
     fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(t) = self.tasks.remove(id) {
             t.abort();
@@ -298,9 +398,179 @@ impl LogsView {
         k.hues.get(term).copied().unwrap_or(k.accent)
     }
 
+    fn typing(&self, cx: &App) -> Vec<Term> {
+        Term::parse_as(&self.typed.read(cx).value(), if self.hide { Use::Hide } else { Use::Keep })
+    }
+
+    fn set_hide(&mut self, hide: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide = hide;
+        self.typed.update(cx, |t, cx| t.set_placeholder(hint(hide), window, cx));
+        self.typed.focus_handle(cx).focus(window, cx);
+        self.refilter(cx);
+    }
+
+    // ---- following the answer ------------------------------------------------------
+
+    /// These logs are beside a request that follows `how`.
+    pub fn beside(&mut self, how: Follow, cx: &mut Context<Self>) {
+        self.trail = Some(Trail { how, found: None, rests: false });
+        self.refilter(cx);
+    }
+
+    /// The request was answered: show the lines about it.
+    pub fn answered(&mut self, r: Option<&Response>, cx: &mut Context<Self>) {
+        let Some(t) = &mut self.trail else { return };
+        t.found = Some(r.map(trace::keys).unwrap_or_default());
+        t.rests = false;
+        self.refilter(cx);
+    }
+
+    fn followed(&self) -> Option<&Found> {
+        let t = self.trail.as_ref().filter(|t| !t.rests)?;
+        trace::pick(&t.how, t.found.as_deref()?)
+    }
+
+    fn set_follow(&mut self, how: Follow, cx: &mut Context<Self>) {
+        let Some(t) = &mut self.trail else { return };
+        t.rests = false;
+        if t.how != how {
+            t.how = how.clone();
+            cx.emit(FollowChanged(how));
+        }
+        self.refilter(cx);
+    }
+
+    fn show_all(&mut self, cx: &mut Context<Self>) {
+        self.trail.iter_mut().for_each(|t| t.rests = true);
+        self.refilter(cx);
+    }
+
+    /// Look for new lines now, and choose how often that happens by itself.
+    fn refresher(&self, cx: &mut Context<Self>) -> Div {
+        let now = settings(cx).log_every;
+        h_flex()
+            .child(
+                tool("refresh", IconName::RefreshCw, "Refresh now")
+                    .on_click(cx.listener(|this, _, _, _| this.pace.send_modify(|p| p.asked += 1))),
+            )
+            .child(
+                Button::new("every")
+                    .ghost()
+                    .small()
+                    .label(EVERY.iter().find(|e| e.0 == now).map_or("Auto", |e| e.1))
+                    .tip("How often it refreshes by itself")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |m, _, _| {
+                        EVERY.iter().fold(m, |m, (every, _, name)| {
+                            let every = *every;
+                            m.item(PopupMenuItem::new(*name).checked(every == now).on_click(
+                                move |_, _, cx| crate::settings_view::edit(cx, |s| s.log_every = every),
+                            ))
+                        })
+                    }),
+            )
+    }
+
+    /// What is followed, with a menu to follow something else.
+    fn follow_chip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let t = self.trail.as_ref()?;
+        let k = skin(cx);
+        let now = self.followed().cloned();
+        let label = match (&now, &t.how, &t.found) {
+            (Some(f), ..) => format!("{} {}", short_name(&f.name), clip(&f.value)),
+            _ if t.rests => "Showing all lines".into(),
+            (_, Follow::Off, _) => "All answers".into(),
+            (_, Follow::Key(n), None) => format!("{} of the next answer", short_name(n)),
+            (_, Follow::Key(n), _) => format!("No {} in the answer", short_name(n)),
+            (_, Follow::Auto, None) => "The next answer".into(),
+            (_, Follow::Auto, _) => "Nothing to follow in the answer".into(),
+        };
+        let color = if now.is_some() { k.accent } else { k.muted };
+        let offers: Vec<Found> =
+            trace::offers(t.found.as_deref().unwrap_or_default()).into_iter().cloned().collect();
+        let (me, how) = (cx.entity(), t.how.clone());
+        let picked = now.as_ref().map(|f| f.name.clone()).filter(|_| matches!(how, Follow::Key(_)));
+        let menu = Button::new("follow")
+            .ghost()
+            .xsmall()
+            .icon(icon(IconName::Crosshair).text_color(color))
+            .label(label)
+            .tip("Shows only the lines with this value of the response")
+            .dropdown_caret(true)
+            .dropdown_menu(move |m, _, _| {
+                let set = |how: Follow| {
+                    let me = me.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        me.update(cx, |v, cx| v.set_follow(how.clone(), cx))
+                    }
+                };
+                let mut m = m.max_h(px(360.)).scrollable(true).item(
+                    PopupMenuItem::new("Choose for me")
+                        .checked(how == Follow::Auto)
+                        .on_click(set(Follow::Auto)),
+                );
+                if !offers.is_empty() {
+                    m = m.separator();
+                }
+                for f in &offers {
+                    m = m.item(
+                        PopupMenuItem::new(format!("{}   {}", f.name, clip(&f.value)))
+                            .checked(picked.as_ref() == Some(&f.name))
+                            .on_click(set(Follow::Key(f.name.clone()))),
+                    );
+                }
+                let (me, now) = (me.clone(), how.clone());
+                m.separator()
+                    .item(PopupMenuItem::new("Another name").icon(icon(IconName::Pencil)).on_click(
+                        move |_, w, cx| {
+                            let was = if let Follow::Key(k) = &now { k.as_str() } else { "" };
+                            let me = me.clone();
+                            ask_for(
+                                "Follow which value?",
+                                was,
+                                "referenceId",
+                                "Follow",
+                                w,
+                                cx,
+                                move |n, _, cx| me.update(cx, |v, cx| v.set_follow(Follow::Key(n), cx)),
+                            )
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("Do not follow")
+                            .checked(how == Follow::Off)
+                            .on_click(set(Follow::Off)),
+                    )
+            });
+        let chip = h_flex()
+            .id("following")
+            .rounded_full()
+            .border_1()
+            .border_color(color.opacity(0.5))
+            .bg(color.opacity(0.1))
+            .child(menu)
+            .when(now.is_some(), |d| {
+                d.child(
+                    tool("all-lines", IconName::X, "Show all lines until the next answer")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| this.show_all(cx))),
+                )
+            })
+            .test_support();
+        Some(self.group("Follow", k.muted, cx).child(chip))
+    }
+
+    /// A word in front of the chips it is about.
+    fn group(&self, name: &'static str, color: Hsla, _: &App) -> Div {
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(color).child(name))
+    }
+
     /// Keep what was typed, so the field is free for the next one.
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let new = Term::parse(&self.typed.read(cx).value());
+        let new = self.typing(cx);
         self.terms.extend(new);
         self.typed.update(cx, |t, cx| t.set_value("", window, cx));
         self.refilter(cx);
@@ -312,90 +582,110 @@ impl LogsView {
         self.refilter(cx);
     }
 
-    /// What was entered to look for. A click offers what to do with it.
-    fn terms(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.terms.is_empty() {
-            return None;
-        }
+    /// One thing entered to look for. A click offers what to do with it.
+    fn term(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let t = &self.terms[i];
         let k = skin(cx);
-        let chips = self.terms.iter().enumerate().map(|(i, t)| {
-            let sign = match t.how {
-                Use::Keep => IconName::ListFilter,
-                Use::Hide => IconName::EyeOff,
-                Use::Mark => IconName::Highlighter,
-            };
-            let color = if t.how == Use::Hide { k.muted } else { self.hue(i, cx) };
-            let (me, term) = (cx.entity(), t.clone());
-            let menu = Button::new(("term", i))
-                .ghost()
-                .xsmall()
-                .icon(icon(sign).text_color(color))
-                .label(t.text.clone())
-                .dropdown_menu(move |m, _, _| {
-                    let change = |label: &'static str, f: fn(&mut Term)| {
-                        let me = me.clone();
-                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            me.update(cx, |v, cx| {
-                                v.terms.get_mut(i).into_iter().for_each(f);
-                                v.refilter(cx);
-                            })
+        let color = if t.how == Use::Hide { k.bad } else { self.hue(i, cx) };
+        let set = |how: Use| {
+            cx.listener(move |v: &mut Self, _: &ClickEvent, _, cx| {
+                v.terms.get_mut(i).into_iter().for_each(|t| t.how = how);
+                v.refilter(cx);
+            })
+        };
+        let (sign, tip, other) = match t.how {
+            Use::Keep => (IconName::Eye, "Hide these lines instead", Use::Hide),
+            Use::Hide => (IconName::EyeOff, "Show only these lines instead", Use::Keep),
+            Use::Mark => (IconName::Highlighter, "Show only these lines instead", Use::Keep),
+        };
+        let (me, term) = (cx.entity(), t.clone());
+        let menu =
+            Button::new(("term", i)).ghost().xsmall().label(t.text.clone()).dropdown_menu(move |m, _, _| {
+                let change = |label: &'static str, f: fn(&mut Term)| {
+                    let me = me.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        me.update(cx, |v, cx| {
+                            v.terms.get_mut(i).into_iter().for_each(f);
+                            v.refilter(cx);
                         })
-                    };
-                    let (me, term) = (me.clone(), term.clone());
-                    m.item(change("Only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep))
-                        .item(
-                            change("Hide lines with it", |t| t.how = Use::Hide)
-                                .checked(term.how == Use::Hide),
-                        )
-                        .item(
-                            change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark),
-                        )
-                        .separator()
-                        .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
-                        .item(PopupMenuItem::new("Edit").on_click(move |_, w, cx| {
-                            me.update(cx, |v, cx| {
-                                if i < v.terms.len() {
-                                    let t = v.terms.remove(i).typed();
-                                    v.typed.update(cx, |f, cx| f.set_value(t, w, cx));
-                                    v.typed.focus_handle(cx).focus(w, cx);
-                                    v.refilter(cx);
-                                }
-                            })
-                        }))
-                });
-            h_flex()
-                .rounded_full()
-                .border_1()
-                .border_color(color.opacity(0.5))
-                .bg(color.opacity(0.1))
-                .when(!t.on, |d| d.opacity(0.45))
-                .child(menu)
-                .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.terms.remove(i);
-                        this.refilter(cx);
-                    },
-                )))
-        });
-        let chips: Vec<_> = chips.collect();
-        let keeps = self.terms.iter().filter(|t| t.on && t.how == Use::Keep).count();
-        let me = cx.entity();
-        Some(h_flex().gap_1p5().flex_wrap().children(chips).when(keeps > 1, |d| {
-            d.child(segmented(
-                "any",
-                [(false, "All of them".into()), (true, "Any of them".into())],
-                self.filter.any,
-                cx,
-                move |v, _, cx| {
-                    me.update(cx, |this, cx| {
-                        this.filter.any = v;
-                        this.refilter(cx);
                     })
+                };
+                let me = me.clone();
+                m.item(
+                    change("Show only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep),
+                )
+                .item(change("Hide lines with it", |t| t.how = Use::Hide).checked(term.how == Use::Hide))
+                .item(change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark))
+                .separator()
+                .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
+                .item(PopupMenuItem::new("Edit").on_click(move |_, w, cx| {
+                    me.update(cx, |v, cx| {
+                        if i < v.terms.len() {
+                            let mut t = v.terms.remove(i);
+                            let hide = t.how == Use::Hide;
+                            // The switch in front of the field says it.
+                            t.how = Use::Keep;
+                            v.typed.update(cx, |f, cx| f.set_value(t.typed(), w, cx));
+                            v.set_hide(hide, w, cx);
+                        }
+                    })
+                }))
+            });
+        h_flex()
+            .rounded_full()
+            .border_1()
+            .border_color(color.opacity(0.5))
+            .bg(color.opacity(0.1))
+            .when(!t.on, |d| d.opacity(0.45))
+            .child(
+                Button::new(("flip", i))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(sign).text_color(color))
+                    .accessibility_label(tip)
+                    .tip(tip)
+                    .on_click(set(other)),
+            )
+            .child(menu)
+            .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.terms.remove(i);
+                    this.refilter(cx);
                 },
-            ))
-        }))
+            )))
     }
 
+    /// What was entered, by what it does.
+    fn terms(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let k = skin(cx);
+        let uses =
+            [(Use::Keep, "Only with", k.muted), (Use::Hide, "Hidden", k.bad), (Use::Mark, "Marked", k.muted)];
+        let mut out = vec![];
+        for (how, name, color) in uses {
+            let all: Vec<usize> = (0..self.terms.len()).filter(|i| self.terms[*i].how == how).collect();
+            if all.is_empty() {
+                continue;
+            }
+            let several = how == Use::Keep && all.iter().filter(|i| self.terms[**i].on).count() > 1;
+            let chips: Vec<Div> = all.into_iter().map(|i| self.term(i, cx)).collect();
+            let me = cx.entity();
+            out.push(self.group(name, color, cx).children(chips).when(several, |d| {
+                d.child(segmented(
+                    "any",
+                    [(false, "All of them".into()), (true, "Any of them".into())],
+                    self.filter.any,
+                    cx,
+                    move |v, _, cx| {
+                        me.update(cx, |this, cx| {
+                            this.filter.any = v;
+                            this.refilter(cx);
+                        })
+                    },
+                ))
+            }));
+        }
+        out
+    }
     fn chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let k = skin(cx);
         self.sources
@@ -469,14 +759,21 @@ impl Render for LogsView {
                 .label("Add log")
                 .on_click(move |_, w, cx| open_editor(me.clone(), None, w, cx))
         };
+        let lent = lenders(&self.sources, cx);
         if self.sources.is_empty() {
             return empty(IconName::ScrollText, "Watch a log file, a folder or CloudWatch", cx)
                 .child(add("first").primary())
+                .when(!lent.is_empty(), |d| {
+                    let b = Button::new("lend")
+                        .icon(icon(IconName::ScrollText))
+                        .label("Use those of another request");
+                    d.child(self.lending(b.dropdown_caret(true), lent, cx))
+                })
                 .into_any_element();
         }
         let count: usize = self.shown.iter().map(|c| c.rows.len()).sum();
         let level = |l: Option<Level>, name: &'static str| (l, SharedString::from(name));
-        let this = me.clone();
+        let (this, typer) = (me.clone(), me.clone());
         let locked = self.sources.iter().find(|s| self.status.get(&s.id).is_some_and(|s| s.mfa)).cloned();
         v_flex()
             .size_full()
@@ -496,19 +793,46 @@ impl Render for LogsView {
                                 .on_click(move |_, w, cx| ask_code(s.clone(), w, cx)),
                         )
                     })
-                    .child(add("more").ghost().small()),
+                    .child(add("more").ghost().small())
+                    .when(!lent.is_empty(), |d| {
+                        let b = Button::new("lend").ghost().small().label("From a request");
+                        d.child(self.lending(b.dropdown_caret(true), lent, cx))
+                    }),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        div().flex_1().min_w(rems(12.)).child(
-                            entry(&self.typed)
-                                .small()
-                                .cleanable(true)
-                                .prefix(icon(IconName::ListFilter).xsmall().text_color(k.muted)),
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .min_w(rems(18.))
+                            .gap_2()
+                            .child(segmented(
+                                "show-hide",
+                                [(false, "Show".into()), (true, "Hide".into())],
+                                self.hide,
+                                cx,
+                                move |v, w, cx| typer.update(cx, |this, cx| this.set_hide(v, w, cx)),
+                            ))
+                            .child(
+                                div()
+                                    .id("filter")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .tip("Words, \"a phrase\" or /a pattern/")
+                                    .child(
+                                        entry(&self.typed).small().cleanable(true).prefix(
+                                            icon(if self.hide {
+                                                IconName::EyeOff
+                                            } else {
+                                                IconName::ListFilter
+                                            })
+                                            .xsmall()
+                                            .text_color(if self.hide { k.bad } else { k.muted }),
+                                        ),
+                                    ),
+                            ),
                     )
                     .child(segmented(
                         "level",
@@ -545,6 +869,7 @@ impl Render for LogsView {
                                 this.refilter(cx);
                             })),
                     )
+                    .child(self.refresher(cx))
                     .child(
                         tool(
                             "pause",
@@ -579,11 +904,22 @@ impl Render for LogsView {
                         },
                     ))),
             )
-            .children(self.terms(cx))
-            .when(count < self.lines.len() && !self.filter.terms.is_empty(), |d| {
-                let n = format!("{count} of {} lines", self.lines.len());
-                d.child(div().text_xs().text_color(k.muted).child(n))
-            })
+            .child(
+                h_flex()
+                    .gap_x_4()
+                    .gap_y_1p5()
+                    .flex_wrap()
+                    .children(self.follow_chip(cx))
+                    .children(self.terms(cx))
+                    .when(
+                        count < self.lines.len()
+                            && (!self.filter.terms.is_empty() || self.filter.must.is_some()),
+                        |d| {
+                            let n = format!("{count} of {} lines", self.lines.len());
+                            d.child(div().text_xs().text_color(k.muted).child(n))
+                        },
+                    ),
+            )
             .child(if count == 0 {
                 let held = if self.paused && !self.held.is_empty() {
                     format!("Paused, {} new lines waiting", self.held.len())
@@ -593,6 +929,8 @@ impl Render for LogsView {
                         let answered = self.sources.iter().all(|s| self.status.contains_key(&s.id));
                         if answered { "Waiting for new lines" } else { "Opening the logs" }.into()
                     })
+                } else if let Some(f) = self.followed() {
+                    format!("No line with {} {} yet", short_name(&f.name), clip(&f.value))
                 } else {
                     "Nothing matches the filter".into()
                 };
@@ -617,7 +955,14 @@ impl Render for LogsView {
                                 .text_color(k.muted)
                                 .child(held),
                         ),
-                    None => empty(IconName::ScrollText, held, cx),
+                    None => empty(IconName::ScrollText, held, cx).when(self.filter.must.is_some(), |d| {
+                        d.child(
+                            Button::new("all")
+                                .small()
+                                .label("Show all lines")
+                                .on_click(cx.listener(|this, _, _, cx| this.show_all(cx))),
+                        )
+                    }),
                 };
                 div().id("no-lines").flex_1().min_h_0().child(picture).test_support().into_any_element()
             } else {
@@ -625,6 +970,17 @@ impl Render for LogsView {
             })
             .into_any_element()
     }
+}
+
+/// The end of `data.referenceId`.
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// A value that fits a chip.
+fn clip(value: &str) -> String {
+    let short: String = value.chars().take(40).collect();
+    if short.len() < value.len() { format!("{short}…") } else { short }
 }
 
 /// Ask for the code from the person's authenticator app. The logs carry on by themselves.
@@ -1119,7 +1475,7 @@ impl Render for SourceForm {
                         div()
                             .text_xs()
                             .text_color(k.muted)
-                            .child("Runs every 30 seconds while open. AWS charges per GB scanned.")
+                            .child("Runs at most every 30 seconds while open. AWS charges per GB scanned.")
                             .into_any_element(),
                     ))
                 })
@@ -1131,8 +1487,8 @@ impl Render for SourceForm {
 #[cfg(test)]
 mod tests {
     use super::{LogsView, SourceForm, Use};
-    use api_er_core::logs::{Level, LogLine};
-    use api_er_core::{LogKind, LogSource};
+    use api_er_core::logs::{Every, Level, LogLine};
+    use api_er_core::{Collection, Follow, Item, LogKind, LogSource, Request, Response};
     use gpui_kit::base::{Root, ScrollbarHandle as _};
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, point, px, size};
@@ -1328,6 +1684,167 @@ mod tests {
             assert_eq!(view.read(cx).scroll[0].offset().y, rest);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn logs_come_from_another_request_too(cx: &mut TestAppContext) {
+        crate::window_tests::open("logs-lend", cx);
+        let log = |name: &str| LogSource {
+            id: name.into(),
+            name: name.into(),
+            kind: LogKind::Local { path: format!("no such {name}"), pattern: String::new() },
+        };
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let v = cx.new(|cx| LogsView::new(vec![], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let offered = |cx: &mut TestAppContext| {
+            cx.update_window(w.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("lend").is_some()
+            })
+            .unwrap()
+        };
+        assert!(!offered(cx), "nobody has logs");
+        cx.update(|cx| {
+            let mut c = Collection::new("Shop");
+            let r =
+                Request { name: "Order".into(), logs: vec![log("bar"), log("till")], ..Default::default() };
+            c.root.items.push(Item::Request(Box::new(r)));
+            crate::state::state(cx).update(cx, |s, cx| s.add_collection(c, cx));
+            view.update(cx, |_, cx| cx.notify());
+        });
+        assert!(offered(cx));
+        cx.update(|cx| {
+            let all = super::lenders(&[log("bar")], cx);
+            assert_eq!((all.len(), all[0].0.as_str(), all[0].1.len()), (1, "Shop / Order", 1));
+            view.update(cx, |v, cx| {
+                v.sources.push(log("bar"));
+                v.borrow_logs(&[log("bar"), log("till")], cx);
+                let names: Vec<_> = v.sources.iter().map(|s| s.name.as_str()).collect();
+                assert_eq!(names, ["bar", "till"]);
+                assert_ne!(v.sources[1].id, "till", "a log of its own");
+            });
+        });
+        assert!(!offered(cx), "nothing new is left");
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_lines_of_the_last_answer(cx: &mut TestAppContext) {
+        crate::window_tests::open("logs-follow", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(1000.), px(500.)), |window, cx| {
+            let source = |id: &str| LogSource {
+                id: id.into(),
+                name: id.into(),
+                kind: LogKind::Local { path: "no such file".into(), pattern: String::new() },
+            };
+            let v = cx.new(|cx| LogsView::new(vec![source("orders"), source("till")], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            let line = |source: &str, text: &str| LogLine {
+                source: source.into(),
+                origin: "a.log".into(),
+                at: chrono::Local::now(),
+                level: Level::Info,
+                text: text.into(),
+            };
+            let shown = |cx: &gpui_kit::App| {
+                let v = view.read(cx);
+                let texts = v.shown[0].rows.iter().map(|i| v.lines[*i].text.clone());
+                let mut texts: Vec<_> = texts.collect();
+                texts.sort();
+                texts.join("|")
+            };
+            view.update(cx, |v, cx| {
+                v.beside(Follow::Auto, cx);
+                let lines = [
+                    line("orders", "order CUP-000042 made"),
+                    line("till", "paid CUP-000042"),
+                    line("till", "GET /health table 7"),
+                ];
+                v.push(lines.into(), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(shown(cx).matches('|').count(), 2, "nothing was sent yet");
+            let answer = Response {
+                body: br#"{"referenceId":"CUP-000042","table":7}"#.to_vec(),
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| v.answered(Some(&answer), cx));
+            window.render_frame(cx);
+            assert_eq!(shown(cx), "order CUP-000042 made|paid CUP-000042");
+            assert!(window.try_find_by_label("referenceId CUP-000042").is_some());
+            // Another value of the same answer, then none.
+            view.update(cx, |v, cx| v.set_follow(Follow::Key("table".into()), cx));
+            assert_eq!(shown(cx), "GET /health table 7");
+            window.render_frame(cx);
+            window.click("all-lines", cx);
+            assert_eq!(shown(cx).matches('|').count(), 2);
+            view.update(cx, |v, cx| v.answered(Some(&answer), cx));
+            assert_eq!(shown(cx), "GET /health table 7", "the next answer is followed again");
+            view.update(cx, |v, cx| v.set_follow(Follow::Off, cx));
+            assert_eq!(shown(cx).matches('|').count(), 2);
+
+            // Hiding, by the switch in front of the field.
+            window.render_frame(cx);
+            window.click(("show-hide", 1usize), cx);
+            view.update(cx, |v, cx| {
+                v.typed.update(cx, |t, cx| t.set_value("health", window, cx));
+                v.enter(window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(shown(cx), "order CUP-000042 made|paid CUP-000042");
+            assert!(window.try_find_by_label("Hide these lines instead").is_none());
+            window.click(("flip", 0usize), cx);
+            assert_eq!(shown(cx), "GET /health table 7");
+            // Some words shown and others hidden, both at once.
+            view.update(cx, |v, cx| {
+                v.terms.clear();
+                v.add_term("CUP-000042", Use::Keep, cx);
+                v.add_term("health", Use::Keep, cx);
+                v.filter.any = true;
+                v.add_term("paid", Use::Hide, cx);
+            });
+            assert_eq!(shown(cx), "GET /health table 7|order CUP-000042 made");
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Any of them").is_some()
+                    || window.try_find(("any", 0usize)).is_some()
+            );
+            view.update(cx, |v, cx| {
+                v.terms.clear();
+                v.split = true;
+                v.refilter(cx);
+            });
+
+            // The space between two columns moves, and stays where it was put.
+            (0..3).for_each(|_| window.render_frame(cx));
+            let wide = |w: &gpui_kit::Window, i: usize| w.find(("lines", i)).bounds();
+            let (a, b) = (wide(window, 0), wide(window, 1));
+            let gap = point((a.right() + super::BAR + b.left()) / 2. - px(4.), a.center().y);
+            window.drag(gap, gap + point(px(150.), px(0.)), cx);
+            (0..3).for_each(|_| window.render_frame(cx));
+            let moved = f32::from(wide(window, 0).size.width - a.size.width);
+            assert!((moved - 150.).abs() < 10., "moved {moved}");
+            let kept = crate::state::settings(cx).panes.splits["logs-2"].clone();
+            assert!(kept[0] > 0.6, "{kept:?}");
+
+            // Asked by hand, and by the clock.
+            let asked = view.read(cx).pace.borrow().asked;
+            window.click("refresh", cx);
+            assert_eq!(view.read(cx).pace.borrow().asked, asked + 1);
+            crate::settings_view::edit(cx, |s| s.log_every = Every::Hand);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(view.read(cx).pace.borrow().every, Every::Hand));
     }
 
     trait Rows {

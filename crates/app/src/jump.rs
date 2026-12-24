@@ -101,6 +101,7 @@ impl Jump {
         if tools.logs {
             cmd("Open logs", IconName::ScrollText, To::Go(Go::Logs));
         }
+        cmd("Cookies", IconName::Cookie, To::Go(Go::Cookies));
         cmd("Globals", IconName::Globe, To::Go(Go::Globals));
         cmd("Import", IconName::Download, To::Go(Go::Import));
         cmd("Export", IconName::Upload, To::Go(Go::Export));

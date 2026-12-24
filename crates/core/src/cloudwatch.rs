@@ -3,7 +3,7 @@
 //! assume-role and other profile types. An account that insists on MFA is unlocked
 //! with a code: STS trades it and the access key for a session, kept in memory only.
 
-use crate::logs::{LogEvent, LogLine, level_of};
+use crate::logs::{Every, LogEvent, LogLine, Pace, level_of, rest};
 use crate::{LogKind, LogSource};
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeZone as _, Utc};
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 const LIVE_POLL: Duration = Duration::from_secs(3);
 /// Insights scans are billed per GB, so repeat them gently.
@@ -459,7 +459,11 @@ fn row(source: &str, r: &Value) -> (String, LogLine) {
     (key, LogLine { source: source.into(), origin: stream, at, level: level_of(&text), text })
 }
 
-pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'static) {
+pub async fn follow(
+    source: LogSource,
+    mut pace: watch::Receiver<Pace>,
+    on: impl Fn(LogEvent) + Send + Sync + 'static,
+) {
     let LogKind::CloudWatch { profile, region, groups, query, minutes } = &source.kind else {
         return;
     };
@@ -501,10 +505,19 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                             if !fresh.is_empty() {
                                 on(LogEvent::Lines(fresh));
                             }
-                            status(true, if live { "Live".into() } else { "Repeats every 30 s".into() });
+                            let every = match pace.borrow().every {
+                                Every::Usual if live => "Live".to_owned(),
+                                Every::Usual => "Repeats every 30 s".into(),
+                                Every::Seconds(s) if live => format!("Looks every {s} s"),
+                                Every::Seconds(s) => format!("Repeats every {} s", s.max(30)),
+                                Every::Hand => "Waits for you to refresh".into(),
+                            };
+                            status(true, every);
                         }
                     }
-                    tokio::time::sleep(if live { LIVE_POLL } else { QUERY_POLL }).await;
+                    let usual = if live { LIVE_POLL } else { QUERY_POLL };
+                    let least = if live { Duration::from_secs(1) } else { QUERY_POLL };
+                    rest(&mut pace, usual, least).await;
                 }
             }
         };
@@ -513,6 +526,7 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(20)) => {}
             _ = UNLOCKED.notified() => {}
+            Ok(()) = pace.changed() => {}
         }
     }
 }

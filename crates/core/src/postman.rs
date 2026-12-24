@@ -180,7 +180,26 @@ fn auth_in(v: &Value) -> Auth {
         "noauth" => Auth::None,
         "basic" => Auth::Basic { username: get_or("username"), password: get_or("password") },
         "bearer" => Auth::Bearer { token: get_or("token") },
-        "oauth2" => Auth::Bearer { token: get_or("accessToken") },
+        // With only a token in it, that is all there is to send.
+        "oauth2" if get_or("accessTokenUrl").is_empty() => Auth::Bearer { token: get_or("accessToken") },
+        "oauth2" => Auth::OAuth2(Box::new(OAuth2 {
+            grant: match get_or("grant_type").as_str() {
+                "client_credentials" => Grant::Client,
+                "password_credentials" => Grant::Password,
+                _ => Grant::Browser,
+            },
+            auth_url: get_or("authUrl"),
+            token_url: get_or("accessTokenUrl"),
+            client_id: get_or("clientId"),
+            client_secret: get_or("clientSecret"),
+            username: get_or("username"),
+            password: get_or("password"),
+            scope: get_or("scope"),
+            audience: get_or("audience"),
+            // Postman's own page cannot call back here.
+            redirect: get("redirect_uri").filter(|r| !r.contains("postman")).unwrap_or_default(),
+            in_body: get("client_authentication").as_deref() == Some("body"),
+        })),
         "apikey" => Auth::ApiKey {
             key: get_or("key"),
             value: get_or("value"),
@@ -376,7 +395,12 @@ fn params_out(p: &[Param]) -> Value {
         .collect()
 }
 
-fn auth_out(a: &Auth) -> Option<Value> {
+/// A secret for an export: only when asked for, or when it is just the name of a variable.
+fn hushed(v: &str, secrets: bool) -> &str {
+    if secrets || !crate::vault::telling(v) { v } else { "" }
+}
+
+fn auth_out(a: &Auth, secrets: bool) -> Option<Value> {
     let kv = |l: &[(&str, &str)]| -> Value {
         l.iter().map(|(k, v)| json!({"key": k, "value": v, "type": "string"})).collect()
     };
@@ -389,6 +413,18 @@ fn auth_out(a: &Auth) -> Option<Value> {
         Auth::Bearer { token } => json!({"type": "bearer", "bearer": kv(&[("token", token)])}),
         Auth::ApiKey { key, value, in_query } => json!({"type": "apikey", "apikey": kv(&[
             ("key", key), ("value", value), ("in", if *in_query { "query" } else { "header" })])}),
+        Auth::OAuth2(o) => json!({"type": "oauth2", "oauth2": kv(&[
+            ("grant_type", match o.grant {
+                Grant::Browser => "authorization_code_with_pkce",
+                Grant::Client => "client_credentials",
+                Grant::Password => "password_credentials",
+            }),
+            ("authUrl", &o.auth_url), ("accessTokenUrl", &o.token_url),
+            ("clientId", &o.client_id), ("clientSecret", hushed(&o.client_secret, secrets)),
+            ("username", &o.username), ("password", hushed(&o.password, secrets)),
+            ("scope", &o.scope), ("audience", &o.audience), ("redirect_uri", &o.redirect),
+            ("client_authentication", if o.in_body { "body" } else { "header" }),
+            ("addTokenTo", "header")])}),
     })
 }
 
@@ -452,14 +488,14 @@ fn put(o: &mut Value, k: &str, v: Option<Value>) {
     }
 }
 
-fn request_out(r: &Request) -> Value {
+fn request_out(r: &Request, secrets: bool) -> Value {
     let mut q = json!({
         "method": r.method,
         "header": params_out(&r.headers),
         "url": url_out(&r.url, &r.params),
     });
     put(&mut q, "body", body_out(&r.body));
-    put(&mut q, "auth", auth_out(&r.auth));
+    put(&mut q, "auth", auth_out(&r.auth, secrets));
     put(&mut q, "description", (!r.docs.is_empty()).then(|| json!(r.docs)));
     let examples: Vec<Value> = r
         .examples
@@ -490,20 +526,26 @@ fn request_out(r: &Request) -> Value {
         follow_redirects: r.options.follow_redirects,
         ..Default::default()
     };
-    if r.protocol == Protocol::Telnet || !r.logs.is_empty() || r.options != plain {
+    if r.protocol == Protocol::Telnet || !r.logs.is_empty() || r.follow != Follow::Auto || r.options != plain
+    {
+        let mut r = r.clone();
+        if let Auth::OAuth2(o) = &mut r.auth {
+            o.client_secret = hushed(&o.client_secret, secrets).to_owned();
+            o.password = hushed(&o.password, secrets).to_owned();
+        }
         o["_apier"] = serde_json::to_value(r).unwrap_or_default();
     }
     o
 }
 
-fn items_out(items: &[Item]) -> Value {
+fn items_out(items: &[Item], secrets: bool) -> Value {
     items
         .iter()
         .map(|i| match i {
-            Item::Request(r) => request_out(r),
+            Item::Request(r) => request_out(r, secrets),
             Item::Folder(f) => {
-                let mut o = json!({"name": f.name, "item": items_out(&f.items)});
-                put(&mut o, "auth", auth_out(&f.auth));
+                let mut o = json!({"name": f.name, "item": items_out(&f.items, secrets)});
+                put(&mut o, "auth", auth_out(&f.auth, secrets));
                 put(&mut o, "event", events_out(&f.scripts));
                 put(&mut o, "description", (!f.docs.is_empty()).then(|| json!(f.docs)));
                 o
@@ -525,10 +567,10 @@ fn vars_out(v: &[Var], secrets: bool) -> Value {
 pub fn export_collection(c: &Collection, secrets: bool) -> String {
     let mut o = json!({
         "info": {"_postman_id": c.root.id, "name": c.root.name, "schema": SCHEMA},
-        "item": items_out(&c.root.items),
+        "item": items_out(&c.root.items, secrets),
     });
     put(&mut o["info"], "description", (!c.root.docs.is_empty()).then(|| json!(c.root.docs)));
-    put(&mut o, "auth", auth_out(&c.root.auth));
+    put(&mut o, "auth", auth_out(&c.root.auth, secrets));
     put(&mut o, "event", events_out(&c.root.scripts));
     if !c.vars.is_empty() {
         o["variable"] = vars_out(&c.vars, secrets);
@@ -659,6 +701,43 @@ mod tests {
 
         let z = export_zip(&[c], &[e], &g, false).unwrap();
         assert_eq!(import("w.zip", &z).unwrap().environments[0].vars[1].value, "");
+    }
+
+    #[test]
+    fn oauth_2_goes_both_ways_and_its_secrets_only_when_asked() {
+        let o = OAuth2 {
+            grant: Grant::Client,
+            token_url: "{{host}}/token".into(),
+            client_id: "shop".into(),
+            client_secret: "hush".into(),
+            password: "{{pass}}".into(),
+            scope: "orders".into(),
+            in_body: true,
+            ..Default::default()
+        };
+        let auth = Auth::OAuth2(Box::new(o.clone()));
+        let mut c = Collection::new("A");
+        c.root.auth = auth.clone();
+        let mut plain = Request { auth: auth.clone(), ..Default::default() };
+        // One that travels whole under `_apier` too.
+        let http_version = HttpVersion::Http1;
+        let whole =
+            Request { options: RequestOptions { http_version, ..Default::default() }, ..plain.clone() };
+        plain.name = "Plain".into();
+        c.root.items = [plain, whole].map(|r| Item::Request(Box::new(r))).into();
+        let back = |secrets| {
+            let text = export_collection(&c, secrets);
+            (import("a", text.as_bytes()).unwrap().collections.remove(0), text)
+        };
+        let (all, _) = back(true);
+        assert!(all.root.auth == auth && all.requests(None).iter().all(|r| r.auth == auth));
+        let (some, text) = back(false);
+        assert!(!text.contains("hush") && text.contains("{{pass}}"), "{text}");
+        let without = Auth::OAuth2(Box::new(OAuth2 { client_secret: String::new(), ..o }));
+        assert!(some.root.auth == without && some.requests(None).iter().all(|r| r.auth == without));
+        // As older exports have it.
+        let old = json!({"type": "oauth2", "oauth2": [{"key": "accessToken", "value": "abc"}]});
+        assert_eq!(auth_in(&old), Auth::Bearer { token: "abc".into() });
     }
 
     #[test]

@@ -1062,3 +1062,167 @@ fn the_warm_up_is_switched_on_where_one_sends_many(cx: &mut TestAppContext) {
     after(w, cx, |w, cx| w.press("enter", cx));
     assert!(on(cx), "the last one in the menu");
 }
+
+#[gpui_kit::test]
+fn cookies_have_a_tab(cx: &mut TestAppContext) {
+    use api_er_core::cookies::Cookie;
+    let w = open("cookies", cx);
+    cx.update_window(w, |_, _, cx| {
+        state(cx).update(cx, |s, cx| {
+            let cookie = |name: &str, domain: &str| Cookie {
+                name: name.into(),
+                value: "abc".into(),
+                domain: domain.into(),
+                ..Default::default()
+            };
+            for (n, d) in [("cup", "coffee.example"), ("lid", "coffee.example"), ("cup", "tea.example")] {
+                s.put_cookie(None, cookie(n, d), cx);
+            }
+            s.go(crate::state::Go::Cookies, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Two sites and three cookies are five rows.
+    let rows = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            (0..9usize).filter(|i| window.try_find(*i).is_some()).count()
+        })
+        .unwrap()
+    };
+    assert_eq!(rows(cx), 3);
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.clear_cookies(Some("coffee.example"), cx)));
+    cx.run_until_parked();
+    assert_eq!(rows(cx), 1);
+    // The dialog for a new one says what is missing, and then adds it.
+    cx.update_window(w, |_, window, cx| crate::cookies_view::open(None, window, cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        let mut fill = |hint: &str, text: &str| {
+            let at = window.find_all_by_label(hint).last().unwrap().bounds().center();
+            click(at, window, cx);
+            window.input(text, cx);
+            window.render_frame(cx);
+        };
+        fill("api.example.com", "https://milk.example/oat");
+        fill("session", "carton");
+        let save = window.find_all_by_label("Save").last().unwrap().bounds().center();
+        click(save, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let sites: Vec<_> =
+        cx.update(|cx| state(cx).read(cx).jar.list().into_iter().map(|c| c.domain).collect::<Vec<_>>());
+    assert_eq!(sites, ["milk.example", "tea.example"]);
+    // Saved a moment later, and there after a new start.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let saved: Vec<Cookie> = cx.update(|cx| state(cx).read(cx).store.load("cookies"));
+    assert_eq!(saved.len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_new_version_is_told_once(cx: &mut TestAppContext) {
+    let w = open("update", cx);
+    let there = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("update").is_some()
+        })
+        .unwrap()
+    };
+    let tell = |cx: &mut TestAppContext, v: &str| {
+        cx.update(|cx| {
+            state(cx).update(cx, |s, cx| {
+                s.updates.latest = v.into();
+                cx.notify();
+            })
+        });
+    };
+    assert!(!there(cx));
+    tell(cx, api_er_core::update::HERE);
+    assert!(!there(cx));
+    tell(cx, "999.0.0");
+    assert!(there(cx));
+    cx.update_window(w, |_, window, cx| window.click("skip-update", cx)).unwrap();
+    assert!(!there(cx));
+    tell(cx, "999.0.1");
+    assert!(there(cx));
+    cx.update(|cx| crate::settings_view::edit(cx, |s| s.updates = false));
+    assert!(!there(cx));
+}
+
+#[gpui_kit::test]
+fn signing_in_has_a_form(cx: &mut TestAppContext) {
+    use crate::auth::AuthEditor;
+    use api_er_core::{Auth, Grant, OAuth2};
+    open("oauth", cx);
+    let o = OAuth2 {
+        grant: Grant::Client,
+        token_url: "{{host}}/token".into(),
+        client_id: "barista".into(),
+        client_secret: "{{secret}}".into(),
+        scope: "orders".into(),
+        ..Default::default()
+    };
+    let auth = Auth::OAuth2(Box::new(o));
+    let mut form = None;
+    let w = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+        let f = cx.new(|cx| AuthEditor::new(&auth, true, "none", window, cx));
+        form = Some(f.clone());
+        Root::new(f, window, cx)
+    });
+    let form = form.unwrap();
+    let look = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            ["Get new token", "Sign in", "Username"].map(|l| window.try_find_by_label(l).is_some())
+        })
+        .unwrap()
+    };
+    // What was there comes back unchanged.
+    cx.update(|cx| assert_eq!(form.read(cx).value(cx), auth));
+    assert_eq!(look(cx)[..2], [true, false]);
+    cx.update_window(w.into(), |_, window, cx| window.click(("grant", 0usize), cx)).unwrap();
+    assert_eq!(look(cx)[..2], [false, true]);
+    cx.update(|cx| {
+        let Auth::OAuth2(o) = form.read(cx).value(cx) else { panic!("still OAuth 2") };
+        assert_eq!((o.grant, o.client_id.as_str()), (Grant::Browser, "barista"));
+    });
+}
+
+#[gpui_kit::test]
+fn certificates_are_set_by_host(cx: &mut TestAppContext) {
+    let w = open("certs", cx);
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(crate::state::Go::Settings, cx)));
+    cx.run_until_parked();
+    let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    act(cx, &|w, cx| w.click(("group", 4usize), cx));
+    act(cx, &|w, cx| w.click("add-cert", cx));
+    act(cx, &|w, cx| {
+        let at = w.find_all_by_label("api.example.com or *.example.com")[0].bounds().center();
+        click(at, w, cx);
+        w.input("till.example", cx);
+    });
+    act(cx, &|w, _| assert!(w.try_find(("cert", 0usize)).is_some()));
+    cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert_eq!(s.settings.certs[0].host, "till.example");
+        assert_eq!(s.http().certs.len(), 1);
+    });
+    act(cx, &|w, cx| w.click(("cert-off", 0usize), cx));
+    cx.update(|cx| assert!(state(cx).read(cx).settings.certs.is_empty()));
+}

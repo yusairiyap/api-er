@@ -3,12 +3,14 @@
 use crate::{Id, LogKind, LogSource};
 use chrono::{DateTime, Local};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
 
 const POLL: Duration = Duration::from_millis(350);
 /// How much existing content to show when a file is first opened.
@@ -164,13 +166,18 @@ impl Term {
         format!("{minus}{quote}{}{quote}", self.text)
     }
 
-    /// `word`, `"a phrase"`, `/pattern/`, and any of them with a `-` in front to hide it.
+    /// `word`, `"a phrase", `/pattern/`, and any of them with a `-` in front to hide it.
     pub fn parse(text: &str) -> Vec<Self> {
+        Self::parse_as(text, Use::Keep)
+    }
+
+    /// The same, for what has no `-` in front.
+    pub fn parse_as(text: &str, usual: Use) -> Vec<Self> {
         let t = text.trim();
         // A pattern may hold spaces when it is all there is.
         let slashed = |w: &str| w.len() > 2 && w.starts_with('/') && w.ends_with('/');
         if !t.split_whitespace().all(slashed)
-            && let Some(p) = Self::pattern(t, Use::Keep)
+            && let Some(p) = Self::pattern(t, usual)
         {
             return vec![p];
         }
@@ -179,7 +186,7 @@ impl Term {
         while !rest.is_empty() {
             let (how, body) = match rest.strip_prefix('-') {
                 Some(b) if !b.is_empty() && !b.starts_with(char::is_whitespace) => (Use::Hide, b),
-                _ => (Use::Keep, rest),
+                _ => (usual, rest),
             };
             let quoted = body.strip_prefix('"').and_then(|b| b.split_once('"'));
             if let Some((phrase, after)) = quoted {
@@ -203,17 +210,21 @@ pub struct Filter {
     pub terms: Vec<Term>,
     /// One of those to keep is enough. Otherwise a line needs all of them.
     pub any: bool,
+    /// Every line needs this too, whatever the others say.
+    pub must: Option<Term>,
     pub min: Option<Level>,
 }
 
 impl Filter {
+    pub const MUST: usize = usize::MAX;
+
     pub fn matches(&self, l: &LogLine) -> bool {
         if self.min.is_some_and(|m| l.level < m) {
             return false;
         }
         let of = |how| self.terms.iter().filter(move |t| t.on && t.how == how);
         let finds = |t: &Term| t.find.is_match(&l.text);
-        if of(Use::Hide).any(finds) {
+        if of(Use::Hide).any(finds) || self.must.as_ref().is_some_and(|t| !finds(t)) {
             return false;
         }
         let mut keep = of(Use::Keep).peekable();
@@ -221,10 +232,11 @@ impl Filter {
     }
 
     /// Where the terms are in a text, with the number of each. In order and never overlapping:
-    /// the earlier term wins.
+    /// the earlier term wins. The one every line needs has the number [`Filter::MUST`].
     pub fn hits(&self, text: &str) -> Vec<(Range<usize>, usize)> {
         let mut out: Vec<(Range<usize>, usize)> = vec![];
-        for (i, t) in self.terms.iter().enumerate().filter(|(_, t)| t.on && t.how != Use::Hide) {
+        let marked = self.terms.iter().enumerate().filter(|(_, t)| t.on && t.how != Use::Hide);
+        for (i, t) in self.must.iter().map(|t| (Self::MUST, t)).chain(marked) {
             for m in t.find.find_iter(text).filter(|m| !m.is_empty()) {
                 if !out.iter().any(|(r, _)| r.start < m.end() && m.start() < r.end) {
                     out.push((m.range(), i));
@@ -386,8 +398,58 @@ pub fn newest_first<L: AsRef<LogLine>>(lines: &[L], rows: &[usize]) -> Vec<usize
     out
 }
 
+/// How often to look for new lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    /// Files at once, CloudWatch every few seconds, a query every half minute.
+    #[default]
+    Usual,
+    Seconds(u32),
+    /// Only when someone asks.
+    Hand,
+}
+
+/// Shared with every source that is followed. A change of it, whatever it is, makes them look now.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace {
+    pub every: Every,
+    /// Counts how often someone asked.
+    pub asked: u64,
+}
+
+/// Until the next look: after `every`, or `usual`, but not sooner than `least`. At once when asked,
+/// also when that was while looking.
+pub async fn rest(pace: &mut watch::Receiver<Pace>, usual: Duration, least: Duration) {
+    let time = match pace.borrow().every {
+        Every::Usual => Some(usual),
+        Every::Seconds(s) => Some(Duration::from_secs(s.max(1).into()).max(least)),
+        Every::Hand => None,
+    };
+    let pause = async {
+        match time {
+            Some(t) => tokio::time::sleep(t).await,
+            None => std::future::pending().await,
+        }
+    };
+    let asked = async {
+        // Whoever could ask is gone.
+        if pace.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = pause => {}
+        _ = asked => {}
+    }
+}
+
 /// Follow a source until the returned future is dropped.
-pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'static) {
+pub async fn follow(
+    source: LogSource,
+    mut pace: watch::Receiver<Pace>,
+    on: impl Fn(LogEvent) + Send + Sync + 'static,
+) {
     match source.kind {
         LogKind::Local { path, pattern } => {
             let mut t = Tailer::new(source.id.clone(), &path, &pattern);
@@ -421,10 +483,10 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                     on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false });
                     last = Some(state);
                 }
-                tokio::time::sleep(POLL).await;
+                rest(&mut pace, POLL, POLL).await;
             }
         }
-        LogKind::CloudWatch { .. } => crate::cloudwatch::follow(source, on).await,
+        LogKind::CloudWatch { .. } => crate::cloudwatch::follow(source, pace, on).await,
     }
 }
 
@@ -518,6 +580,30 @@ mod tests {
         assert!(seen("terror abc123 don't stop").is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn looks_when_it_is_time_or_asked() {
+        let (tx, mut rx) = watch::channel(Pace::default());
+        let s = Duration::from_secs;
+        let start = tokio::time::Instant::now();
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 3);
+        // Asked while it was still looking: no rest at all.
+        tx.send_modify(|p| p.asked += 1);
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 3);
+        tx.send_modify(|p| p.every = Every::Seconds(10));
+        rest(&mut rx, s(3), s(3)).await;
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 13);
+        // A query costs money, so it has a least.
+        rest(&mut rx, s(30), s(30)).await;
+        assert_eq!(start.elapsed().as_secs(), 43);
+        tx.send_modify(|p| p.every = Every::Hand);
+        rest(&mut rx, s(3), s(3)).await;
+        let hand = tokio::time::timeout(s(3600), rest(&mut rx, s(3), s(3))).await;
+        assert!(hand.is_err(), "nobody asked");
+    }
+
     #[test]
     fn levels_and_filters() {
         assert_eq!(level_of("2026-01-01 ERROR x"), Level::Error);
@@ -545,6 +631,12 @@ mod tests {
         let any = Filter { any: true, ..f("one two -no") };
         assert!(any.matches(&l("two")) && !any.matches(&l("two no")) && !any.matches(&l("three")));
         assert!(Filter { any: true, ..f("-no") }.matches(&l("three")));
+        // What is typed while hiding, and one that all lines need.
+        let hide = Filter { terms: Term::parse_as("health \"a b\"", Use::Hide), ..Default::default() };
+        assert!(!hide.matches(&l("GET /health")) && !hide.matches(&l("a b")) && hide.matches(&l("b a")));
+        let must = Filter { must: Term::plain("id-7", Use::Keep), any: true, ..f("one two") };
+        assert!(must.matches(&l("two id-7")) && !must.matches(&l("two")) && !must.matches(&l("id-7")));
+        assert_eq!(must.hits("two id-7"), [(0..3, 1), (4..8, Filter::MUST)]);
         // Only marked: every line stays.
         let mut m = f("one twone");
         m.terms.iter_mut().for_each(|t| t.how = Use::Mark);

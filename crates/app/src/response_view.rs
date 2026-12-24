@@ -1,12 +1,15 @@
 //! What came back: body, headers, tests, timing and the full log. In a tab, or in a popup.
 
-use crate::log_text::LogText;
+use crate::log_text::{COLOURED, LogText, telnet, with_names};
 use crate::mood::{Mood, mood};
 use crate::state::{Go, settings, state};
+use crate::theme::Skin;
 use crate::ui::*;
 use crate::zoom::zooms;
-use api_er_core::telnet::{hex_dump, printable};
+use api_er_core::telnet::{hex_dump, named, printable};
 use api_er_core::{Exchange, Protocol, transcript};
+use gpui_kit::component::input::{TextDecoration, TextDecorationCollection};
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
@@ -37,6 +40,9 @@ pub struct ResponseView {
     tab: Tab,
     show_as: As,
     body: Entity<EditorState>,
+    /// Where the body shows the name of a control byte, in an answer over telnet.
+    names: Option<Vec<Range<usize>>>,
+    marks: TextDecorationCollection,
     log: LogText,
     /// Fill the editors on the next draw, where a window is at hand.
     stale: bool,
@@ -49,14 +55,20 @@ const BIG: usize = 3 << 20;
 
 impl ResponseView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let body = editor("", "json", window, cx);
+        let marks = body.update(cx, |e, cx| e.create_decorations_collection(vec![], cx));
+        // A new look has new colours.
+        cx.observe_global::<Skin>(|this, cx| this.paint(cx)).detach();
         Self {
+            names: None,
+            marks,
             x: None,
             alone: false,
             sent: editor("", "json", window, cx),
             example: false,
             tab: Tab::Body,
             show_as: As::Pretty,
-            body: editor("", "json", window, cx),
+            body,
             log: LogText::new("", window, cx),
             stale: false,
         }
@@ -64,6 +76,11 @@ impl ResponseView {
 
     pub fn is_empty(&self) -> bool {
         self.x.is_none()
+    }
+
+    /// What is shown, unless it is an example.
+    pub fn answer(&self) -> Option<&Rc<Exchange>> {
+        self.x.as_ref().filter(|_| !self.example)
     }
 
     pub fn show(&mut self, x: Rc<Exchange>, cx: &mut Context<Self>) {
@@ -77,6 +94,34 @@ impl ResponseView {
         self.show(x, cx);
         self.example = true;
         self.tab = Tab::Body;
+    }
+
+    /// An answer over telnet that is small enough to colour.
+    fn names(&self, x: &Exchange) -> Option<(String, Vec<Range<usize>>)> {
+        let r = x.response.as_ref()?;
+        let fits = x.protocol == Protocol::Telnet && self.show_as == As::Pretty && r.body.len() <= COLOURED;
+        fits.then(|| named(&r.body))
+    }
+
+    fn paint(&self, cx: &mut App) {
+        let new = self.names.as_ref().map(|n| with_names(&self.body.read(cx).value(), n, cx));
+        let new = new.into_iter().flatten().map(|(r, s)| TextDecoration::new(r, s)).collect();
+        self.marks.set(new, cx);
+    }
+
+    #[cfg(test)]
+    pub fn shown(&self, cx: &App) -> (String, usize) {
+        (self.body.read(cx).value().to_string(), self.marks.get_ranges(cx).len())
+    }
+
+    fn copy_body(&self, window: &mut Window, cx: &mut App) {
+        let r = self.x.as_ref().and_then(|x| x.response.as_ref());
+        // Names are for reading. Escapes can go into a message again.
+        let text = match r.filter(|_| self.names.is_some()) {
+            Some(r) => printable(&r.body),
+            None => self.body.read(cx).value().to_string(),
+        };
+        copy(text, "Body", window, cx);
     }
 
     fn body_text(&self, x: &Exchange) -> (String, &'static str) {
@@ -106,11 +151,21 @@ impl ResponseView {
     fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stale = false;
         let Some(x) = self.x.clone() else { return };
-        let (text, lang) = self.body_text(&x);
+        let (text, lang) = match self.names(&x) {
+            Some((text, names)) => {
+                self.names = Some(names);
+                (text, "text")
+            }
+            None => {
+                self.names = None;
+                self.body_text(&x)
+            }
+        };
         self.body.update(cx, |e, cx| {
             e.set_highlighter(lang, cx);
             e.set_value(text, window, cx);
         });
+        self.paint(cx);
         if self.alone {
             let body = &x.sent.body;
             let json = body.trim_start().starts_with(['{', '[']);
@@ -266,9 +321,10 @@ impl ResponseView {
                             })
                         },
                     ))
-                    .child(tool("copy", IconName::Copy, "Copy body").on_click(cx.listener(
-                        |this, _, w, cx| copy(this.body.read(cx).value().to_string(), "Body", w, cx),
-                    )))
+                    .child(
+                        tool("copy", IconName::Copy, "Copy body")
+                            .on_click(cx.listener(|this, _, w, cx| this.copy_body(w, cx))),
+                    )
                     .child(
                         tool("save", IconName::ArrowDownToLine, "Save to a file")
                             .on_click(cx.listener(|this, _, w, cx| this.save_body(w, cx))),
@@ -476,7 +532,7 @@ fn waterfall(x: &Exchange, cx: &App) -> Div {
                     h_flex()
                         .gap_2()
                         .child(icon(IconName::ArrowUp).xsmall().text_color(k.accent))
-                        .child(printable(&s.sent).trim_end().to_owned()),
+                        .child(div().flex_1().min_w_0().child(telnet(&s.sent, cx))),
                 )
             })
             .child(
@@ -484,7 +540,7 @@ fn waterfall(x: &Exchange, cx: &App) -> Div {
                     .items_start()
                     .gap_2()
                     .child(icon(IconName::ArrowDown).xsmall().text_color(k.good))
-                    .child(div().flex_1().child(printable(&s.received).trim_end().to_owned())),
+                    .child(div().flex_1().min_w_0().child(telnet(&s.received, cx))),
             )
             .when_some(s.matched, |d, m| {
                 let (i, c) = if m { (IconName::Check, k.good) } else { (IconName::X, k.bad) };

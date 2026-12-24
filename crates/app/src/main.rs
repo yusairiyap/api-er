@@ -4,6 +4,7 @@
 
 mod auth;
 mod console;
+mod cookies_view;
 mod details;
 mod env_menu;
 mod float;
@@ -43,6 +44,7 @@ use gpui_kit::assets::{Assets as DefaultAssets, icon_assets};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use std::borrow::Cow;
+use std::time::Duration;
 
 // Icons the component library does not ship by default. A name used in the app
 // but missing here draws nothing; the test below catches that.
@@ -52,6 +54,7 @@ icon_assets!(
         AppWindow,
         ArrowDownToLine,
         ArrowUpToLine,
+        BadgeCheck,
         Braces,
         ChevronsDownUp,
         Circle,
@@ -59,8 +62,11 @@ icon_assets!(
         Clock,
         Code,
         Columns2,
+        Cookie,
+        Crosshair,
         Download,
         ExternalLink,
+        Eye,
         FolderPlus,
         Gauge,
         Group,
@@ -79,6 +85,7 @@ icon_assets!(
         PinOff,
         Plug,
         Redo2,
+        RefreshCw,
         Repeat,
         Rows2,
         Save,
@@ -175,6 +182,16 @@ fn main() {
             app_id: Some("api-er".into()),
             ..TitleBar::window_options()
         };
+        // Only in the real app: tests never reach the network.
+        cx.spawn(async move |cx| {
+            // Starting comes first.
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            loop {
+                cx.update(|cx| state::state(cx).update(cx, |s, cx| s.look_for_update(cx)));
+                cx.background_executor().timer(Duration::from_secs(3600)).await;
+            }
+        })
+        .detach();
         cx.open_window(options, |window, cx| {
             window.set_window_title("api-er");
             frost::smooth(window);

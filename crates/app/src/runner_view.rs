@@ -264,7 +264,7 @@ impl RunnerView {
                 (r, inh)
             })
             .collect();
-        Plan { items, scope: s.scope(&self.folder), defaults: s.settings.http() }
+        Plan { items, scope: s.scope(&self.folder), defaults: s.http() }
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {

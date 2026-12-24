@@ -1,6 +1,7 @@
 //! The window: title bar, rail, sidebar, panes of tabs, console and status bar.
 
 use crate::console::Console;
+use crate::cookies_view::CookiesView;
 use crate::details::{EnvView, FolderView, VarsPane};
 use crate::jump::{Closed, Jump, flip_look};
 use crate::logs_view::{LogsView, SourcesChanged};
@@ -14,7 +15,7 @@ use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
 use api_er_core::store::{GroupState, Page, PaneState, Session, Splits, TabState};
-use api_er_core::{Id, Request};
+use api_er_core::{Id, Request, update};
 use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::{TitleBar, h_resizable, v_resizable};
 
@@ -98,6 +99,7 @@ enum Content {
     Env(Entity<EnvView>),
     Runner(Entity<RunnerView>),
     Logs(Entity<LogsView>),
+    Cookies(Entity<CookiesView>),
     Settings(Entity<SettingsView>),
 }
 
@@ -524,6 +526,7 @@ impl Shell {
                 }));
                 Content::Logs(v)
             }
+            Page::Cookies => Content::Cookies(cx.new(|cx| CookiesView::new(w, cx))),
             Page::Settings => Content::Settings(cx.new(|cx| SettingsView::new(w, cx))),
         };
         Some(Tab { id: self.fresh(), content, pinned: false, group: None, _subs })
@@ -550,6 +553,7 @@ impl Shell {
                 return TabState { page, order, pinned: t.pinned, ..Default::default() };
             }
             Content::Logs(_) => Page::Logs,
+            Content::Cookies(_) => Page::Cookies,
             Content::Settings(_) => Page::Settings,
         };
         TabState { page, pinned: t.pinned, ..Default::default() }
@@ -600,6 +604,12 @@ impl Shell {
             Go::Logs => self.show(
                 |c, _| matches!(c, Content::Logs(_)),
                 |this, w, cx| this.page_tab(Page::Logs, w, cx),
+                window,
+                cx,
+            ),
+            Go::Cookies => self.show(
+                |c, _| matches!(c, Content::Cookies(_)),
+                |this, w, cx| this.page_tab(Page::Cookies, w, cx),
                 window,
                 cx,
             ),
@@ -1050,6 +1060,7 @@ impl Shell {
         if let Some(v) = self.vars.clone() {
             v.update(cx, |v, cx| v.flush(cx));
         }
+        state(cx).update(cx, |s, cx| s.save_net(cx));
         self.save_session(cx);
     }
 
@@ -1236,6 +1247,10 @@ impl Shell {
                 let on = matches!(here, Some(Content::Logs(_)));
                 d.child(go("Logs", IconName::ScrollText, on, Go::Logs))
             })
+            .when(s.tools.cookies, |d| {
+                let on = matches!(here, Some(Content::Cookies(_)));
+                d.child(go("Cookies", IconName::Cookie, on, Go::Cookies))
+            })
             .child(div().flex_1())
             .child(go(
                 "Settings",
@@ -1269,6 +1284,7 @@ impl Shell {
                     Content::Env(v) => (v.read(cx).title(cx), IconName::Layers),
                     Content::Runner(v) => (v.read(cx).title.clone(), IconName::ListChecks),
                     Content::Logs(_) => ("Logs".into(), IconName::ScrollText),
+                    Content::Cookies(_) => ("Cookies".into(), IconName::Cookie),
                     _ => ("Settings".into(), IconName::Settings),
                 };
                 let tint = if active { k.accent } else { k.muted };
@@ -1631,6 +1647,7 @@ impl Shell {
                     Content::Env(v) => div().size_full().child(v),
                     Content::Runner(v) => div().size_full().child(v),
                     Content::Logs(v) => div().size_full().p_3().child(v),
+                    Content::Cookies(v) => div().size_full().p_3().child(v),
                     Content::Settings(v) => div().size_full().child(v),
                 };
                 reveal(("content", t.id), el, cx)
@@ -1878,6 +1895,7 @@ impl Shell {
                 )
             })
             .child(div().flex_1())
+            .children(self.update_notice(cx))
             .when((s.scale - 1.).abs() > 0.01, |d| {
                 d.child(
                     Button::new("zoom")
@@ -1889,6 +1907,34 @@ impl Shell {
                 )
             })
             .children(self.usage.clone())
+    }
+
+    /// A newer version is out: where to get it, and a way to say no.
+    fn update_notice(&self, cx: &App) -> Option<AnyElement> {
+        let k = skin(cx);
+        let st = state(cx).read(cx);
+        let v = st.updates.news().filter(|_| st.settings.updates)?.to_owned();
+        let page = update::page(&v);
+        let el = h_flex()
+            .id("update")
+            .rounded_full()
+            .bg(k.accent.opacity(0.14))
+            .child(
+                Button::new("get-update")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon(IconName::Sparkles).text_color(k.accent))
+                    .label(format!("{v} is out"))
+                    .tip("Read what is new, on GitHub")
+                    .on_click(move |_, _, cx| cx.open_url(&page)),
+            )
+            .child(
+                tool("skip-update", IconName::X, "Not this one")
+                    .xsmall()
+                    .on_click(|_, _, cx| state(cx).update(cx, |s, cx| s.close_update(cx))),
+            )
+            .test_support();
+        Some(el.into_any_element())
     }
 
     fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {

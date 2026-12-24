@@ -271,6 +271,9 @@ pub fn init(cx: &mut App) {
     peek::init(cx);
 }
 
+/// What gets the accent colour in a field.
+pub type Marks = fn(&str) -> Vec<Range<usize>>;
+
 /// A single-line field that may hold `{{variables}}`. Draw it with [`field`].
 pub fn line(
     value: &str,
@@ -279,10 +282,22 @@ pub fn line(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
+    marked_line(value, placeholder, owner, spans, window, cx)
+}
+
+/// The same with colours of its own. Draw it with [`marked_field`] and the same `marks`.
+pub fn marked_line(
+    value: &str,
+    placeholder: &str,
+    owner: &str,
+    marks: Marks,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
     let e = input(value, placeholder, window, cx);
     peek::register(&e, owner, false, cx);
     e.update(cx, |_, cx| cx.observe_global::<Skin>(|_, cx| cx.notify()).detach());
-    let paint = |e: Entity<InputState>, cx: &mut App| soft::paint(&e, spans, cx);
+    let paint = move |e: Entity<InputState>, cx: &mut App| soft::paint(&e, marks, cx);
     paint(e.clone(), cx);
     cx.observe(&e, paint).detach();
     let owner = owner.to_owned();
@@ -430,6 +445,10 @@ fn forget(e: &Entity<InputState>, ix: usize, cx: &mut App) {
 
 /// `el` is the drawn field for `e`; this adds the list under it while there is one.
 pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
+    marked_field(e, el, spans, cx)
+}
+
+pub fn marked_field(e: &Entity<InputState>, el: Input, marks: Marks, cx: &App) -> Stateful<Div> {
     let open = is_open(e, cx);
     let target = e.clone();
     // Before the field in the same frame, so a pane being resized always shows ends.
@@ -444,7 +463,7 @@ pub fn field(e: &Entity<InputState>, el: Input, cx: &App) -> Stateful<Div> {
         .w_full()
         .min_w_0()
         .child(canvas(ends, |_, _, _, _| {}).absolute().size_full())
-        .child(soft::soft(e, el, spans));
+        .child(soft::soft(e, el, marks));
     let base = peek::under(e, base, !open, cx);
     let l = cx.global::<Lists>();
     if !open {

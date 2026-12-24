@@ -13,7 +13,12 @@ crates/core   the engine, no UI. Tested without a window.
   complete.rs   what to suggest while typing: variables, pm.*, script words
   send.rs       Job -> scripts, HTTP or telnet, scripts -> (Exchange, Scope). The one way to send.
   http.rs       reqwest, per-phase timing, client cache
-  telnet.rs     steps, expected replies, negotiation
+  oauth.rs      OAuth 2: grants, PKCE, the sign-in answer on a local port, tokens and their renewal
+  cookies.rs    the cookie jar every request shares
+  certs.rs      client certificates by host
+  trace.rs      the value of an answer that its logs follow
+  update.rs     asks GitHub for the latest version
+  telnet.rs     steps, expected replies, negotiation, names of control bytes, messages cut in parts
   script.rs     pm.* in QuickJS; the JS half is prelude.js, bundled libraries are in vendor/
   runner.rs     functional runs and load tests, histogram
   logs.rs       following files, what to colour in a log, filters; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
@@ -45,7 +50,8 @@ crates/app    the window
   tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing
   shots.rs      takes the pictures for promotion, see docs/BRAND.md
-  sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
+  sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs cookies_view.rs
+vendor/gpui_renderer_d3d11   the library that draws on Windows, with two small changes for memory (see its README)
 ```
 
 ## Run and check
@@ -101,4 +107,4 @@ cargo fmt --all
 
 ## Not there yet
 
-Roughly in order of use: OAuth 2 sign-in flow, client certificates, `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, cookie manager, load test history to compare runs.
+Roughly in order of use: `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, load test history to compare runs.

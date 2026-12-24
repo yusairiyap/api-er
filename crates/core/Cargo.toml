@@ -8,12 +8,14 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+cookie = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 futures = "0.3"
 hmac = "0.12"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "charset", "gzip", "brotli", "deflate", "zstd", "stream", "multipart", "cookies", "system-proxy"] }
+pkcs8 = { version = "0.11", features = ["encryption"] }
 rquickjs = { version = "0.14", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -30,4 +32,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
+# A server that asks for certificates, and throwaway ones to show it, see tests/certs.rs.
+p12-keystore = "0.4"
+pkcs8 = { version = "0.11", features = ["getrandom", "pem"] }
+rand = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rsa = "0.10"
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "1", features = ["test-util"] }

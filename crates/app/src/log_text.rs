@@ -3,6 +3,7 @@
 use crate::theme::Skin;
 use crate::ui::*;
 use api_er_core::logs::{Level, Mark, marks};
+use api_er_core::telnet::named;
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{TextDecoration, TextDecorationCollection};
 use std::ops::Range;
@@ -12,7 +13,7 @@ pub const LINE: usize = 2000;
 pub const DETAIL: usize = 64 * 1024;
 
 /// Text further in than this stays plain, so huge logs open fast.
-const COLOURED: usize = 256 * 1024;
+pub const COLOURED: usize = 256 * 1024;
 
 /// The first `max` bytes, cut between letters.
 pub fn head(text: &str, max: usize) -> &str {
@@ -49,6 +50,41 @@ fn colours(text: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
             (range, style)
         })
         .collect()
+}
+
+/// Colours for text with the names of control bytes at `names`: those are blocks, so `ENQ` the byte
+/// is no `ENQ` someone wrote.
+pub fn with_names(text: &str, names: &[Range<usize>], cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+    let k = skin(cx);
+    let (mut out, mut from, mut light) = (vec![], 0, false);
+    let end = text.len()..text.len();
+    for n in names.iter().chain([&end]) {
+        let part = colours(&text[from..n.start], cx).into_iter();
+        out.extend(part.map(|(r, s)| (r.start + from..r.end + from, s)));
+        if !n.is_empty() {
+            // Neighbours take turns, or they read as one.
+            light = from == n.start && from > 0 && !light;
+            out.push((
+                n.clone(),
+                HighlightStyle {
+                    color: Some(k.well),
+                    background_color: Some(k.muted.opacity(if light { 0.7 } else { 1. })),
+                    ..Default::default()
+                },
+            ));
+        }
+        from = n.end;
+    }
+    out
+}
+
+/// What went over a telnet connection.
+pub fn telnet(b: &[u8], cx: &App) -> StyledText {
+    let (text, mut names) = named(b);
+    let text = head(text.trim_end(), DETAIL).to_owned();
+    names.retain(|r| r.end <= text.len());
+    let colours = with_names(&text, &names, cx);
+    StyledText::new(text).with_highlights(colours)
 }
 
 /// A line of a log, coloured, of which the first `max` bytes are drawn. Over that come `hits`

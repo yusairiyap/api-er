@@ -7,8 +7,8 @@ use crate::state::settings;
 use crate::ui::*;
 use api_er_core::logs::{Level, LogLine, Use, has_time};
 use gpui_kit::base::{VirtualListScrollHandle, v_virtual_list};
-use gpui_kit::component::Theme;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::{Theme, h_resizable};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::time::Instant;
@@ -189,8 +189,12 @@ impl LogsView {
             }
         }
         let animations = settings(cx).animations;
-        let wide = self.wrap(0);
+        // Each column has a width of its own.
+        let wraps: Vec<Pixels> = (0..self.shown.len()).map(|ix| self.wrap(ix)).collect();
+        let place =
+            |l: &LogLine| self.shown.iter().position(|c| c.source.as_ref().is_none_or(|s| *s == l.source));
         for o in &mut self.touch.open {
+            let wide = place(&o.line).map_or(px(600.), |ix| wraps[ix]);
             if o.wrap == wide {
                 continue;
             }
@@ -660,9 +664,8 @@ impl LogsView {
             }))
             .context_menu(move |m, _, cx| Self::menu(&me, m, cx));
         v_flex()
-            .flex_1()
+            .size_full()
             .min_w_0()
-            .h_full()
             .when_some(title, |d, s| {
                 d.child(
                     h_flex()
@@ -778,6 +781,25 @@ impl LogsView {
                 .child(icon(IconName::Move).xsmall().text_color(k.accent));
             deferred(anchored().position(p.from - point(half, half)).child(sign))
         });
+        // The shares are kept by how many there are, whichever logs those show.
+        let name = format!("logs-{}", self.shown.len());
+        let kept = settings(cx).panes.splits.get(&name).filter(|s| s.len() == self.shown.len()).cloned();
+        let ids: Vec<&str> = self.shown.iter().filter_map(|c| c.source.as_deref()).collect();
+        let mut split = h_resizable(SharedString::from(format!("logs-{}", ids.join("-"))))
+            .with_handle_appearance(grip())
+            .on_resize(move |split, _, cx| {
+                let now = shares(split, cx);
+                crate::settings_view::edit(cx, |s| {
+                    s.panes.splits.insert(name.clone(), now);
+                })
+            });
+        for i in 0..self.shown.len() {
+            split = split.child(
+                part(kept.as_ref().map(|s| s[i]))
+                    .size_range(px(120.)..Pixels::MAX)
+                    .child(div().size_full().when(i > 0, |d| d.pl_2()).child(self.column(i, cx))),
+            );
+        }
         let lines = h_flex()
             .id("columns")
             .track_focus(&self.focus)
@@ -785,8 +807,7 @@ impl LogsView {
             .flex_1()
             .min_h_0()
             .items_stretch()
-            .gap_2()
-            .children((0..self.shown.len()).map(|i| self.column(i, cx)))
+            .child(split)
             .children(pan);
         crate::zoom::zooms(lines, cx).into_any_element()
     }

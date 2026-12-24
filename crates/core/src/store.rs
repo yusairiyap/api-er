@@ -2,10 +2,13 @@
 //!
 //! ```text
 //! settings.json  session.json  globals.json  history.json  runs.json  logs.json
+//! cookies.json  tokens.json  update.json
 //! collections/<id>.json   environments/<id>.json
 //! ```
 
+use crate::certs::ClientCert;
 use crate::http::HttpDefaults;
+use crate::logs::Every;
 use crate::vault::Vault;
 use crate::*;
 use anyhow::{Context as _, Result};
@@ -45,6 +48,7 @@ pub struct Tools {
     pub history: bool,
     pub examples: bool,
     pub request_options: bool,
+    pub cookies: bool,
 }
 
 impl Default for Tools {
@@ -67,6 +71,7 @@ impl Tools {
             history: true,
             examples: true,
             request_options: p,
+            cookies: p,
         }
     }
 }
@@ -112,7 +117,13 @@ pub struct Settings {
     pub follow_redirects: bool,
     pub timeout_ms: u64,
     pub proxy: String,
+    /// Who we are to servers that ask for a certificate.
+    pub certs: Vec<ClientCert>,
+    /// Ask GitHub once a day whether there is a newer api-er.
+    pub updates: bool,
     pub history_limit: usize,
+    /// How often the logs look for new lines.
+    pub log_every: Every,
     /// Offer values sent before in the fields for headers and variables.
     pub past_values: bool,
     pub redact_logs: bool,
@@ -156,7 +167,10 @@ impl Default for Settings {
             follow_redirects: d.follow_redirects,
             timeout_ms: d.timeout_ms,
             proxy: d.proxy,
+            certs: vec![],
+            updates: true,
             history_limit: 200,
+            log_every: Every::Usual,
             past_values: true,
             redact_logs: true,
             secret_buttons: false,
@@ -177,12 +191,15 @@ impl Settings {
     /// The usual share of a table for its names.
     pub const NAMES: f32 = 0.34;
 
+    /// Cookies and tokens are not settings, so whoever has them adds them.
     pub fn http(&self) -> HttpDefaults {
         HttpDefaults {
             verify_tls: self.verify_tls,
             follow_redirects: self.follow_redirects,
             timeout_ms: self.timeout_ms,
             proxy: self.proxy.clone(),
+            certs: self.certs.clone().into(),
+            ..Default::default()
         }
     }
 }
@@ -198,6 +215,7 @@ pub enum Page {
     Environment(Option<Id>),
     Runner(Id),
     Logs,
+    Cookies,
     Settings,
 }
 

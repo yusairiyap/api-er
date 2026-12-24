@@ -1,30 +1,43 @@
 //! Sending HTTP. `prepare` turns a request plus variables into exact bytes and
 //! `execute` puts them on the wire and times every phase.
 
+use crate::certs::{self, ClientCert};
+use crate::cookies::Jar;
+use crate::oauth::Tokens;
 use crate::vars::{Scope, url_with_params};
 use crate::{Auth, Body, HttpVersion, Param, Request, Response, Sent, Timing};
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use futures::StreamExt as _;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-/// Settings that apply when a request does not override them.
-#[derive(Clone, Debug, PartialEq)]
+/// Settings that apply when a request does not override them, and what all requests share.
+#[derive(Clone, Debug)]
 pub struct HttpDefaults {
     pub verify_tls: bool,
     pub follow_redirects: bool,
     pub timeout_ms: u64,
     pub proxy: String,
+    pub certs: Arc<[ClientCert]>,
+    pub jar: Arc<Jar>,
+    pub tokens: Arc<Tokens>,
 }
 
 impl Default for HttpDefaults {
     fn default() -> Self {
-        Self { verify_tls: true, follow_redirects: true, timeout_ms: 30_000, proxy: String::new() }
+        Self {
+            verify_tls: true,
+            follow_redirects: true,
+            timeout_ms: 30_000,
+            proxy: String::new(),
+            certs: Arc::new([]),
+            jar: Arc::default(),
+            tokens: Arc::default(),
+        }
     }
 }
 
@@ -273,50 +286,94 @@ where
 
 // ---- clients -------------------------------------------------------------------
 
-type ClientKey = (bool, bool, HttpVersion, String);
+struct Client {
+    verify: bool,
+    redirects: bool,
+    version: HttpVersion,
+    proxy: String,
+    /// The certificate it shows, and when that was last changed on disk.
+    cert: Option<(ClientCert, Vec<Option<std::time::SystemTime>>)>,
+    /// It also keeps others apart that should not share cookies, such as tests.
+    jar: Arc<Jar>,
+    /// Redirects ask it which certificate the next address wants.
+    certs: Arc<[ClientCert]>,
+    pool: reqwest::Client,
+}
 
-/// One pooled client per distinct set of connection options. Cookies live in
-/// the client, so requests with the same options share a cookie jar.
-static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, reqwest::Client>>> = LazyLock::new(Default::default);
+/// One pooled client per distinct set of connection options. Cookies live in the jar they share.
+static CLIENTS: Mutex<Vec<Client>> = Mutex::new(vec![]);
 
-fn client(req: &Request, d: &HttpDefaults) -> Result<reqwest::Client> {
+fn client(req: &Request, url: &url::Url, d: &HttpDefaults) -> Result<reqwest::Client> {
     let o = &req.options;
-    let key = (
-        o.verify_tls.unwrap_or(d.verify_tls),
-        o.follow_redirects.unwrap_or(d.follow_redirects),
-        o.http_version,
-        d.proxy.trim().to_owned(),
-    );
-    if let Some(c) = CLIENTS.lock().unwrap().get(&key) {
-        return Ok(c.clone());
+    let verify = o.verify_tls.unwrap_or(d.verify_tls);
+    let redirects = o.follow_redirects.unwrap_or(d.follow_redirects);
+    let version = o.http_version;
+    let proxy = d.proxy.trim();
+    let cert = certs::choose(&d.certs, url).map(|c| (c.clone(), c.stamp()));
+    let mut all = CLIENTS.lock().unwrap();
+    let same = |c: &&Client| {
+        (c.verify, c.redirects, c.version, c.proxy.as_str()) == (verify, redirects, version, proxy)
+            && c.cert == cert
+            && Arc::ptr_eq(&c.jar, &d.jar)
+            && c.certs == d.certs
+    };
+    if let Some(c) = all.iter().find(same) {
+        return Ok(c.pool.clone());
     }
     let mut b = reqwest::Client::builder()
-        .cookie_store(true)
+        .cookie_provider(d.jar.clone())
         .pool_max_idle_per_host(256)
         .tcp_nodelay(true)
         .http1_title_case_headers()
         .dns_resolver(TimedDns)
         .connector_layer(ConnectTimer)
-        .danger_accept_invalid_certs(!key.0)
-        .redirect(if key.1 {
+        .danger_accept_invalid_certs(!verify)
+        .redirect(if !redirects {
+            reqwest::redirect::Policy::none()
+        } else if d.certs.is_empty() {
             reqwest::redirect::Policy::limited(10)
         } else {
-            reqwest::redirect::Policy::none()
+            // One client has one certificate. It never goes to a host it was not meant for, so
+            // there the redirect itself is the answer.
+            let (certs, mine) = (d.certs.clone(), cert.as_ref().map(|c| c.0.clone()));
+            reqwest::redirect::Policy::custom(move |a| {
+                if a.previous().len() > 10 {
+                    a.error("too many redirects")
+                } else if certs::choose(&certs, a.url()) != mine.as_ref() {
+                    a.stop()
+                } else {
+                    a.follow()
+                }
+            })
         });
-    b = match key.2 {
+    if let Some((c, _)) = &cert {
+        b = b.identity(c.identity()?);
+    }
+    b = match version {
         HttpVersion::Auto => b,
         HttpVersion::Http1 => b.http1_only(),
         HttpVersion::Http2 => b.http2_prior_knowledge(),
     };
-    if !key.3.is_empty() {
-        b = b.proxy(reqwest::Proxy::all(&key.3).context("The proxy address is not valid")?);
+    if !proxy.is_empty() {
+        b = b.proxy(reqwest::Proxy::all(proxy).context("The proxy address is not valid")?);
     }
-    let c = b.build()?;
-    CLIENTS.lock().unwrap().insert(key, c.clone());
-    Ok(c)
+    let pool = b.build()?;
+    // The same with an older list of certificates is of no use any more.
+    all.retain(|c| !Arc::ptr_eq(&c.jar, &d.jar) || c.certs == d.certs);
+    all.push(Client {
+        verify,
+        redirects,
+        version,
+        proxy: proxy.to_owned(),
+        cert,
+        jar: d.jar.clone(),
+        certs: d.certs.clone(),
+        pool: pool.clone(),
+    });
+    Ok(pool)
 }
 
-/// Forget pooled connections and cookies.
+/// Forget pooled connections. Cookies stay.
 pub fn reset_clients() {
     CLIENTS.lock().unwrap().clear();
 }
@@ -385,7 +442,8 @@ async fn run(
     let url = url::Url::parse(&p.url).with_context(|| format!("\"{}\" is not a valid URL", p.url))?;
     let method = reqwest::Method::from_bytes(p.method.as_bytes())
         .map_err(|_| anyhow!("\"{}\" is not a valid method", p.method))?;
-    let mut b = client(req, d)?.request(method, url);
+    let pool = client(req, &url, d)?;
+    let mut b = pool.request(method, url);
     if limit > 0 {
         b = b.timeout(Duration::from_millis(limit));
     }
@@ -440,7 +498,14 @@ async fn run(
         sent.headers.insert(0, ("Host".into(), format!("{h}{port}")));
     }
 
-    let res = client(req, d)?.execute(built).await;
+    // The client adds these last of all, unless the request brings its own.
+    if !has(&sent.headers, "cookie")
+        && let Some(cookies) = d.jar.header(built.url())
+    {
+        sent.headers.push(("Cookie".into(), cookies));
+    }
+
+    let res = pool.execute(built).await;
     timing.wait_ms = ms(start.elapsed());
     let res = res.map_err(|e| explain(e, limit))?;
 

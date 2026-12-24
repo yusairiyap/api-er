@@ -95,13 +95,14 @@ fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(|v| secrets(v, f)),
         Value::Object(o) => {
-            if let Some(name) = secret_in(o)
-                && let Some(Value::String(s)) = o.get_mut(name)
-                && (s.starts_with(MARK) || telling(s))
-            {
-                f(s);
+            for name in secret_in(o) {
+                if let Some(Value::String(s)) = o.get_mut(*name)
+                    && (s.starts_with(MARK) || telling(s))
+                {
+                    f(s);
+                }
             }
-            for name in ["url", "proxy"] {
+            for name in ["url", "proxy", "auth_url", "token_url"] {
                 if let Some(Value::String(s)) = o.get_mut(name)
                     && (s.starts_with(MARK) || in_address(s))
                 {
@@ -114,20 +115,23 @@ fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
     }
 }
 
-/// Which field of this object is a secret.
-fn secret_in(o: &Map<String, Value>) -> Option<&'static str> {
+/// Which fields of this object are secrets.
+fn secret_in(o: &Map<String, Value>) -> &'static [&'static str] {
     match o.get("type").and_then(Value::as_str) {
-        Some("basic") => return Some("password"),
-        Some("bearer") => return Some("token"),
-        Some("apikey") => return Some("value"),
+        Some("basic") => return &["password"],
+        Some("bearer") => return &["token"],
+        Some("apikey" | "cookie") => return &["value"],
+        Some("oauth2") => return &["client_secret", "password"],
+        Some("token") => return &["access", "refresh"],
+        Some("certificate") => return &["passphrase"],
         _ => {}
     }
     let named = o.get("key").and_then(Value::as_str).is_some_and(private);
-    (named || o.get("secret") == Some(&Value::Bool(true))).then_some("value")
+    if named || o.get("secret") == Some(&Value::Bool(true)) { &["value"] } else { &[] }
 }
 
 /// Whether there is more in it than names of variables: `Bearer {{token}}` gives nothing away.
-fn telling(s: &str) -> bool {
+pub(crate) fn telling(s: &str) -> bool {
     if !s.contains("{{") {
         return !s.trim().is_empty();
     }
@@ -306,6 +310,12 @@ mod tests {
             Auth::Basic { username: "u".into(), password: "hush".into() },
             Auth::Bearer { token: "hush".into() },
             Auth::ApiKey { key: "k".into(), value: "hush".into(), in_query: true },
+            Auth::OAuth2(Box::new(OAuth2 {
+                token_url: "http://a.test/token?key_token=hush".into(),
+                client_secret: "hush".into(),
+                password: "hush".into(),
+                ..Default::default()
+            })),
         ];
         for auth in auths {
             let r = Request { auth, headers: vec![Param::new("Cookie", "hush")], ..Default::default() };
@@ -320,6 +330,25 @@ mod tests {
             vault.open_with(&mut v, |s| Some(turned(s)));
             assert_eq!(serde_json::from_value::<Collection>(v).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn cookies_tokens_and_certificates_are_covered() {
+        use crate::{certs::ClientCert, cookies::Cookie, oauth::Token, store::Settings};
+        let cookie = Cookie { name: "visit".into(), value: "hush".into(), ..Default::default() };
+        let token = Token { access: "hush".into(), refresh: "hush".into(), ..Default::default() };
+        let certs = vec![ClientCert { passphrase: "hush".into(), ..Default::default() }];
+        let mut v = json!({
+            "cookies": [cookie],
+            "tokens": { "shop": token },
+            "settings": Settings { certs, ..Default::default() },
+        });
+        let before = v.clone();
+        let vault = Vault::default();
+        vault.seal_with(&mut v, |s| Ok(turned(s))).unwrap();
+        assert!(!v.to_string().contains("hush") && v.to_string().contains("visit"), "{v}");
+        vault.open_with(&mut v, |s| Some(turned(s)));
+        assert_eq!(v, before);
     }
 
     #[cfg(windows)]

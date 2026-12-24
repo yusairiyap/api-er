@@ -2,6 +2,22 @@
 
 Versions are `major.minor.patch`: patch for fixes, minor for new things, major when saved files or exports stop working with older versions.
 
+## 1.1.0
+
+- **OAuth 2** under Auth, for a request, a folder or a collection: sign in with your browser, client credentials or a password. It shows when the token ends and renews it by itself.
+- **Cookies** have their own tab: see, add, change and delete them, by site. They are kept between starts, encrypted.
+- **Client certificates** by host, as PFX, P12 or PEM, under Settings.
+- **Logs follow the answer.** Send a request and its logs show the lines with its id. api-er picks the value, or you choose one, such as `referenceId`.
+- **Show or hide lines** with a switch before the filter field. Use both at once, and turn one into the other with a click.
+- **Refresh logs** by hand, and choose how often they are looked at.
+- **Use the logs of another request**, without filling them in again.
+- **Telnet messages in parts**: one with `ENQ`, `|` or the like between its parts gets a field for each. Paste a message and it falls apart by itself.
+- **Telnet answers in colour**, with control characters shown by name, such as `ENQ` and `ETX`.
+- **Drag the space** between log columns to make one wider.
+- **A new version** is mentioned in the status bar. api-er asks GitHub once a day and sends nothing about you. Switch it off under Settings, Data.
+- **Less memory**: about 98 MB with its window open, it was 116.
+- Fixed: the ring around a telnet message was cut off at the top.
+
 ## 1.0.0
 
 The first release. A native API client in Rust: one exe, no account, no browser inside.
