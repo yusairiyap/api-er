@@ -130,6 +130,10 @@ pub fn toast_ok(m: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     window.push_notification(gpui_kit::component::notification::Notification::success(m), cx);
 }
 
+pub fn toast_info(m: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    window.push_notification(gpui_kit::component::notification::Notification::info(m), cx);
+}
+
 pub fn toast_err(m: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     window.push_notification(gpui_kit::component::notification::Notification::error(m), cx);
 }

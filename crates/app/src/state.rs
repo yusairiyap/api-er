@@ -1,5 +1,6 @@
 //! App-wide data and the events views use to talk to the shell.
 
+use crate::logs_view::LOGS_TAB;
 use crate::ui::*;
 use api_er_core::complete::{Known, known};
 use api_er_core::cookies::{Cookie, Jar};
@@ -7,7 +8,7 @@ use api_er_core::http::HttpDefaults;
 use api_er_core::logs::Look;
 use api_er_core::oauth::Tokens;
 use api_er_core::past::Past;
-use api_er_core::store::{HistoryEntry, LogSet, RunEntry, Settings, Store};
+use api_er_core::store::{HistoryEntry, KeptLogs, LogSet, RunEntry, Settings, Store};
 use api_er_core::update::{self, Updates};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
@@ -623,5 +624,22 @@ impl AppState {
             }
             self.save_globals(g, cx);
         }
+        for KeptLogs { set, look } in i.logs {
+            let same = |s: &LogSet| s.name == set.name && s.logs == set.logs && self.log_look(&s.id) == look;
+            // Bringing in the same file twice changes nothing.
+            if !self.log_sets.iter().any(same) {
+                let id = new_id();
+                self.save_log_look(&id, look, cx);
+                self.save_log_set(LogSet { id, ..set }, cx);
+            }
+        }
+    }
+
+    /// The saved logs, and those of the Logs tab, to take elsewhere.
+    pub fn kept_logs(&self) -> Vec<KeptLogs> {
+        let tab = LogSet { id: LOGS_TAB.into(), name: "Logs".into(), logs: self.logs.clone() };
+        let tab = Some(tab).into_iter().filter(|t| !t.logs.is_empty());
+        let all = self.log_sets.iter().cloned().chain(tab);
+        all.map(|set| KeptLogs { look: self.log_look(&set.id), set }).collect()
     }
 }

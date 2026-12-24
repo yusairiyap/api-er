@@ -14,11 +14,12 @@ use api_er_core::logs::{
     Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first,
 };
 use api_er_core::store::{LineClick, LogSet};
-use api_er_core::telnet::Shown;
+use api_er_core::telnet::{Shown, spell, spelled, unspell};
 use api_er_core::trace::{self, Found};
 use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, RopeExt as _};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollbarHandle as _;
 use log_lines::{Grip, Touch, above, row_at};
 use std::collections::HashMap;
@@ -100,6 +101,9 @@ fn hint(hide: bool) -> &'static str {
     if hide { "Hide lines with this, then Enter" } else { "Show only lines with this, then Enter" }
 }
 
+/// The names of the colours a chip can have, in the order of `Skin::hues`.
+const HUES: [&str; 6] = ["Blue", "Orange", "Green", "Yellow", "Pink", "Purple"];
+
 /// Room for a scrollbar beside the lines.
 const BAR: Pixels = px(12.);
 
@@ -135,6 +139,8 @@ pub struct LogsView {
     typed: Entity<InputState>,
     /// Entered before. Together with what is typed they make the filter.
     terms: Vec<Term>,
+    /// The one that is being typed again.
+    editing: Option<Term>,
     /// What is typed hides lines instead of picking them.
     hide: bool,
     filter: Filter,
@@ -156,7 +162,7 @@ pub struct LogsView {
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     pace: tokio::sync::watch::Sender<Pace>,
     _pump: Task<()>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 4],
 }
 
 impl EventEmitter<SourcesChanged> for LogsView {}
@@ -168,10 +174,12 @@ impl LogsView {
         let typed = input("", hint(false), window, cx);
         let _subs = [
             cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
-                InputEvent::Change => this.refilter(cx),
+                InputEvent::Change => this.typed(w, cx),
                 InputEvent::PressEnter { .. } => this.enter(w, cx),
                 _ => {}
             }),
+            cx.observe(&typed, |_, t, cx| crate::soft::paint(&t, spelled, cx)),
+            cx.observe_global::<crate::theme::Skin>(|this, cx| crate::soft::paint(&this.typed, spelled, cx)),
             cx.observe(&state(cx), |this, _, cx| {
                 let every = settings(cx).log_every;
                 if this.pace.borrow().every != every {
@@ -202,6 +210,7 @@ impl LogsView {
             shown: vec![],
             typed,
             terms: vec![],
+            editing: None,
             hide: false,
             filter: Filter::default(),
             whose: None,
@@ -238,7 +247,7 @@ impl LogsView {
     }
 
     fn take(&mut self, batch: Vec<LogEvent>, cx: &mut Context<Self>) {
-        let mut fresh = vec![];
+        let mut fresh: Vec<LogLine> = vec![];
         for e in batch {
             match e {
                 LogEvent::Status { source, ok, text, mfa } => {
@@ -247,6 +256,7 @@ impl LogsView {
                 LogEvent::Lines(l) => fresh.extend(l),
             }
         }
+        crate::usage::came(fresh.len(), fresh.iter().map(|l| l.text.len()).sum());
         if self.paused {
             self.held.extend(fresh);
             let extra = self.held.len().saturating_sub(KEEP);
@@ -322,13 +332,13 @@ impl LogsView {
         }
     }
 
-    /// Keep these logs and their filter under a name, in the panel on the left.
-    fn save_as(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves these logs and their filter under the name it is given, and opens that.
+    fn keeper(&self, cx: &App) -> impl Fn(String, &mut App) + use<> {
         let mut look = self.look();
         // What is still being typed belongs to it too.
         look.chips.extend(self.typing(cx).as_ref().map(Chip::from));
         let logs = self.sources.clone();
-        ask_for("Save these logs", "", "Failed payments", "Save", window, cx, move |name, _, cx| {
+        move |name, cx| {
             let set = LogSet { id: new_id(), name, logs: logs.clone() };
             let (id, look) = (set.id.clone(), look.clone());
             state(cx).update(cx, |s, cx| {
@@ -336,7 +346,21 @@ impl LogsView {
                 s.save_log_look(&id, look, cx);
                 s.go(Go::LogSet(id), cx);
             })
+        }
+    }
+
+    /// Keep these logs and their filter under a name, in the panel on the left.
+    fn save_as(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.keeper(cx);
+        ask_for("Save these logs", "", "Failed payments", "Save", window, cx, move |name, _, cx| {
+            keep(name, cx)
         });
+    }
+
+    /// A second tab like this one, saved beside the others.
+    pub fn duplicate(&self, cx: &mut Context<Self>) {
+        let name = state(cx).read(cx).log_set(self.whose()).map_or("Logs".into(), |s| s.name.clone());
+        self.keeper(cx)(format!("{name} copy"), cx);
     }
 
     fn remember(&self, cx: &mut Context<Self>) {
@@ -492,11 +516,38 @@ impl LogsView {
     /// The colour of a term, the same in its chip and in the lines.
     fn hue(&self, term: usize, cx: &App) -> Hsla {
         let k = skin(cx);
-        k.hues.get(term).copied().unwrap_or(k.accent)
+        let picked = self.filter.terms.get(term).and_then(|t| t.hue);
+        k.hues.get(picked.unwrap_or(term)).copied().unwrap_or(k.accent)
     }
 
     fn typing(&self, cx: &App) -> Option<Term> {
-        Term::typed(&self.typed.read(cx).value(), if self.hide { Use::Hide } else { Use::Keep })
+        let text = unspell(&self.typed.read(cx).value());
+        let mut t = Term::typed(&text, if self.hide { Use::Hide } else { Use::Keep })?;
+        if let Some(was) = &self.editing {
+            t.hue = was.hue;
+            if was.how == Use::Mark && !self.hide {
+                t.how = Use::Mark;
+            }
+        }
+        Some(t)
+    }
+
+    /// The filter field changed. It draws nothing for control characters, so they get names.
+    fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (value, at) = (self.typed.read(cx).value(), self.typed.read(cx).cursor());
+        let shown = spell(&value);
+        if shown != value.as_str() {
+            let to = spell(&value[..value.floor_char_boundary(at)]).len().min(shown.len());
+            let to = shown.floor_char_boundary(to);
+            self.typed.update(cx, |t, cx| {
+                t.set_value(shown, window, cx);
+                t.set_selected_range(to..to, cx);
+            });
+        }
+        if value.is_empty() {
+            self.editing = None;
+        }
+        self.refilter(cx);
     }
 
     fn set_hide(&mut self, hide: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -686,8 +737,24 @@ impl LogsView {
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.typing(cx);
         self.terms.extend(new);
+        self.editing = None;
         self.typed.update(cx, |t, cx| t.set_value("", window, cx));
         self.refilter(cx);
+    }
+
+    /// Back into the field, where Enter puts it back as it was.
+    fn edit_term(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.terms.len() {
+            return;
+        }
+        let mut t = self.terms.remove(i);
+        let hide = t.how == Use::Hide;
+        if !hide {
+            t.hue.get_or_insert(i);
+        }
+        self.typed.update(cx, |f, cx| f.set_value(spell(&t.text), window, cx));
+        self.editing = Some(t);
+        self.set_hide(hide, window, cx);
     }
 
     fn add_term(&mut self, text: &str, how: Use, cx: &mut Context<Self>) {
@@ -696,8 +763,8 @@ impl LogsView {
         self.refilter(cx);
     }
 
-    /// One thing entered to look for. A click offers what to do with it.
-    fn term(&self, i: usize, cx: &mut Context<Self>) -> Div {
+    /// One thing entered to look for. A click goes to its lines, a right click offers what to do.
+    fn term(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.terms[i];
         let k = skin(cx);
         let color = if t.how == Use::Hide { k.bad } else { self.hue(i, cx) };
@@ -713,38 +780,74 @@ impl LogsView {
             Use::Mark => (IconName::Highlighter, "Show only these lines instead", Use::Keep),
         };
         let (me, term) = (cx.entity(), t.clone());
-        let menu = Button::new(("term", i)).ghost().xsmall().label(Shown::of(&t.text).text).dropdown_menu(
-            move |m, _, _| {
-                let change = |label: &'static str, f: fn(&mut Term)| {
-                    let me = me.clone();
-                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        me.update(cx, |v, cx| {
-                            v.terms.get_mut(i).into_iter().for_each(f);
-                            v.refilter(cx);
-                        })
-                    })
-                };
+        let hidden = t.how == Use::Hide;
+        let label = Button::new(("term", i))
+            .ghost()
+            .xsmall()
+            .label(Shown::of(&t.text).text)
+            .tip(match (hidden, t.on) {
+                (false, _) => {
+                    "Go to the next line with it, with Shift to the one before. Right click to change it"
+                }
+                (true, true) => "Switch off. Right click to change it",
+                (true, false) => "Switch on. Right click to change it",
+            })
+            .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                if hidden {
+                    // Its lines are not there to go to.
+                    v.terms.get_mut(i).into_iter().for_each(|t| t.on ^= true);
+                    v.refilter(cx);
+                } else {
+                    v.jump(i, e.modifiers().shift, w, cx);
+                }
+            }));
+        let went = self.jumped(&t.text);
+        let hues = k.hues;
+        let now = t.hue.unwrap_or(i);
+        let menu = move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let change = |label: &'static str, f: fn(&mut Term)| {
                 let me = me.clone();
-                m.item(
-                    change("Show only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep),
-                )
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    me.update(cx, |v, cx| {
+                        v.terms.get_mut(i).into_iter().for_each(f);
+                        v.refilter(cx);
+                    })
+                })
+            };
+            let (me, paint) = (me.clone(), me.clone());
+            let m = m
+                .item(change("Show only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep))
                 .item(change("Hide lines with it", |t| t.how = Use::Hide).checked(term.how == Use::Hide))
                 .item(change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark))
                 .separator()
                 .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
-                .item(PopupMenuItem::new("Edit").on_click(move |_, w, cx| {
-                    me.update(cx, |v, cx| {
-                        if i < v.terms.len() {
-                            let t = v.terms.remove(i);
-                            let hide = t.how == Use::Hide;
-                            v.typed.update(cx, |f, cx| f.set_value(t.text, w, cx));
-                            v.set_hide(hide, w, cx);
-                        }
-                    })
-                }))
-            },
-        );
+                .item(
+                    PopupMenuItem::new("Edit")
+                        .on_click(move |_, w, cx| me.update(cx, |v, cx| v.edit_term(i, w, cx))),
+                );
+            if term.how == Use::Hide {
+                return m;
+            }
+            HUES.iter().enumerate().fold(m.separator(), |m, (hue, name)| {
+                let me = paint.clone();
+                m.item(
+                    PopupMenuItem::new(*name)
+                        .icon(
+                            icon(if hue == now { IconName::Check } else { IconName::Palette })
+                                .text_color(hues[hue]),
+                        )
+                        .on_click(move |_, _, cx| {
+                            me.update(cx, |v, cx| {
+                                v.terms.get_mut(i).into_iter().for_each(|t| t.hue = Some(hue));
+                                v.refilter(cx);
+                            })
+                        }),
+                )
+            })
+        };
         h_flex()
+            .id(("chip", i))
+            .test_support()
             .rounded_full()
             .border_1()
             .border_color(color.opacity(0.5))
@@ -759,13 +862,16 @@ impl LogsView {
                     .tip(tip)
                     .on_click(set(other)),
             )
-            .child(menu)
+            .child(label)
+            .children(went.map(|n| div().text_xs().text_color(k.muted).child(n)))
             .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.terms.remove(i);
                     this.refilter(cx);
                 },
             )))
+            .context_menu(menu)
+            .into_any_element()
     }
 
     /// What was entered, by what it does.
@@ -780,7 +886,7 @@ impl LogsView {
                 continue;
             }
             let several = how == Use::Keep && all.iter().filter(|i| self.terms[**i].on).count() > 1;
-            let chips: Vec<Div> = all.into_iter().map(|i| self.term(i, cx)).collect();
+            let chips: Vec<AnyElement> = all.into_iter().map(|i| self.term(i, cx)).collect();
             let me = cx.entity();
             out.push(self.group(name, color, cx).children(chips).when(several, |d| {
                 d.child(segmented(
@@ -2198,5 +2304,102 @@ mod tests {
             assert!(plain.len() > 9 && plain.len().abs_diff(names.len() * 3) <= 3, "{plain} {names:?}");
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_chip_goes_to_its_lines(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-jump", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(700.), px(400.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..2).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        act(cx, &|window, cx| {
+            let start = chrono::Local::now();
+            let line = |i: usize| LogLine {
+                source: "s".into(),
+                origin: "a.log".into(),
+                at: start + chrono::Duration::seconds(i as i64),
+                level: Level::Info,
+                text: match i {
+                    50 | 150 => format!("{}\u{5}0\u{5} {i}", "word ".repeat(60)),
+                    _ => format!("line {i}"),
+                },
+            };
+            view.update(cx, |v, cx| v.push((0..200).map(line).collect(), cx));
+            view.update(cx, |v, cx| v.typed.focus_handle(cx).focus(window, cx));
+        });
+        // What is pasted shows by name, and stands for itself.
+        act(cx, &|window, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("\u{5}0\u{5}".into()));
+            window.press("ctrl-v", cx);
+        });
+        let field =
+            |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).typed.read(cx).value().to_string());
+        assert_eq!(field(cx), "\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a}");
+        cx.update(|cx| assert_eq!(view.read(cx).shown[0].rows.len(), 2));
+        // One Backspace takes a whole name.
+        act(cx, &|window, cx| window.press("backspace", cx));
+        assert_eq!(field(cx), "\u{2039}ENQ\u{203a}0");
+        act(cx, &|window, cx| window.press("ctrl-v", cx));
+        assert_eq!(field(cx), "\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a}");
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.typed.update(cx, |t, cx| t.set_value("", window, cx));
+                v.add_term("\u{5}0\u{5}", Use::Mark, cx);
+            })
+        });
+
+        // A click goes to the newest one, the next click to the one after it, and round again.
+        let at = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let v = view.read(cx);
+                let (g, c) = (&v.scroll[0], &v.shown[0]);
+                assert_eq!(v.selected_text().as_deref(), Some("\u{5}0\u{5}"));
+                assert!(!v.stick && g.offset().x < px(0.), "{:?}", g.offset());
+                let top = super::row_at(&c.sizes, -g.offset().y);
+                (v.jumped("\u{5}0\u{5}").unwrap(), top)
+            })
+        };
+        act(cx, &|window, cx| window.click(("term", 0usize), cx));
+        let (first, top) = at(cx);
+        assert!(first == "1/2" && (35..=49).contains(&top), "{top}");
+        act(cx, &|window, cx| window.click(("term", 0usize), cx));
+        let (second, top) = at(cx);
+        assert!(second == "2/2" && (135..=149).contains(&top), "{top}");
+        act(cx, &|window, cx| window.click(("term", 0usize), cx));
+        assert_eq!(at(cx).0, "1/2");
+
+        // A colour stays through an edit.
+        act(cx, &|_, cx| {
+            view.update(cx, |v, cx| {
+                v.terms[0].hue = Some(4);
+                v.refilter(cx);
+            })
+        });
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!((v.terms[0].hue, v.hue(0, cx)), (Some(4), crate::theme::skin(cx).hues[4]));
+            assert_eq!(Chip::from(&v.terms[0]).term().unwrap().hue, Some(4));
+        });
+        act(cx, &|window, cx| view.update(cx, |v, cx| v.edit_term(0, window, cx)));
+        assert_eq!(field(cx), "\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a}");
+        act(cx, &|window, cx| view.update(cx, |v, cx| v.enter(window, cx)));
+        cx.update(|cx| {
+            let t = &view.read(cx).terms[0];
+            assert_eq!((t.text.as_str(), t.hue, t.how), ("\u{5}0\u{5}", Some(4), Use::Mark));
+        });
     }
 }

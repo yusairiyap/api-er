@@ -1305,6 +1305,58 @@ fn logs_have_a_panel(cx: &mut TestAppContext) {
     assert_eq!(front(cx).page, Page::Logs);
     act(cx, &|w, cx| w.click(("log-row", 2usize), cx));
     assert_eq!(front(cx).page, Page::LogSet(set.clone()));
+    // A copy of its tab is saved too, filter and all.
+    let menu = |cx: &mut TestAppContext, at: Point<Pixels>, item: usize| {
+        act(cx, &|w, cx| {
+            w.pointer_move(at, None, cx);
+            w.pointer_down(at, MouseButton::Right, cx);
+            w.pointer_up(at, MouseButton::Right, cx);
+        });
+        (0..item).for_each(|_| act(cx, &|w, cx| w.press("down", cx)));
+        act(cx, &|w, cx| w.press("enter", cx));
+    };
+    let middle = |cx: &mut TestAppContext, find: &dyn Fn(&Window) -> Point<Pixels>| {
+        cx.update_window(w, |_, w, cx| {
+            w.render_frame(cx);
+            find(w)
+        })
+        .unwrap()
+    };
+    let tab = middle(cx, &|w| {
+        let last = (0..50usize).rev().find_map(|i| w.try_find(("tab", i)));
+        last.unwrap().bounds().center()
+    });
+    menu(cx, tab, 2);
+    let copy = cx.update(|cx| {
+        let s = state(cx).read(cx);
+        let copy = s.log_sets.iter().find(|s| s.name == "Bar without health copy").unwrap();
+        assert_eq!(s.log_look(&copy.id), s.log_look(&set));
+        copy.id.clone()
+    });
+    assert_eq!(front(cx).page, Page::LogSet(copy.clone()));
+    // A right click on a chip has its menu: the fourth switches it off.
+    let chip = middle(cx, &|w| w.find(("chip", 0usize)).bounds().center());
+    menu(cx, chip, 4);
+    cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert!(!s.log_look(&copy).chips[0].on && s.log_look(&set).chips[0].on);
+    });
+    // They travel, and coming back to where they are adds nothing.
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            let all = s.kept_logs();
+            assert_eq!(
+                all.iter().map(|l| &*l.set.name).collect::<Vec<_>>(),
+                ["Bar without health", "Bar without health copy", "Logs"]
+            );
+            let zip = api_er_core::postman::export_zip(&[], &[], &[], &all, false).unwrap();
+            for left in [3, 3] {
+                s.absorb(api_er_core::postman::import("x.zip", &zip).unwrap(), cx);
+                assert_eq!(s.log_sets.len(), left);
+            }
+            assert!(s.kept_logs()[2].set.name == "Logs" && s.kept_logs()[2].set.logs == s.logs);
+        })
+    });
     // Deleted, its tab goes too.
     cx.update(|cx| state(cx).update(cx, |s, cx| s.remove_log_set(&set, cx)));
     cx.run_until_parked();

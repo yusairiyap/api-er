@@ -226,6 +226,15 @@ pub struct LogSet {
     pub logs: Vec<LogSource>,
 }
 
+/// The same with how they were left, for an export.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeptLogs {
+    #[serde(flatten)]
+    pub set: LogSet,
+    #[serde(default)]
+    pub look: crate::logs::Look,
+}
+
 /// What a tab shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

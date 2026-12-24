@@ -245,6 +245,7 @@ pub struct Shell {
     /// The one just closed, while it fades.
     jumped: Option<Entity<Jump>>,
     usage: Option<Entity<crate::usage::Usage>>,
+    flow: Entity<crate::usage::Flow>,
     panes: Vec<Pane>,
     /// Index of the pane that last had attention.
     at: usize,
@@ -300,6 +301,7 @@ impl Shell {
             jump: None,
             jumped: None,
             usage: None,
+            flow: cx.new(crate::usage::Flow::new),
             panes: vec![],
             at: 0,
             hint: None,
@@ -1407,6 +1409,7 @@ impl Shell {
         let el = h_flex()
             .id(("tab", id))
             .test_support()
+            .test_support()
             .relative()
             .group(group)
             .flex_none()
@@ -1478,14 +1481,26 @@ impl Shell {
                         }
                     },
                 ));
-                let m = m.item(act("Duplicate", IconName::Copy, |this, id, _, w, cx| {
-                    let Some((p, t)) = this.find_tab(id) else { return };
-                    if let Content::Request(v) = &this.panes[p].tabs[t].content {
-                        let r = v.read(cx).req.duplicate();
-                        this.open_request(r, w, cx);
-                    }
-                }));
+                let content = |s: &Self| {
+                    s.find_tab(id).map(|(p, t)| {
+                        matches!(s.panes[p].tabs[t].content, Content::Request(_) | Content::Logs(_))
+                    })
+                };
+                // Of the others there is only one.
                 let mut m = m;
+                if content(this.read(cx)) == Some(true) {
+                    m = m.item(act("Duplicate", IconName::Copy, |this, id, _, w, cx| {
+                        let Some((p, t)) = this.find_tab(id) else { return };
+                        match &this.panes[p].tabs[t].content {
+                            Content::Request(v) => {
+                                let r = v.read(cx).req.duplicate();
+                                this.open_request(r, w, cx);
+                            }
+                            Content::Logs(v) => v.clone().update(cx, |v, cx| v.duplicate(cx)),
+                            _ => {}
+                        }
+                    }));
+                }
                 if !pinned {
                     let (mine, others) = {
                         let s = this.read(cx);
@@ -1968,6 +1983,7 @@ impl Shell {
                         .on_click(|_, _, cx| edit(cx, |s| s.scale = 1.)),
                 )
             })
+            .child(self.flow.clone())
             .children(self.usage.clone())
     }
 

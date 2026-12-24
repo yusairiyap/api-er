@@ -1,6 +1,8 @@
 //! What api-er itself takes of the computer, for the corner of the status bar.
 
 use crate::ui::*;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// How often it looks.
@@ -45,6 +47,97 @@ impl Usage {
 fn share(busy: Duration, passed: Duration, cores: usize) -> f64 {
     let all = passed.as_secs_f64() * cores as f64;
     if all > 0. { (busy.as_secs_f64() / all * 100.).min(100.) } else { 0. }
+}
+
+/// Log lines that came in since the last look, and their size.
+static CAME: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+pub fn came(lines: usize, bytes: usize) {
+    CAME[0].fetch_add(lines, Ordering::Relaxed);
+    CAME[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// How fast logs come in. Shows nothing while that is slow.
+#[derive(Default)]
+pub struct Flow {
+    /// What came in each of the last looks. CloudWatch brings lines in bursts, so one look says little.
+    past: VecDeque<(usize, usize, Duration)>,
+    lines: usize,
+    bytes: usize,
+    shows: bool,
+}
+
+impl Flow {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        CAME.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+        cx.spawn(async move |this, cx| {
+            loop {
+                let then = Instant::now();
+                cx.background_executor().timer(EVERY).await;
+                let [lines, bytes] = [0, 1].map(|i| CAME[i].swap(0, Ordering::Relaxed));
+                let passed = then.elapsed().max(EVERY);
+                let done = this.update(cx, |f, cx| {
+                    let was = f.shows;
+                    f.count(lines, bytes, passed);
+                    if was || f.shows {
+                        cx.notify();
+                    }
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self::default()
+    }
+
+    fn count(&mut self, lines: usize, bytes: usize, passed: Duration) {
+        self.past.push_back((lines, bytes, passed));
+        if self.past.len() > 5 {
+            self.past.pop_front();
+        }
+        let passed: Duration = self.past.iter().map(|p| p.2).sum();
+        let each = |n: usize| (n as f64 / passed.as_secs_f64()).round() as usize;
+        self.lines = each(self.past.iter().map(|p| p.0).sum());
+        self.bytes = each(self.past.iter().map(|p| p.1).sum());
+        // It takes more to show up than to stay, so it does not come and go.
+        self.shows = self.lines >= if self.shows { 5 } else { 10 };
+    }
+}
+
+/// `1,234,567`
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Render for Flow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = skin(cx);
+        let tip = format!("New log lines, {} each second", bytes(self.bytes));
+        div().flex_none().when(self.shows, |d| {
+            d.child(
+                h_flex()
+                    .id("log-flow")
+                    .px_2()
+                    .gap_1()
+                    .text_xs()
+                    .child(icon(IconName::ScrollText).xsmall().text_color(k.muted))
+                    .child(div().text_color(k.text).font_family(CODE_FONT).child(thousands(self.lines)))
+                    .child(div().text_color(k.muted).child("lines/s"))
+                    .tip(tip)
+                    .test_support(),
+            )
+        })
+    }
 }
 
 impl Render for Usage {
@@ -108,8 +201,23 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use super::{share, sys};
+    use super::{Flow, share, sys, thousands};
     use std::time::Duration;
+
+    #[test]
+    fn only_a_fast_log_shows_its_pace() {
+        let two = Duration::from_secs(2);
+        let mut f = Flow::default();
+        let mut shows = |lines| {
+            f.count(lines, 0, two);
+            (f.lines, f.shows)
+        };
+        assert_eq!([shows(12), shows(48), shows(0)], [(6, false), (15, true), (10, true)]);
+        // A burst is spread out, and forgotten after a while.
+        let after: Vec<_> = (0..5).map(|_| shows(0)).collect();
+        assert_eq!((after[0], after[4]), ((8, true), (0, false)));
+        assert_eq!([0, 999, 1000, 1234567].map(thousands), ["0", "999", "1,000", "1,234,567"]);
+    }
 
     #[test]
     fn counts_like_task_manager() {

@@ -149,6 +149,81 @@ impl Shown {
     }
 }
 
+/// The brackets around a name in a field.
+const OPEN: char = '\u{2039}';
+const SHUT: char = '\u{203a}';
+
+/// The control character with this name.
+fn of_name(name: &str) -> Option<char> {
+    match NAMES.iter().position(|n| *n == name) {
+        Some(b) => Some(b as u8 as char),
+        None => (name == "DEL").then_some('\u{7f}'),
+    }
+}
+
+/// How control characters look in a one-line field, which draws nothing for them: `‹ENQ›`.
+/// A name that lost a bracket goes away as a whole, so one Backspace removes it.
+pub fn spell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = after;
+        if c == OPEN {
+            let len = after.bytes().take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit()).count();
+            let whole = after[len..].starts_with(SHUT);
+            if whole && of_name(&after[..len]).is_some() {
+                out.push(OPEN);
+                out.push_str(&after[..len]);
+                out.push(SHUT);
+                rest = &after[len + SHUT.len_utf8()..];
+            } else if whole && len < 4 {
+                rest = &after[len + SHUT.len_utf8()..];
+            } else if let Some(n) = (2..=len.min(3)).rev().find(|n| of_name(&after[..*n]).is_some()) {
+                rest = &after[n..];
+            } else {
+                out.push(c);
+            }
+        } else if c == SHUT {
+            match [3, 2]
+                .into_iter()
+                .find(|n| out.get(out.len().wrapping_sub(*n)..).and_then(of_name).is_some())
+            {
+                Some(n) => out.truncate(out.len() - n),
+                None => out.push(c),
+            }
+        } else if c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t') {
+            out.push(OPEN);
+            out.push_str(&name(c as u8));
+            out.push(SHUT);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where the names are in such a text.
+pub fn spelled(s: &str) -> Vec<Range<usize>> {
+    let end = |at: usize| {
+        let name = at + OPEN.len_utf8();
+        let to = name + s[name..].find(SHUT)?;
+        of_name(&s[name..to]).map(|_| at..to + SHUT.len_utf8())
+    };
+    s.match_indices(OPEN).filter_map(|(at, _)| end(at)).collect()
+}
+
+/// The text such a field stands for.
+pub fn unspell(s: &str) -> String {
+    let (mut out, mut from) = (String::with_capacity(s.len()), 0);
+    for r in spelled(s) {
+        out.push_str(&s[from..r.start]);
+        out.extend(of_name(&s[r.start + OPEN.len_utf8()..r.end - SHUT.len_utf8()]));
+        from = r.end;
+    }
+    out + &s[from..]
+}
+
 /// The escapes in a message as it is written, and the byte each one stands for.
 pub fn escapes(s: &str) -> Vec<(Range<usize>, u8)> {
     let mut out = vec![];
@@ -468,6 +543,23 @@ mod tests {
         assert_eq!(text, "CUPENQENQ7\nokCRETXxFF");
         let names: Vec<_> = at.into_iter().map(|r| &text[r]).collect();
         assert_eq!(names, ["ENQ", "ENQ", "CR", "ETX", "xFF"]);
+    }
+
+    #[test]
+    fn a_field_spells_control_characters() {
+        let raw = "\u{5}0\u{5} a\u{1}H\u{7f}";
+        let shown = spell(raw);
+        assert_eq!(shown, "\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a} a\u{2039}SOH\u{203a}H\u{2039}DEL\u{203a}");
+        assert_eq!((spell(&shown), unspell(&shown).as_str()), (shown.clone(), raw));
+        assert_eq!(spelled(&shown).len(), 4);
+        // Without one of its brackets, or a letter, the name goes.
+        for cut in ["a\u{2039}ENQb", "aENQ\u{203a}b", "a\u{2039}EQ\u{203a}b"] {
+            assert_eq!(spell(cut), "ab");
+        }
+        // Brackets of someone else stay, and so do words that are like names.
+        for text in ["\u{2039}hello\u{203a}", "ENQ", "\u{203a} a", "\u{2039}"] {
+            assert_eq!((spell(text), unspell(text)), (text.into(), text.into()));
+        }
     }
 
     #[test]

@@ -14,7 +14,10 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Logs have a panel on the left**: save logs with their filter under a name, and find those of your requests in a group of their own.
 - **A click on a log line** opens it in place, opens it in a popup or only selects text, as you choose above the lines.
 - **Control characters in logs** show by name too. Copying a line copies the characters themselves.
-- **Filter logs by a whole text**: spaces belong to it, so no quotes are needed. Press Enter after each to add another.
+- **Filter logs by a whole text**: spaces belong to it, so no quotes are needed. Press Enter after each to add another. Pasted control characters show by name there too.
+- **Click a filter chip** to go to the next line with it, with Shift to the one before. Right click it to change it or pick its colour.
+- **Saved logs are part of an export**, with their filters.
+- **How fast logs come in** shows in the status bar, once it is more than a few lines a second.
 - **Use the logs of another request**, filter included, without filling them in again.
 - **Telnet messages in parts**: one with `ENQ`, `|` or the like between its parts gets a field for each. Paste a message and it falls apart by itself.
 - **Telnet answers in colour**, with control characters shown by name, such as `ENQ` and `ETX`.

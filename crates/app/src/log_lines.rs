@@ -119,6 +119,16 @@ pub struct Pan {
     from: At,
 }
 
+/// Where a click on a chip went.
+pub struct Jump {
+    text: String,
+    column: usize,
+    line: Rc<LogLine>,
+    /// Which one of how many it was.
+    at: usize,
+    of: usize,
+}
+
 #[derive(Default)]
 pub struct Touch {
     pub open: Vec<Open>,
@@ -129,6 +139,7 @@ pub struct Touch {
     menu: Option<(usize, usize)>,
     /// The last step of a movement that goes on by itself.
     step: Option<Instant>,
+    jump: Option<Jump>,
     /// Goes back to following the newest line once nothing is open or selected.
     pub follow: bool,
 }
@@ -230,6 +241,84 @@ impl LogsView {
         if busy {
             window.request_animation_frame();
         }
+    }
+
+    /// Go to the first line with a term, and from there to the next one.
+    pub fn jump(&mut self, term: usize, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.terms.get(term).cloned() else { return };
+        let mut found = vec![];
+        for (column, c) in self.shown.iter().enumerate() {
+            let has = |row: &usize| term.place(&self.lines[c.rows[*row]].text).is_some();
+            found.extend((0..c.rows.len()).filter(has).map(|row| (column, row)));
+        }
+        // Back at the newest line, it starts again.
+        let on = |j: &Jump| j.text == term.text && !self.stick;
+        let last = self.touch.jump.take().filter(on).and_then(|j| {
+            let same = |(c, r): &(usize, usize)| {
+                *c == j.column && self.line(*c, *r).is_some_and(|l| Rc::ptr_eq(l, &j.line))
+            };
+            found.iter().position(same)
+        });
+        let of = found.len();
+        let at = match last {
+            Some(n) if back => (n + of - 1) % of,
+            Some(n) => (n + 1) % of,
+            None if back => of.saturating_sub(1),
+            None => 0,
+        };
+        let Some(&(column, row)) = found.get(at) else {
+            return toast_info("Not in the lines shown", window, cx);
+        };
+        let Some(line) = self.line(column, row).cloned() else { return };
+        let place = term.place(&line.text).unwrap_or_default();
+        self.touch.selection =
+            Some(Selection { column, from: (line.clone(), place.start), to: (line.clone(), place.end) });
+        self.hold();
+        // Too far into the line to be drawn while it is closed.
+        let open = self.touch.open.iter().any(|o| !o.closing && Rc::ptr_eq(&o.line, &line));
+        if place.end > LINE && !open {
+            self.toggle(column, row, cx);
+        }
+        self.touch.jump = Some(Jump { text: term.text, column, line: line.clone(), at, of });
+        self.show(column, row, &line.text, place, window, cx);
+        cx.notify();
+    }
+
+    /// Where the last click on this chip went, as `2/40`.
+    pub fn jumped(&self, text: &str) -> Option<String> {
+        let j = self.touch.jump.as_ref().filter(|j| j.text == text)?;
+        Some(format!("{}/{}", j.at + 1, j.of))
+    }
+
+    /// Bring a part of a line into view, if it is not there yet.
+    fn show(&self, column: usize, row: usize, text: &str, part: Range<usize>, window: &Window, cx: &App) {
+        let (c, g) = (&self.shown[column], &self.scroll[column]);
+        let (seen, now) = (g.viewport_bounds().size, g.offset());
+        // A third from the start, where there is something to read on both sides.
+        let into = |now: Pixels, from: Pixels, to: Pixels, seen: Pixels, all: Pixels| {
+            if from + now >= px(0.) && to + now <= seen {
+                now
+            } else {
+                (seen / 3. - from).clamp((seen - all).min(px(0.)), px(0.))
+            }
+        };
+        let top = above(&c.sizes, row);
+        let y = into(now.y, top, top + self.row, seen.height, above(&c.sizes, c.sizes.len()));
+        let open = self.touch.open.iter().any(|o| Rc::ptr_eq(&o.line, &self.lines[c.rows[row]]));
+        let x = if open {
+            px(0.)
+        } else {
+            let mono = Theme::global(cx).mono_font_size;
+            let time = if has_time(text) { "" } else { "00:00:00 " };
+            let wide = |to: usize| {
+                let to = text.floor_char_boundary(to.min(LINE));
+                let text = format!("{time}{}", Shown::of(&text[..to]).text).replace(['\n', '\r'], " ");
+                let run = TextRun { len: text.len(), font: font(CODE_FONT), ..Default::default() };
+                window.text_system().shape_line(text.into(), mono, &[run], None).width + window.rem_size()
+            };
+            into(now.x, wide(part.start), wide(part.end), seen.width, c.wide)
+        };
+        g.list.base_handle().set_offset(point(x, y));
     }
 
     /// Room for the text of an opened line.

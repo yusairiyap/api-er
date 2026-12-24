@@ -1,6 +1,7 @@
 //! Import and export in Postman's v2.x format, single files or zip dumps.
 //! Things Postman has no field for travel under an `_apier` key it ignores.
 
+use crate::store::KeptLogs;
 use crate::vars::sync_params_from_url;
 use crate::*;
 use anyhow::{Context as _, Result, bail};
@@ -8,6 +9,8 @@ use serde_json::{Map, Value, json};
 use std::io::{Cursor, Read as _, Write as _};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+/// Holds the saved logs, in a file of their own.
+const LOGS: &str = "_apier_logs";
 const MAX_ENTRY: u64 = 256 << 20;
 
 #[derive(Default, Debug)]
@@ -15,19 +18,24 @@ pub struct Imported {
     pub collections: Vec<Collection>,
     pub environments: Vec<Environment>,
     pub globals: Vec<Var>,
+    pub logs: Vec<KeptLogs>,
     /// Files that were not understood, with the reason.
     pub skipped: Vec<String>,
 }
 
 impl Imported {
     pub fn is_empty(&self) -> bool {
-        self.collections.is_empty() && self.environments.is_empty() && self.globals.is_empty()
+        self.collections.is_empty()
+            && self.environments.is_empty()
+            && self.globals.is_empty()
+            && self.logs.is_empty()
     }
 
     fn absorb(&mut self, o: Imported) {
         self.collections.extend(o.collections);
         self.environments.extend(o.environments);
         self.globals.extend(o.globals);
+        self.logs.extend(o.logs);
         self.skipped.extend(o.skipped);
     }
 
@@ -42,6 +50,7 @@ impl Imported {
             n(self.collections.len(), "collection"),
             n(self.environments.len(), "environment"),
             n(self.globals.len(), "global variable"),
+            n(self.logs.len(), "saved log"),
         ]
         .into_iter()
         .flatten()
@@ -91,7 +100,9 @@ fn import_json(data: &[u8]) -> Result<Imported> {
         Some(inner) if inner.is_object() => inner.clone(),
         _ => v,
     };
-    if v.get("item").is_some() {
+    if let Some(logs) = v.get(LOGS) {
+        out.logs = serde_json::from_value(logs.clone()).context("Cannot read the saved logs")?;
+    } else if v.get("item").is_some() {
         out.collections.push(collection_in(&v));
     } else if v.get("values").is_some_and(Value::is_array) {
         let vars = vars_in(&v["values"]);
@@ -600,6 +611,7 @@ pub fn export_zip(
     collections: &[Collection],
     environments: &[Environment],
     globals: &[Var],
+    logs: &[KeptLogs],
     secrets: bool,
 ) -> Result<Vec<u8>> {
     let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
@@ -625,6 +637,9 @@ pub fn export_zip(
     }
     if !globals.is_empty() {
         add("globals.json".into(), export_globals(globals, secrets))?;
+    }
+    if !logs.is_empty() {
+        add("logs.json".into(), serde_json::to_string_pretty(&json!({ LOGS: logs }))?)?;
     }
     Ok(z.finish()?.into_inner())
 }
@@ -652,6 +667,27 @@ mod tests {
                          "originalRequest": {"method": "POST", "url": {"raw": "{{url}}/o/42"}}}]}]},
         {"name": "Ping", "request": "http://h/ping"}
       ]}"#;
+
+    #[test]
+    fn saved_logs_travel_too() {
+        use crate::logs::{Chip, Look, Term, Use};
+        let kind = LogKind::CloudWatch {
+            profile: "shop".into(),
+            region: "eu-west-1".into(),
+            groups: vec!["/till".into()],
+            query: "fields @message".into(),
+            minutes: 5,
+        };
+        let logs = vec![LogSource { id: "l".into(), name: "Till".into(), kind }];
+        let mut term = Term::typed("\u{5}0", Use::Mark).unwrap();
+        term.hue = Some(4);
+        let look = Look { off: vec!["l".into()], chips: vec![Chip::from(&term)], ..Default::default() };
+        let set = crate::store::LogSet { id: "s".into(), name: "Failed payments".into(), logs };
+        let all = [KeptLogs { set, look }];
+        let i = import("x.zip", &export_zip(&[], &[], &[], &all, false).unwrap()).unwrap();
+        assert_eq!((i.logs.as_slice(), i.summary().as_str()), (&all[..], "1 saved log"));
+        assert!(import("x.json", br#"{"_apier_logs": [{"id": 1}]}"#).is_err());
+    }
 
     #[test]
     fn reads_postman_v21() {
@@ -692,14 +728,14 @@ mod tests {
         e.vars = vec![Var::new("a", "1"), Var { secret: true, ..Var::new("k", "s3cret") }];
         let g = vec![Var::new("g", "9")];
 
-        let z = export_zip(&[c.clone()], &[e.clone()], &g, true).unwrap();
+        let z = export_zip(&[c.clone()], &[e.clone()], &g, &[], true).unwrap();
         let back = import("w.zip", &z).unwrap();
         assert_eq!(shape(&back.collections[0]), shape(&c));
         assert_eq!(back.environments[0].vars, e.vars);
         assert_eq!(back.globals, g);
         assert!(back.skipped.is_empty());
 
-        let z = export_zip(&[c], &[e], &g, false).unwrap();
+        let z = export_zip(&[c], &[e], &g, &[], false).unwrap();
         assert_eq!(import("w.zip", &z).unwrap().environments[0].vars[1].value, "");
     }
 

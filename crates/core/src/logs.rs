@@ -144,6 +144,8 @@ pub struct Term {
     pub text: String,
     pub how: Use,
     pub on: bool,
+    /// Which of the chart colours it has, if someone chose one.
+    pub hue: Option<usize>,
     find: Regex,
 }
 
@@ -151,13 +153,18 @@ impl Term {
     /// A plain text, whatever signs are in it.
     pub fn plain(text: &str, how: Use) -> Option<Self> {
         let find = RegexBuilder::new(&regex::escape(text)).case_insensitive(true).build().ok()?;
-        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, find })
+        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, find })
     }
 
     fn pattern(text: &str, how: Use) -> Option<Self> {
         let p = text.strip_prefix('/')?.strip_suffix('/').filter(|p| !p.is_empty())?;
         let find = RegexBuilder::new(p).case_insensitive(true).build().ok()?;
-        Some(Self { text: text.into(), how, on: true, find })
+        Some(Self { text: text.into(), how, on: true, hue: None, find })
+    }
+
+    /// The first place in a text.
+    pub fn place(&self, text: &str) -> Option<Range<usize>> {
+        self.find.find(text).map(|m| m.range())
     }
 
     /// What someone typed, spaces and all: one text to find as it is, or a `/pattern/`.
@@ -174,19 +181,21 @@ pub struct Chip {
     pub on: bool,
     #[serde(default)]
     pub pattern: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<usize>,
 }
 
 impl From<&Term> for Chip {
     fn from(t: &Term) -> Self {
         let pattern = t.find.as_str() != regex::escape(&t.text);
-        Self { text: t.text.clone(), how: t.how, on: t.on, pattern }
+        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue }
     }
 }
 
 impl Chip {
     pub fn term(&self) -> Option<Term> {
         let make = if self.pattern { Term::pattern } else { Term::plain };
-        make(&self.text, self.how).map(|t| Term { on: self.on, ..t })
+        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, ..t })
     }
 }
 

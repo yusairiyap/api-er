@@ -34,9 +34,7 @@ pub fn import_files(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
             let _ = cx.update(|w, cx| {
                 for (name, r) in done {
                     match r {
-                        Ok(i) if i.is_empty() => {
-                            toast_err(format!("{name}: no collection or environment found"), w, cx)
-                        }
+                        Ok(i) if i.is_empty() => toast_err(format!("{name}: nothing to import found"), w, cx),
                         Ok(i) => {
                             toast_ok(i.summary(), w, cx);
                             state(cx).update(cx, |s, cx| s.absorb(i, cx));
@@ -69,11 +67,12 @@ pub fn export_env(e: &Environment, window: &mut Window, cx: &mut App) {
 struct ExportForm {
     off: Vec<Id>,
     globals: bool,
+    logs: bool,
     secrets: bool,
 }
 
 pub fn export(window: &mut Window, cx: &mut App) {
-    let form = cx.new(|_| ExportForm { off: vec![], globals: true, secrets: false });
+    let form = cx.new(|_| ExportForm { off: vec![], globals: true, logs: true, secrets: false });
     window.open_dialog(cx, move |d, _, _| {
         let f = form.clone();
         d.title("Export")
@@ -91,7 +90,8 @@ pub fn export(window: &mut Window, cx: &mut App) {
                     s.collections.iter().filter(|c| !f.off.contains(&c.root.id)).cloned().collect();
                 let e: Vec<_> = s.environments.iter().filter(|e| !f.off.contains(&e.id)).cloned().collect();
                 let g = if f.globals { s.globals.clone() } else { vec![] };
-                match postman::export_zip(&c, &e, &g, f.secrets) {
+                let l = if f.logs { s.kept_logs() } else { vec![] };
+                match postman::export_zip(&c, &e, &g, &l, f.secrets) {
                     Ok(zip) => save_file("api-er-export.zip", zip, w, cx),
                     Err(e) => toast_err(format!("{e:#}"), w, cx),
                 }
@@ -152,7 +152,19 @@ impl Render for ExportForm {
                                 cx.notify();
                             },
                         )),
-                    )),
+                    ))
+                    .when(!s.kept_logs().is_empty(), |d| {
+                        d.child(row(
+                            IconName::ScrollText,
+                            "Saved logs and their filters".into(),
+                            Checkbox::new("logs").checked(self.logs).on_click(cx.listener(
+                                |this, v: &bool, _, cx| {
+                                    this.logs = *v;
+                                    cx.notify();
+                                },
+                            )),
+                        ))
+                    }),
             )
             .child(
                 Switch::new("secrets")
@@ -163,7 +175,12 @@ impl Render for ExportForm {
                         cx.notify();
                     })),
             )
-            .child(div().text_xs().text_color(k.muted).child("The files inside also open in Postman."))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(k.muted)
+                    .child("Collections, environments and globals also open in Postman."),
+            )
     }
 }
 
