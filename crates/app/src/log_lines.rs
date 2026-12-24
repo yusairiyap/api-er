@@ -290,6 +290,13 @@ impl LogsView {
         Some(format!("{}/{}", j.at + 1, j.of))
     }
 
+    /// The colour of the chip that led to this line, until something else is selected.
+    pub fn found(&self, line: &Rc<LogLine>, cx: &App) -> Option<Hsla> {
+        let j = self.touch.jump.as_ref().filter(|j| Rc::ptr_eq(&j.line, line))?;
+        self.touch.selection.as_ref().filter(|s| Rc::ptr_eq(&s.from.0, line))?;
+        Some(self.hue(self.terms.iter().position(|t| t.text == j.text)?, cx))
+    }
+
     /// Bring a part of a line into view, if it is not there yet.
     fn show(&self, column: usize, row: usize, text: &str, part: Range<usize>, window: &Window, cx: &App) {
         let (c, g) = (&self.shown[column], &self.scroll[column]);
@@ -688,11 +695,16 @@ impl LogsView {
             Level::Warn => Some(k.warn.opacity(0.08)),
             _ => None,
         };
+        let found = self.found(&l, cx);
+        let ring = found.map(|c| {
+            div().absolute().inset_0().rounded(px(6.)).border_2().border_color(c).bg(c.opacity(0.14))
+        });
         let Some(open) = open else {
             return Some(
                 h_flex()
                     .id(row)
                     .test_support()
+                    .relative()
                     .w(self.shown[ix].wide)
                     .min_w_full()
                     .gap_2()
@@ -701,6 +713,7 @@ impl LogsView {
                     .whitespace_nowrap()
                     .when_some(tint, |d, t| d.bg(t))
                     .hover(|d| d.bg(k.raised))
+                    .children(ring)
                     .child(mark.h(relative(0.7)))
                     .when(!has_time(&l.text), |d| {
                         let time = l.at.format("%H:%M:%S").to_string();
@@ -735,6 +748,7 @@ impl LogsView {
             div()
                 .id(row)
                 .test_support()
+                .relative()
                 .w(seen)
                 .h_full()
                 .ml(-grip.offset().x)
@@ -742,6 +756,7 @@ impl LogsView {
                 .rounded(px(8.))
                 .bg(k.raised)
                 .when_some(tint, |d, t| d.border_1().border_color(t.opacity(0.5)))
+                .children(ring)
                 .child(head)
                 .child(
                     text.ml(PAD)

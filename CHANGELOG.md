@@ -15,7 +15,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **A click on a log line** opens it in place, opens it in a popup or only selects text, as you choose above the lines.
 - **Control characters in logs** show by name too. Copying a line copies the characters themselves.
 - **Filter logs by a whole text**: spaces belong to it, so no quotes are needed. Press Enter after each to add another. Pasted control characters show by name there too.
-- **Click a filter chip** to go to the next line with it, with Shift to the one before. Right click it to change it or pick its colour.
+- **Click a filter chip** to go to the next line with it, with Shift to the one before. That line gets a frame in the colour of the chip. Right click it to change it or pick its colour.
 - **Saved logs are part of an export**, with their filters.
 - **How fast logs come in** shows in the status bar, once it is more than a few lines a second.
 - **Use the logs of another request**, filter included, without filling them in again.
