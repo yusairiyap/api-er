@@ -26,6 +26,18 @@ pub enum Look {
     Dark,
 }
 
+/// What a click on a line of a log does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineClick {
+    /// Nothing but selecting text.
+    Select,
+    /// Opens it where it is.
+    #[default]
+    Open,
+    Popup,
+}
+
 /// Simple hides tools, it never disables data: switching back shows everything again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -124,6 +136,7 @@ pub struct Settings {
     pub history_limit: usize,
     /// How often the logs look for new lines.
     pub log_every: Every,
+    pub log_click: LineClick,
     /// Offer values sent before in the fields for headers and variables.
     pub past_values: bool,
     pub redact_logs: bool,
@@ -171,6 +184,7 @@ impl Default for Settings {
             updates: true,
             history_limit: 200,
             log_every: Every::Usual,
+            log_click: LineClick::default(),
             past_values: true,
             redact_logs: true,
             secret_buttons: false,
@@ -204,6 +218,14 @@ impl Settings {
     }
 }
 
+/// Logs saved under a name. How they are left, filter and all, is kept like that of a request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogSet {
+    pub id: Id,
+    pub name: String,
+    pub logs: Vec<LogSource>,
+}
+
 /// What a tab shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +237,8 @@ pub enum Page {
     Environment(Option<Id>),
     Runner(Id),
     Logs,
+    /// Saved logs.
+    LogSet(Id),
     Cookies,
     Settings,
 }

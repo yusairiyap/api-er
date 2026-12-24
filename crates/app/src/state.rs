@@ -7,7 +7,7 @@ use api_er_core::http::HttpDefaults;
 use api_er_core::logs::Look;
 use api_er_core::oauth::Tokens;
 use api_er_core::past::Past;
-use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
+use api_er_core::store::{HistoryEntry, LogSet, RunEntry, Settings, Store};
 use api_er_core::update::{self, Updates};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
@@ -37,6 +37,10 @@ pub enum Go {
     /// Run this collection or folder. `None` shows the list to pick from.
     Runner(Option<Id>),
     Logs,
+    /// Saved logs.
+    LogSet(Id),
+    /// A request, at its logs.
+    RequestLogs(Id),
     Cookies,
     Settings,
     Import,
@@ -61,7 +65,9 @@ pub struct AppState {
     /// Variables as scripts left them, by name. They are not worth offering again.
     scripted: HashMap<String, String>,
     pub logs: Vec<LogSource>,
-    /// How the logs of each request were left, and those of the Logs tab.
+    /// Logs saved under a name, in order.
+    pub log_sets: Vec<LogSet>,
+    /// How the logs of each request were left, those of the Logs tab, and saved ones.
     log_looks: HashMap<Id, Look>,
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
@@ -99,6 +105,7 @@ pub fn init(store: Store, cx: &mut App) {
         past: store.load("past"),
         scripted: HashMap::new(),
         logs: store.load("logs"),
+        log_sets: store.load("log_sets"),
         log_looks: store.load("log_looks"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
@@ -411,6 +418,29 @@ impl AppState {
         self.logs = v;
         let r = self.store.save("logs", &self.logs);
         self.check(r, cx);
+    }
+
+    pub fn log_set(&self, id: &str) -> Option<&LogSet> {
+        self.log_sets.iter().find(|s| s.id == id)
+    }
+
+    /// Adds it, or changes the one that has its id.
+    pub fn save_log_set(&mut self, set: LogSet, cx: &mut Context<Self>) {
+        self.log_sets.retain(|s| s.id != set.id);
+        self.log_sets.push(set);
+        self.log_sets.sort_by_key(|s| s.name.to_lowercase());
+        let r = self.store.save("log_sets", &self.log_sets);
+        self.check(r, cx);
+        cx.notify();
+    }
+
+    pub fn remove_log_set(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.log_sets.retain(|s| s.id != id);
+        let r = self.store.save("log_sets", &self.log_sets);
+        self.check(r, cx);
+        self.save_log_look(id, Look::default(), cx);
+        cx.emit(Go::Refresh);
+        cx.notify();
     }
 
     pub fn log_look(&self, of: &str) -> Look {

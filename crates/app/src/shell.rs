@@ -14,7 +14,7 @@ use crate::state::{Go, settings, state};
 use crate::transfer;
 use crate::ui::*;
 use crate::wizard::{Finished, Wizard};
-use api_er_core::store::{GroupState, Page, PaneState, Session, Splits, TabState};
+use api_er_core::store::{GroupState, LogSet, Page, PaneState, Session, Splits, TabState};
 use api_er_core::{Id, Request, update};
 use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::{TitleBar, h_resizable, v_resizable};
@@ -527,6 +527,20 @@ impl Shell {
                 }));
                 Content::Logs(v)
             }
+            Page::LogSet(id) => {
+                let sources = st.read(cx).log_set(&id)?.logs.clone();
+                let v = cx.new(|cx| LogsView::new(sources, w, cx));
+                v.update(cx, |v, cx| v.recall(&id, w, cx));
+                _subs.push(cx.subscribe(&v, move |_, _, e: &SourcesChanged, cx| {
+                    let logs = e.0.clone();
+                    state(cx).update(cx, |s, cx| {
+                        if let Some(set) = s.log_set(&id).cloned() {
+                            s.save_log_set(LogSet { logs, ..set }, cx);
+                        }
+                    });
+                }));
+                Content::Logs(v)
+            }
             Page::Cookies => Content::Cookies(cx.new(|cx| CookiesView::new(w, cx))),
             Page::Settings => Content::Settings(cx.new(|cx| SettingsView::new(w, cx))),
         };
@@ -553,7 +567,10 @@ impl Shell {
                 let (page, order) = (Page::Runner(v.folder.clone()), v.order().to_vec());
                 return TabState { page, order, pinned: t.pinned, ..Default::default() };
             }
-            Content::Logs(_) => Page::Logs,
+            Content::Logs(v) => match v.read(cx).whose() {
+                LOGS_TAB => Page::Logs,
+                id => Page::LogSet(id.into()),
+            },
             Content::Cookies(_) => Page::Cookies,
             Content::Settings(_) => Page::Settings,
         };
@@ -603,11 +620,27 @@ impl Shell {
                 }
             }
             Go::Logs => self.show(
-                |c, _| matches!(c, Content::Logs(_)),
+                |c, cx| matches!(c, Content::Logs(v) if v.read(cx).whose() == LOGS_TAB),
                 |this, w, cx| this.page_tab(Page::Logs, w, cx),
                 window,
                 cx,
             ),
+            Go::LogSet(id) => self.show(
+                |c, cx| matches!(c, Content::Logs(v) if v.read(cx).whose() == id),
+                |this, w, cx| this.page_tab(Page::LogSet(id.clone()), w, cx),
+                window,
+                cx,
+            ),
+            Go::RequestLogs(id) => {
+                let Some(r) = state(cx).read(cx).saved(&id).cloned() else { return };
+                self.open_request(r, window, cx);
+                if let Some(Content::Request(v)) = self.active().cloned() {
+                    v.update(cx, |v, cx| {
+                        v.open_section("Logs", window, cx);
+                        cx.notify();
+                    });
+                }
+            }
             Go::Cookies => self.show(
                 |c, _| matches!(c, Content::Cookies(_)),
                 |this, w, cx| this.page_tab(Page::Cookies, w, cx),
@@ -624,6 +657,17 @@ impl Shell {
             Go::Export => transfer::export(window, cx),
             Go::Wizard => self.open_wizard(window, cx),
             Go::Refresh => {
+                let s = state(cx).read(cx);
+                let gone = |t: &&Tab| match &t.content {
+                    Content::Logs(v) => {
+                        let id = v.read(cx).whose();
+                        id != LOGS_TAB && s.log_set(id).is_none()
+                    }
+                    _ => false,
+                };
+                let gone: Vec<usize> =
+                    self.panes.iter().flat_map(|p| &p.tabs).filter(gone).map(|t| t.id).collect();
+                gone.into_iter().for_each(|id| self.drop_tab(id, cx));
                 for t in self.panes.iter().flat_map(|p| &p.tabs) {
                     if let Content::Request(v) = &t.content {
                         // The request that sent this may still be mid-update.
@@ -1025,6 +1069,7 @@ impl Shell {
             Some(Content::Request(v)) => Some(v.read(cx).req.id.clone()),
             Some(Content::Folder(v)) => Some(v.read(cx).id.clone()),
             Some(Content::Runner(v)) => Some(v.read(cx).folder.clone()),
+            Some(Content::Logs(v)) => Some(v.read(cx).whose().into()),
             _ => None,
         };
         if let Some(Content::Request(v)) = self.active()
@@ -1245,8 +1290,21 @@ impl Shell {
             .when(s.tools.history, |d| d.child(pick("History", IconName::Clock, Side::History)))
             .when(s.tools.runner, |d| d.child(pick("Runner", IconName::ListChecks, Side::Runner)))
             .when(s.tools.logs, |d| {
-                let on = matches!(here, Some(Content::Logs(_)));
-                d.child(go("Logs", IconName::ScrollText, on, Go::Logs))
+                let on = s.sidebar_open && side == Side::Logs;
+                let at_logs = matches!(here, Some(Content::Logs(_)));
+                let el =
+                    button("Logs", IconName::ScrollText, on).on_click(cx.listener(move |this, _, _, cx| {
+                        this.sidebar.update(cx, |s, cx| {
+                            s.side = Side::Logs;
+                            cx.notify();
+                        });
+                        edit(cx, |s| s.sidebar_open = !on);
+                        if !on && !at_logs {
+                            state(cx).update(cx, |s, cx| s.go(Go::Logs, cx));
+                        }
+                        cx.notify();
+                    }));
+                d.child(lit("Logs", on, el, cx))
             })
             .when(s.tools.cookies, |d| {
                 let on = matches!(here, Some(Content::Cookies(_)));
@@ -1284,7 +1342,10 @@ impl Shell {
                     Content::Folder(v) => (v.read(cx).title(cx), IconName::Folder),
                     Content::Env(v) => (v.read(cx).title(cx), IconName::Layers),
                     Content::Runner(v) => (v.read(cx).title.clone(), IconName::ListChecks),
-                    Content::Logs(_) => ("Logs".into(), IconName::ScrollText),
+                    Content::Logs(v) => {
+                        let set = state(cx).read(cx).log_set(v.read(cx).whose());
+                        (set.map_or("Logs".into(), |s| s.name.clone()), IconName::ScrollText)
+                    }
                     Content::Cookies(_) => ("Cookies".into(), IconName::Cookie),
                     _ => ("Settings".into(), IconName::Settings),
                 };

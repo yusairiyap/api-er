@@ -1,5 +1,8 @@
 //! Left panel: collections, environments, history and what can be run.
 
+#[path = "log_list.rs"]
+mod log_list;
+
 use crate::state::{Go, settings, state};
 use crate::ui::*;
 use api_er_core::store::{HistoryEntry, RunEntry, RunLine};
@@ -12,6 +15,7 @@ pub enum Side {
     Environments,
     History,
     Runner,
+    Logs,
 }
 
 pub struct Sidebar {
@@ -643,7 +647,7 @@ impl Sidebar {
 
     /// Whether a group of the history is open: its two halves are at first, a run is not.
     fn is_open(&self, id: &str) -> bool {
-        [REQUESTS, RUNS].contains(&id) != self.turned.contains(id)
+        [REQUESTS, RUNS, log_list::SAVED, log_list::BESIDE].contains(&id) != self.turned.contains(id)
     }
 
     fn history(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -887,6 +891,7 @@ impl Render for Sidebar {
             Side::Environments => self.environments(cx),
             Side::History => self.history(cx),
             Side::Runner => self.runner(cx),
+            Side::Logs => self.logs(cx),
         };
         v_flex()
             .size_full()

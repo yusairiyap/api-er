@@ -40,7 +40,8 @@ crates/app    the window
   peek.rs       the value of a variable under the pointer, for every field drawn by suggest.rs
   request_view.rs response_view.rs   a request tab; repeat.rs sends it many times
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
-  log_lines.rs  the lines inside logs_view.rs: opened in place, selected like text, panned
+  log_lines.rs  the lines inside logs_view.rs: opened in place or in a popup, selected like text, panned
+  log_list.rs   the logs in the left panel: saved ones and those beside requests
   float.rs      menus and tooltips: ours, so they are themed and fade out too
   env_menu.rs   the environment picker with its search
   zoom.rs       Ctrl with +, - or the wheel over an editor, an answer or a log: the size of that text

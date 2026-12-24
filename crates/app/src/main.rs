@@ -95,6 +95,7 @@ icon_assets!(
         Sparkles,
         SquareDashed,
         SunMoon,
+        TextCursor,
         Timer,
         Trash,
         Undo2,

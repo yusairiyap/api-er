@@ -6,7 +6,7 @@ use crate::theme::{ACCENTS, BASES, Skin};
 use crate::ui::*;
 use crate::zoom::{LEAST, MOST};
 use api_er_core::certs::ClientCert;
-use api_er_core::store::{Look, Mode, Settings, Tools};
+use api_er_core::store::{LineClick, Look, Mode, Settings, Tools};
 use api_er_core::update;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -637,6 +637,21 @@ impl Render for SettingsView {
                 .child(row(
                     "Response on the right",
                     toggle("side", s.side_by_side, |s, v| s.side_by_side = v),
+                ))
+                .child(row(
+                    "Click on a log line",
+                    segmented(
+                        "log-click",
+                        [
+                            (LineClick::Select, "Selects".into()),
+                            (LineClick::Open, "Opens it here".into()),
+                            (LineClick::Popup, "Opens a popup".into()),
+                        ],
+                        s.log_click,
+                        cx,
+                        |v, _, cx| edit(cx, |s| s.log_click = v),
+                    )
+                    .into_any_element(),
                 )),
             Group::Tools => page.child(mode_picker(cx)).child(h_flex().flex_wrap().gap_2().children(
                 tools.into_iter().map(|(name, i, on, set)| {

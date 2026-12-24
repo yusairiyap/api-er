@@ -7,12 +7,14 @@ mod log_lines;
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
 use crate::mood::{Mood, mood};
-use crate::state::{settings, state};
+use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::logs::{
     Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first,
 };
+use api_er_core::store::{LineClick, LogSet};
+use api_er_core::telnet::Shown;
 use api_er_core::trace::{self, Found};
 use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -50,6 +52,13 @@ const EVERY: [(Every, &str, &str); 8] = [
     (Every::Hand, "By hand", "Only when I refresh"),
 ];
 
+/// What a click on a line can do.
+pub const CLICKS: [(LineClick, IconName, &str); 3] = [
+    (LineClick::Select, IconName::TextCursor, "Only select text"),
+    (LineClick::Open, IconName::Rows2, "Open the line in place"),
+    (LineClick::Popup, IconName::AppWindow, "Open the line in a popup"),
+];
+
 /// Where the state of the Logs tab is kept, beside those of the requests.
 pub const LOGS_TAB: &str = "logs";
 
@@ -78,7 +87,12 @@ fn lenders(here: &[LogSource], cx: &App) -> Vec<Lent> {
         })
     });
     let tab = [Lent { id: LOGS_TAB.into(), name: "Logs tab".into(), logs: new(&st.logs) }];
-    tab.into_iter().chain(requests).filter(|l| !l.logs.is_empty()).collect()
+    let saved = st.log_sets.iter().map(|s| Lent {
+        id: s.id.clone(),
+        name: format!("Saved / {}", s.name),
+        logs: new(&s.logs),
+    });
+    tab.into_iter().chain(saved).chain(requests).filter(|l| !l.logs.is_empty()).collect()
 }
 
 /// What an empty filter field says.
@@ -292,16 +306,42 @@ impl LogsView {
         self.refilter(cx);
     }
 
-    fn remember(&self, cx: &mut Context<Self>) {
-        let Some(whose) = &self.whose else { return };
-        let look = Look {
+    /// The request or saved logs these belong to, or [`LOGS_TAB`].
+    pub fn whose(&self) -> &str {
+        self.whose.as_deref().unwrap_or(LOGS_TAB)
+    }
+
+    fn look(&self) -> Look {
+        Look {
             off: self.hidden.clone(),
             chips: self.terms.iter().map(Chip::from).collect(),
             any: self.filter.any,
             min: self.filter.min,
             split: self.split,
             hide: self.hide,
-        };
+        }
+    }
+
+    /// Keep these logs and their filter under a name, in the panel on the left.
+    fn save_as(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut look = self.look();
+        // What is still being typed belongs to it too.
+        look.chips.extend(self.typing(cx).as_ref().map(Chip::from));
+        let logs = self.sources.clone();
+        ask_for("Save these logs", "", "Failed payments", "Save", window, cx, move |name, _, cx| {
+            let set = LogSet { id: new_id(), name, logs: logs.clone() };
+            let (id, look) = (set.id.clone(), look.clone());
+            state(cx).update(cx, |s, cx| {
+                s.save_log_set(set, cx);
+                s.save_log_look(&id, look, cx);
+                s.go(Go::LogSet(id), cx);
+            })
+        });
+    }
+
+    fn remember(&self, cx: &mut Context<Self>) {
+        let Some(whose) = &self.whose else { return };
+        let look = self.look();
         // New lines come this way too, and change nothing.
         if state(cx).read(cx).log_look(whose) != look {
             state(cx).update(cx, |s, cx| s.save_log_look(whose, look, cx));
@@ -455,8 +495,8 @@ impl LogsView {
         k.hues.get(term).copied().unwrap_or(k.accent)
     }
 
-    fn typing(&self, cx: &App) -> Vec<Term> {
-        Term::parse_as(&self.typed.read(cx).value(), if self.hide { Use::Hide } else { Use::Keep })
+    fn typing(&self, cx: &App) -> Option<Term> {
+        Term::typed(&self.typed.read(cx).value(), if self.hide { Use::Hide } else { Use::Keep })
     }
 
     fn set_hide(&mut self, hide: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,6 +566,23 @@ impl LogsView {
                         })
                     }),
             )
+    }
+
+    /// Chooses what a click on a line does.
+    fn click_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let now = settings(cx).log_click;
+        let sign = CLICKS.iter().find(|c| c.0 == now).map_or(IconName::Rows2, |c| c.1);
+        tool("click", sign, "What a click on a line does").dropdown_menu(move |m, _, _| {
+            CLICKS.iter().fold(m, |m, (to, sign, name)| {
+                let to = *to;
+                m.item(
+                    PopupMenuItem::new(*name)
+                        .icon(icon(*sign))
+                        .checked(to == now)
+                        .on_click(move |_, _, cx| crate::settings_view::edit(cx, |s| s.log_click = to)),
+                )
+            })
+        })
     }
 
     /// What is followed, with a menu to follow something else.
@@ -656,8 +713,8 @@ impl LogsView {
             Use::Mark => (IconName::Highlighter, "Show only these lines instead", Use::Keep),
         };
         let (me, term) = (cx.entity(), t.clone());
-        let menu =
-            Button::new(("term", i)).ghost().xsmall().label(t.text.clone()).dropdown_menu(move |m, _, _| {
+        let menu = Button::new(("term", i)).ghost().xsmall().label(Shown::of(&t.text).text).dropdown_menu(
+            move |m, _, _| {
                 let change = |label: &'static str, f: fn(&mut Term)| {
                     let me = me.clone();
                     PopupMenuItem::new(label).on_click(move |_, _, cx| {
@@ -678,16 +735,15 @@ impl LogsView {
                 .item(PopupMenuItem::new("Edit").on_click(move |_, w, cx| {
                     me.update(cx, |v, cx| {
                         if i < v.terms.len() {
-                            let mut t = v.terms.remove(i);
+                            let t = v.terms.remove(i);
                             let hide = t.how == Use::Hide;
-                            // The switch in front of the field says it.
-                            t.how = Use::Keep;
-                            v.typed.update(cx, |f, cx| f.set_value(t.typed(), w, cx));
+                            v.typed.update(cx, |f, cx| f.set_value(t.text, w, cx));
                             v.set_hide(hide, w, cx);
                         }
                     })
                 }))
-            });
+            },
+        );
         h_flex()
             .rounded_full()
             .border_1()
@@ -877,7 +933,7 @@ impl Render for LogsView {
                                     .id("filter")
                                     .flex_1()
                                     .min_w_0()
-                                    .tip("Words, \"a phrase\" or /a pattern/")
+                                    .tip("Any text, spaces included, or /a pattern/")
                                     .child(
                                         entry(&self.typed).small().cleanable(true).prefix(
                                             icon(if self.hide {
@@ -943,6 +999,11 @@ impl Render for LogsView {
                             cx.notify();
                         })),
                     )
+                    .child(
+                        tool("save-logs", IconName::Save, "Save these logs with their filter")
+                            .on_click(cx.listener(|this, _, w, cx| this.save_as(w, cx))),
+                    )
+                    .child(self.click_menu(cx))
                     .child(
                         tool("collapse", IconName::ChevronsDownUp, "Collapse all")
                             .disabled(!self.any_open())
@@ -1545,8 +1606,10 @@ impl Render for SourceForm {
 mod tests {
     use super::{LogsView, SourceForm, Use};
     use api_er_core::logs::{Chip, Every, Level, LogLine, Look, Term};
+    use api_er_core::store::LineClick;
     use api_er_core::{Collection, Follow, Item, LogKind, LogSource, Request, Response};
     use gpui_kit::base::{Root, ScrollbarHandle as _};
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, point, px, size};
 
@@ -1691,6 +1754,16 @@ mod tests {
             });
             (0..2).for_each(|_| window.render_frame(cx));
 
+            // A click can also do nothing, or open a popup.
+            crate::settings_view::edit(cx, |s| s.log_click = LineClick::Select);
+            click(at(window, 6, 100.), window, cx);
+            assert!(!view.read(cx).any_open() && !window.has_active_dialog(cx));
+            crate::settings_view::edit(cx, |s| s.log_click = LineClick::Popup);
+            click(at(window, 6, 100.), window, cx);
+            assert!(!view.read(cx).any_open() && window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            (0..2).for_each(|_| window.render_frame(cx));
+
             // From within one line to within another.
             window.drag(at(window, 4, 140.), at(window, 2, 140.), cx);
             window.render_frame(cx);
@@ -1709,8 +1782,13 @@ mod tests {
             let count = rows(view.read(cx));
             assert_eq!(count, 100);
             view.update(cx, |v, cx| {
-                v.typed.update(cx, |t, cx| t.set_value("alpha -\"beta 9\"", window, cx));
+                v.typed.update(cx, |t, cx| t.set_value("alpha", window, cx));
                 v.enter(window, cx);
+                v.hide = true;
+                // Spaces do not cut it.
+                v.typed.update(cx, |t, cx| t.set_value("beta 9", window, cx));
+                v.enter(window, cx);
+                v.hide = false;
             });
             assert_eq!((view.read(cx).terms.len(), rows(view.read(cx))), (2, 89));
             view.update(cx, |v, cx| v.add_term("beta 1", Use::Keep, cx));
@@ -1775,7 +1853,7 @@ mod tests {
             assert!(v.terms.is_empty() && v.hidden.is_empty());
             v.hidden = vec!["till".into()];
             v.add_term("a /b/", Use::Hide, cx);
-            v.terms.extend(Term::parse("/c+/ d"));
+            v.terms.extend(["/c+/", "d"].into_iter().filter_map(|t| Term::typed(t, Use::Keep)));
             v.terms[2].on = false;
             (v.filter.any, v.filter.min, v.split, v.hide) = (true, Some(Level::Warn), true, true);
         });
@@ -1836,7 +1914,7 @@ mod tests {
             // As they were left there.
             let look = Look {
                 off: vec!["till".into()],
-                chips: Term::parse("-health").iter().map(Chip::from).collect(),
+                chips: Term::typed("health", Use::Hide).iter().map(Chip::from).collect(),
                 ..Default::default()
             };
             let from = all[0].id.clone();
@@ -2080,5 +2158,45 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn control_characters_have_names(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-names", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(1200.), px(500.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            let line = |text: String| LogLine {
+                source: "s".into(),
+                origin: "a.log".into(),
+                at: chrono::Local::now(),
+                level: Level::Info,
+                text,
+            };
+            // Both take the same room: ENQ has three letters.
+            let lines = vec![line("\u{5}".repeat(40)), line("x".repeat(120))];
+            view.update(cx, |v, cx| v.push(lines, cx));
+            (0..3).for_each(|_| window.render_frame(cx));
+            let mut take = |row: usize, to: f32| {
+                let b = window.within_row(row);
+                let at = |x: f32| point(b.left() + px(x), b.top() + px(8.));
+                window.drag(at(150.), at(to), cx);
+                window.render_frame(cx);
+                view.read(cx).selected_text().unwrap()
+            };
+            // What is copied is the text itself, not the names.
+            let (a, b) = (take(0, 350.), take(1, 350.));
+            let (names, plain) = if a.starts_with('x') { (b, a) } else { (a, b) };
+            assert!(names.chars().all(|c| c == '\u{5}'), "{names:?}");
+            assert!(plain.len() > 9 && plain.len().abs_diff(names.len() * 3) <= 3, "{plain} {names:?}");
+        })
+        .unwrap();
     }
 }

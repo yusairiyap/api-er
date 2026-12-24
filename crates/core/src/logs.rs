@@ -160,52 +160,12 @@ impl Term {
         Some(Self { text: text.into(), how, on: true, find })
     }
 
-    /// As one would type it.
-    pub fn typed(&self) -> String {
-        let minus = if self.how == Use::Hide { "-" } else { "" };
-        let pattern = Self::pattern(&self.text, self.how).is_some();
-        let quote = if self.text.contains(char::is_whitespace) && !pattern { "\"" } else { "" };
-        format!("{minus}{quote}{}{quote}", self.text)
-    }
-
-    /// `word`, `"a phrase", `/pattern/`, and any of them with a `-` in front to hide it.
-    pub fn parse(text: &str) -> Vec<Self> {
-        Self::parse_as(text, Use::Keep)
-    }
-
-    /// The same, for what has no `-` in front.
-    pub fn parse_as(text: &str, usual: Use) -> Vec<Self> {
+    /// What someone typed, spaces and all: one text to find as it is, or a `/pattern/`.
+    pub fn typed(text: &str, how: Use) -> Option<Self> {
         let t = text.trim();
-        // A pattern may hold spaces when it is all there is.
-        let slashed = |w: &str| w.len() > 2 && w.starts_with('/') && w.ends_with('/');
-        if !t.split_whitespace().all(slashed)
-            && let Some(p) = Self::pattern(t, usual)
-        {
-            return vec![p];
-        }
-        let mut out = vec![];
-        let mut rest = t;
-        while !rest.is_empty() {
-            let (how, body) = match rest.strip_prefix('-') {
-                Some(b) if !b.is_empty() && !b.starts_with(char::is_whitespace) => (Use::Hide, b),
-                _ => (usual, rest),
-            };
-            let quoted = body.strip_prefix('"').and_then(|b| b.split_once('"'));
-            if let Some((phrase, after)) = quoted {
-                out.extend(Self::plain(phrase, how));
-                rest = after.trim_start();
-                continue;
-            }
-            let (word, after) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
-            // A quote that is not closed yet.
-            let word = word.strip_prefix('"').unwrap_or(word);
-            out.extend(Self::pattern(word, how).or_else(|| Self::plain(word, how)));
-            rest = after.trim_start();
-        }
-        out
+        Self::pattern(t, how).or_else(|| Self::plain(t, how))
     }
 }
-
 /// A [`Term`] as it is saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chip {
@@ -658,28 +618,32 @@ mod tests {
             level: level_of(t),
             text: t.into(),
         };
-        let f = |t: &str| Filter { terms: Term::parse(t), ..Default::default() };
-        assert!(f("pay -health").matches(&l("GET /Pay")) && !f("pay -health").matches(&l("GET /pay health")));
-        assert!(f(r"/id=\d+/").matches(&l("id=42")) && !f(r"/id=\d+/").matches(&l("id=x")));
+        // A `-` in front hides, here only.
+        let f = |all: &[&str]| {
+            let one = |t: &&str| match t.strip_prefix('-') {
+                Some(t) => Term::typed(t, Use::Hide),
+                None => Term::typed(t, Use::Keep),
+            };
+            Filter { terms: all.iter().filter_map(one).collect(), ..Default::default() }
+        };
+        let quiet = f(&["pay", "-health"]);
+        assert!(quiet.matches(&l("GET /Pay")) && !quiet.matches(&l("GET /pay health")));
+        assert!(f(&[r"/id=\d+/"]).matches(&l("id=42")) && !f(&[r"/id=\d+/"]).matches(&l("id=x")));
         assert!(!Filter { min: Some(Level::Warn), ..Default::default() }.matches(&l("info only")));
-        // Phrases, paths, and patterns with and without spaces.
-        assert!(f("\"a b\"").matches(&l("x A b")) && !f("\"a b\"").matches(&l("b a")));
-        assert!(f("/api/pay").matches(&l("GET /api/pay")) && f("/a b$/").matches(&l("xa b")));
-        assert!(f("/a$/ /b/").matches(&l("b a")) && !f("-/^x/ a").matches(&l("x a")));
-        assert_eq!(f("- \"open").terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["-", "open"]);
-        let typed = |t: &str| f(t).terms.iter().map(Term::typed).collect::<Vec<_>>().join(" ");
-        assert_eq!(typed("a -\"b c\" /d/"), "a -\"b c\" /d/");
-        let any = Filter { any: true, ..f("one two -no") };
+        // Spaces and quotes are part of it, those around it are not.
+        assert!(f(&[" a  b "]).matches(&l("x A  b")) && !f(&["a  b"]).matches(&l("a b")));
+        assert!(f(&["\"id\": 7"]).matches(&l("{\"id\": 7}")) && !f(&["a b"]).matches(&l("b a")));
+        assert!(f(&["/api/pay"]).matches(&l("GET /api/pay")) && f(&["/a b$/"]).matches(&l("xa b")));
+        assert!(f(&["  "]).terms.is_empty());
+        let any = Filter { any: true, ..f(&["one", "two", "-no"]) };
         assert!(any.matches(&l("two")) && !any.matches(&l("two no")) && !any.matches(&l("three")));
-        assert!(Filter { any: true, ..f("-no") }.matches(&l("three")));
-        // What is typed while hiding, and one that all lines need.
-        let hide = Filter { terms: Term::parse_as("health \"a b\"", Use::Hide), ..Default::default() };
-        assert!(!hide.matches(&l("GET /health")) && !hide.matches(&l("a b")) && hide.matches(&l("b a")));
-        let must = Filter { must: Term::plain("id-7", Use::Keep), any: true, ..f("one two") };
+        assert!(Filter { any: true, ..f(&["-no"]) }.matches(&l("three")));
+        // And one that all lines need.
+        let must = Filter { must: Term::plain("id-7", Use::Keep), any: true, ..f(&["one", "two"]) };
         assert!(must.matches(&l("two id-7")) && !must.matches(&l("two")) && !must.matches(&l("id-7")));
         assert_eq!(must.hits("two id-7"), [(0..3, 1), (4..8, Filter::MUST)]);
         // Only marked: every line stays.
-        let mut m = f("one twone");
+        let mut m = f(&["one", "twone"]);
         m.terms.iter_mut().for_each(|t| t.how = Use::Mark);
         assert!(m.matches(&l("three")));
         assert_eq!(m.hits("One twone ONE"), [(0..3, 0), (6..9, 0), (10..13, 0)]);

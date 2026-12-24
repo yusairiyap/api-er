@@ -104,6 +104,51 @@ pub fn named(b: &[u8]) -> (String, Vec<Range<usize>>) {
     (out, at)
 }
 
+/// A text with the names of the control characters in it, where places can be found back.
+pub struct Shown {
+    pub text: String,
+    /// Where the names are, in order.
+    pub names: Vec<Range<usize>>,
+    /// Where those characters are in the text as it is.
+    raw: Vec<usize>,
+}
+
+impl Shown {
+    pub fn of(text: &str) -> Self {
+        let mut s = Self { text: String::with_capacity(text.len()), names: vec![], raw: vec![] };
+        for (i, c) in text.char_indices() {
+            if c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t') {
+                let from = s.text.len();
+                s.text.push_str(&name(c as u8));
+                s.names.push(from..s.text.len());
+                s.raw.push(i);
+            } else {
+                s.text.push(c);
+            }
+        }
+        s
+    }
+
+    /// The place here of one in the text as it is.
+    pub fn there(&self, raw: usize) -> usize {
+        match self.raw.partition_point(|r| *r < raw).checked_sub(1) {
+            Some(n) => self.names[n].end + raw - self.raw[n] - 1,
+            None => raw,
+        }
+    }
+
+    /// And back. A place within a name goes to its nearest side.
+    pub fn back(&self, at: usize) -> usize {
+        let Some(n) = self.names.partition_point(|r| r.start < at).checked_sub(1) else { return at };
+        let (name, raw) = (&self.names[n], self.raw[n]);
+        if at >= name.end {
+            raw + 1 + at - name.end
+        } else {
+            raw + usize::from((at - name.start) * 2 > name.len())
+        }
+    }
+}
+
 /// The escapes in a message as it is written, and the byte each one stands for.
 pub fn escapes(s: &str) -> Vec<(Range<usize>, u8)> {
     let mut out = vec![];
@@ -423,6 +468,20 @@ mod tests {
         assert_eq!(text, "CUPENQENQ7\nokCRETXxFF");
         let names: Vec<_> = at.into_iter().map(|r| &text[r]).collect();
         assert_eq!(names, ["ENQ", "ENQ", "CR", "ETX", "xFF"]);
+    }
+
+    #[test]
+    fn places_are_found_among_names() {
+        let raw = "a\u{5}\u{5}bé\n\u{3}";
+        let s = Shown::of(raw);
+        assert_eq!(s.text, "aENQENQbé\nETX");
+        for (i, _) in raw.char_indices().chain([(raw.len(), ' ')]) {
+            assert_eq!(s.back(s.there(i)), i);
+        }
+        assert_eq!((s.there(2), s.there(3), s.there(raw.len())), (4, 7, s.text.len()));
+        // Within the first name.
+        assert_eq!((s.back(2), s.back(3)), (1, 2));
+        assert_eq!(Shown::of("plain").back(3), 3);
     }
 
     #[test]

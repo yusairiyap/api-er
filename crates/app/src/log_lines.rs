@@ -6,6 +6,8 @@ use crate::log_text::{self, DETAIL, LINE};
 use crate::state::settings;
 use crate::ui::*;
 use api_er_core::logs::{Level, LogLine, Use, has_time};
+use api_er_core::store::LineClick;
+use api_er_core::telnet::Shown;
 use gpui_kit::base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Theme, h_resizable};
@@ -198,7 +200,7 @@ impl LogsView {
             if o.wrap == wide {
                 continue;
             }
-            let text = log_text::head(&o.line.text, DETAIL).to_owned();
+            let text = Shown::of(log_text::head(&o.line.text, DETAIL)).text;
             let run = TextRun { len: text.len(), font: font(CODE_FONT), ..Default::default() };
             let lines = window.text_system().shape_text(text.into(), mono, &[run], Some(wide), None);
             let rows: usize = lines.iter().flatten().map(|l| l.wrap_boundaries().len() + 1).sum();
@@ -219,7 +221,8 @@ impl LogsView {
             let Some(l) = self.line(ix, c.longest) else { continue };
             // Time and text, and around them what `row` puts there.
             let time = if has_time(&l.text) { "" } else { "00:00:00 " };
-            let text = format!("{time}{}", log_text::head(&l.text, LINE)).replace(['\n', '\r'], " ");
+            let text =
+                format!("{time}{}", Shown::of(log_text::head(&l.text, LINE)).text).replace(['\n', '\r'], " ");
             let run = TextRun { len: text.len(), font: font(CODE_FONT), ..Default::default() };
             let text = window.text_system().shape_line(text.into(), mono, &[run], None);
             self.shown[ix].wide = text.width + window.rem_size() * 2.5;
@@ -324,7 +327,13 @@ impl LogsView {
         let y = at.y.clamp(b.top() + px(1.), (b.bottom() - px(1.)).max(b.top() + px(1.)));
         let (Ok(ix) | Err(ix)) = text.index_for_position(point(at.x.max(b.left()), y));
         // The end of what is drawn stands for the end of the line.
-        let ix = if ix >= text.len() { line.text.len() } else { line.text.floor_char_boundary(ix) };
+        let ix = if ix >= text.len() {
+            line.text.len()
+        } else {
+            let open = self.touch.open.iter().any(|o| Rc::ptr_eq(&o.line, &line));
+            let drawn = log_text::head(&line.text, if open { DETAIL } else { LINE });
+            line.text.floor_char_boundary(Shown::of(drawn).back(ix))
+        };
         Some((line, ix))
     }
 
@@ -409,7 +418,7 @@ impl LogsView {
         self.touch.step = None;
     }
 
-    fn release(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn release(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if e.button == MouseButton::Middle {
             // Held and dragged it ends here. After a mere click it goes on until the next one.
             let far = |p: &mut Pan| (e.position - p.from).magnitude() > REST as f64;
@@ -430,11 +439,63 @@ impl LogsView {
             let open =
                 line.is_some_and(|l| self.touch.open.iter().any(|o| !o.closing && Rc::ptr_eq(&o.line, l)));
             if still && p.clicks == 1 && !e.modifiers.shift && (p.head || !open) {
-                self.toggle(p.column, p.row, cx);
+                match settings(cx).log_click {
+                    // What is open can always be closed.
+                    _ if open => self.toggle(p.column, p.row, cx),
+                    LineClick::Select => {}
+                    LineClick::Open => self.toggle(p.column, p.row, cx),
+                    LineClick::Popup => {
+                        if let Some(l) = self.line(p.column, p.row).cloned() {
+                            self.popup(&l, window, cx);
+                        }
+                    }
+                }
             }
             self.settle();
         }
         cx.notify();
+    }
+
+    /// All of a line in a dialog, to read, search and copy from.
+    fn popup(&self, l: &Rc<LogLine>, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.sources.iter().find(|s| s.id == l.source).map(|s| s.name.clone());
+        let color = self.color(&l.source, cx);
+        // As high as its text, more or less, up to most of the window.
+        let rows: usize = l.text.lines().map(|t| t.len() / 80 + 1).sum();
+        let tall = rems((rows as f32 * 1.6 + 2.).clamp(8., 36.));
+        let text = Rc::new(log_text::LogText::line(&l.text, window, cx));
+        let l = l.clone();
+        window.open_dialog(cx, move |d, window, cx| {
+            let k = skin(cx);
+            let high = (window.viewport_size().height * 0.6).min(tall.to_pixels(window.rem_size()));
+            let whole = l.text.clone();
+            let from = h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(k.muted)
+                .child(div().flex_none().size(rems(0.5)).rounded_full().bg(color))
+                .children(source.clone())
+                .child(div().flex_1().min_w_0().truncate().child(l.origin.clone()));
+            let body = div()
+                .id("whole-line")
+                .test_support()
+                .h(high)
+                .py_2()
+                .rounded(px(10.))
+                .bg(k.well)
+                .border_1()
+                .border_color(k.border)
+                .overflow_hidden()
+                .child(text.view(cx));
+            let copy_it = Button::new("copy")
+                .primary()
+                .icon(icon(IconName::Copy))
+                .label("Copy line")
+                .on_click(move |_, w, cx| copy(whole.clone(), "Line", w, cx));
+            d.title(l.at.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+                .w(px(900.))
+                .child(v_flex().gap_3().child(from).child(body).child(h_flex().justify_end().child(copy_it)))
+        });
     }
 
     /// Select up to here.
@@ -525,9 +586,9 @@ impl LogsView {
             hits.push((r, HighlightStyle { background_color: Some(color), ..Default::default() }));
         }
         let part = ends.and_then(|e| Self::part(e, row, l.text.len()));
-        let text = log_text::line(&l.text, max, open.is_none(), hits, part, cx);
+        let (text, layout) = log_text::line(&l.text, max, open.is_none(), hits, part, cx);
         // Known once it has its place, for finding what is under the pointer.
-        let (texts, layout) = (grip.texts.clone(), text.layout().clone());
+        let texts = grip.texts.clone();
         let text = div()
             .on_children_prepainted(move |_, _, _| texts.borrow_mut().push((row, layout.clone())))
             .text_color(if l.level == Level::Debug { k.muted } else { k.text })
@@ -627,7 +688,7 @@ impl LogsView {
         let me = cx.entity();
         let up = || {
             let me = cx.entity();
-            move |e: &MouseUpEvent, _: &mut Window, cx: &mut App| me.update(cx, |v, cx| v.release(e, cx))
+            move |e: &MouseUpEvent, w: &mut Window, cx: &mut App| me.update(cx, |v, cx| v.release(e, w, cx))
         };
         let lines = div()
             .id(("lines", ix))
@@ -717,6 +778,7 @@ impl LogsView {
         let words = words.filter(|t| !t.is_empty() && t.len() <= WORDS && !t.contains('\n'));
         let text = line.text.clone();
         let v = me.clone();
+        let (full, all) = (me.clone(), line.clone());
         let m = m
             .when_some(selected, |m, t| {
                 m.item(
@@ -738,6 +800,11 @@ impl LogsView {
                     })
                 },
             ))
+            .item(
+                PopupMenuItem::new("Open in a popup")
+                    .icon(icon(IconName::AppWindow))
+                    .on_click(move |_, w, cx| full.update(cx, |v, cx| v.popup(&all, w, cx))),
+            )
             .when(this.any_open(), |m| {
                 let v = me.clone();
                 m.item(
@@ -747,8 +814,9 @@ impl LogsView {
                 )
             });
         let Some(words) = words else { return m };
-        let short: String = words.chars().take(24).collect();
-        let short = if short.len() < words.len() { format!("{short}…") } else { short };
+        let words_shown = Shown::of(&words).text;
+        let short: String = words_shown.chars().take(24).collect();
+        let short = if short.len() < words_shown.len() { format!("{short}…") } else { short };
         let entry = |label: String, i: IconName, how: Use| {
             let (v, words) = (me.clone(), words.clone());
             PopupMenuItem::new(label)

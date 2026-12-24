@@ -100,6 +100,9 @@ impl Jump {
         }
         if tools.logs {
             cmd("Open logs", IconName::ScrollText, To::Go(Go::Logs));
+            for l in &s.log_sets {
+                cmd(&l.name, IconName::ScrollText, To::Go(Go::LogSet(l.id.clone())));
+            }
         }
         cmd("Cookies", IconName::Cookie, To::Go(Go::Cookies));
         cmd("Globals", IconName::Globe, To::Go(Go::Globals));

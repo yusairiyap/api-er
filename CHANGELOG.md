@@ -11,6 +11,10 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Show or hide lines** with a switch before the filter field. Use both at once, and turn one into the other with a click.
 - **Refresh logs** by hand, and choose how often they are looked at.
 - **Logs stay as you left them**: which ones are switched off, the filter chips, level and columns, for each request and after a restart.
+- **Logs have a panel on the left**: save logs with their filter under a name, and find those of your requests in a group of their own.
+- **A click on a log line** opens it in place, opens it in a popup or only selects text, as you choose above the lines.
+- **Control characters in logs** show by name too. Copying a line copies the characters themselves.
+- **Filter logs by a whole text**: spaces belong to it, so no quotes are needed. Press Enter after each to add another.
 - **Use the logs of another request**, filter included, without filling them in again.
 - **Telnet messages in parts**: one with `ENQ`, `|` or the like between its parts gets a field for each. Paste a message and it falls apart by itself.
 - **Telnet answers in colour**, with control characters shown by name, such as `ENQ` and `ETX`.

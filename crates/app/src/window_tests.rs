@@ -438,6 +438,8 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         state(cx).update(cx, |s, cx| {
             store.save_collection(&kept).unwrap();
             s.collections = store.collections();
+            let set = api_er_core::store::LogSet { id: "set".into(), name: "Till".into(), logs: vec![] };
+            s.save_log_set(set, cx);
             cx.notify();
             s.environments[0].id.clone()
         })
@@ -450,6 +452,7 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         Go::Globals,
         Go::Runner(Some(folder.clone())),
         Go::Logs,
+        Go::LogSet("set".into()),
         Go::Settings,
         Go::Request(Box::new(draft.clone())),
     ];
@@ -491,13 +494,14 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         Page::Environment(None),
         Page::Runner(folder),
         Page::Logs,
+        Page::LogSet("set".into()),
         Page::Settings,
         Page::Request,
     ];
     assert_eq!(kinds, all);
     let url = |t: &TabState| (t.request.as_ref().unwrap().url.clone(), t.dirty);
     assert_eq!(url(&tabs[0]), ("http://saved/edited".into(), true));
-    assert_eq!(url(&tabs[7]), ("http://draft".into(), true));
+    assert_eq!(url(&tabs[8]), ("http://draft".into(), true));
     assert_eq!(first.panes[0].active, 0);
     // The saved request itself is untouched until someone saves.
     assert_eq!(store.collections()[0].requests(None)[0].url, "http://saved");
@@ -511,11 +515,11 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
     // Tabs of things that are gone are left out, and the one in front stays in front.
     cx.update(|cx| state(cx).update(cx, |s, _| s.collections.clear()));
     let mut gone = first.clone();
-    gone.panes[0].active = 7;
+    gone.panes[0].active = 8;
     store.save("session", &gone).unwrap();
     let w = start(cx);
     let last = close(cx, w);
-    assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (6, 5));
+    assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (7, 6));
 }
 
 /// A window with a collection of two folders, and requests `a`, `b` and `c` in tabs 2, 3 and 4.
@@ -1225,4 +1229,84 @@ fn certificates_are_set_by_host(cx: &mut TestAppContext) {
     });
     act(cx, &|w, cx| w.click(("cert-off", 0usize), cx));
     cx.update(|cx| assert!(state(cx).read(cx).settings.certs.is_empty()));
+}
+
+#[gpui_kit::test]
+fn logs_have_a_panel(cx: &mut TestAppContext) {
+    use api_er_core::logs::{Chip, Look, Term, Use};
+    use api_er_core::{Collection, Item, LogKind, LogSource, Request};
+    let w = open("log-panel", cx);
+    let log = |name: &str| LogSource {
+        id: name.into(),
+        name: name.into(),
+        kind: LogKind::Local { path: format!("no such {name}"), pattern: String::new() },
+    };
+    let mut order = Request { name: "Order".into(), url: "http://a".into(), ..Default::default() };
+    order.logs = vec![log("bar")];
+    let id = order.id.clone();
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            let mut c = Collection::new("Shop");
+            c.root.items = vec![
+                Item::Request(Box::new(order)),
+                Item::Request(Box::new(Request { name: "Quiet".into(), ..Default::default() })),
+            ];
+            s.add_collection(c, cx);
+            s.edit_settings(cx, |s| s.tools.logs = true);
+            s.save_logs(vec![log("till")], cx);
+            let chips = Term::typed("health", Use::Hide).iter().map(Chip::from).collect();
+            s.save_log_look(&id, Look { chips, ..Default::default() }, cx);
+        })
+    });
+    cx.run_until_parked();
+    let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let session = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update(|cx| state(cx).read(cx).store.load::<Session>("session"))
+    };
+    let front = |cx: &mut TestAppContext| {
+        let s = session(cx);
+        s.panes[0].tabs[s.panes[0].active].clone()
+    };
+    // The rail opens the panel and the Logs tab.
+    act(cx, &|w, cx| w.click("Logs", cx));
+    assert_eq!(front(cx).page, Page::Logs);
+    // Logs, a group and the one request that has some, and how to save.
+    act(cx, &|w, _| assert!((0..3usize).all(|i| w.try_find(("log-row", i)).is_some())));
+    act(cx, &|w, _| assert!(w.try_find(("log-row", 3usize)).is_none()));
+    act(cx, &|w, cx| w.click(("log-row", 2usize), cx));
+    let tab = front(cx);
+    assert_eq!((tab.request.unwrap().id, tab.section.as_str()), (id.clone(), "Logs"));
+    // Saved from there with its filter, it is a tab and a row of its own.
+    act(cx, &|w, cx| w.click("save-logs", cx));
+    act(cx, &|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.input("Bar without health", cx);
+        w.render_frame(cx);
+        w.press("enter", cx);
+    });
+    let set = cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert_eq!((s.log_sets.len(), s.log_sets[0].name.as_str()), (1, "Bar without health"));
+        assert_eq!(s.log_look(&s.log_sets[0].id), s.log_look(&id));
+        s.log_sets[0].id.clone()
+    });
+    assert_eq!(front(cx).page, Page::LogSet(set.clone()));
+    act(cx, &|w, cx| w.click(("log-row", 0usize), cx));
+    assert_eq!(front(cx).page, Page::Logs);
+    act(cx, &|w, cx| w.click(("log-row", 2usize), cx));
+    assert_eq!(front(cx).page, Page::LogSet(set.clone()));
+    // Deleted, its tab goes too.
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.remove_log_set(&set, cx)));
+    cx.run_until_parked();
+    assert!(session(cx).panes[0].tabs.iter().all(|t| t.page != Page::LogSet(set.clone())));
 }
