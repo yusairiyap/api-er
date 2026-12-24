@@ -1,5 +1,8 @@
 //! Left panel: collections, environments, history and what can be run.
 
+#[path = "log_list.rs"]
+mod log_list;
+
 use crate::state::{Go, settings, state};
 use crate::ui::*;
 use api_er_core::store::{HistoryEntry, RunEntry, RunLine};
@@ -12,6 +15,7 @@ pub enum Side {
     Environments,
     History,
     Runner,
+    Logs,
 }
 
 pub struct Sidebar {
@@ -32,7 +36,7 @@ pub struct Sidebar {
 #[derive(Clone)]
 pub struct DragItem {
     pub id: Id,
-    name: SharedString,
+    pub name: SharedString,
 }
 
 impl Render for DragItem {
@@ -210,6 +214,15 @@ fn row_menu(m: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
             )
         }),
     );
+    let export = item(
+        "Export",
+        IconName::Upload,
+        Rc::new(|id, w, cx| {
+            if let Some(p) = crate::transfer::parcel(id, cx) {
+                crate::transfer::export_one(p, w, cx);
+            }
+        }),
+    );
     match &row.kind {
         Kind::Collection { .. } | Kind::Folder => {
             let root = matches!(row.kind, Kind::Collection { .. });
@@ -251,23 +264,17 @@ fn row_menu(m: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
                     Rc::new(|id, _, cx| go(Go::Folder(id.into()), cx)),
                 ))
                 .item(rename);
-            let m = if root {
-                m.item(item(
-                    "Export",
-                    IconName::Upload,
-                    Rc::new(|id, w, cx| {
-                        let st = state(cx);
-                        if let Some(c) = st.read(cx).collection_of(id).cloned() {
-                            crate::transfer::export_one(&c, w, cx);
-                        }
-                    }),
-                ))
-            } else {
-                m.item(duplicate)
-            };
-            m.separator().item(delete)
+            let m = if root { m } else { m.item(duplicate) };
+            m.item(item(
+                "Import here",
+                IconName::Download,
+                Rc::new(|id, w, cx| crate::transfer::import_here(id.into(), w, cx)),
+            ))
+            .item(export)
+            .separator()
+            .item(delete)
         }
-        Kind::Request { .. } => m.item(rename).item(duplicate).separator().item(delete),
+        Kind::Request { .. } => m.item(rename).item(duplicate).item(export).separator().item(delete),
         Kind::Example { request, .. } => {
             let request = request.clone();
             m.item(item(
@@ -437,6 +444,7 @@ impl Sidebar {
         let group = SharedString::from(format!("row-{ix}"));
         let body = h_flex()
             .id(("row", ix))
+            .test_support()
             .group(group.clone())
             .w_full()
             .h(rems(1.95))
@@ -496,7 +504,17 @@ impl Sidebar {
         let body = if matches!(row.kind, Kind::Example { .. }) {
             body
         } else {
+            let folder = target.clone();
             body.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                // Out of the window it becomes a file, for a folder, a mail or a chat.
+                .external_drag_payload(|d: &DragItem, _, cx| {
+                    crate::transfer::carry(crate::transfer::parcel(&d.id, cx))
+                })
+                .drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(k.accent.opacity(0.3)))
+                .on_drop(move |f: &ExternalPaths, w, cx| {
+                    let folder = state(cx).read(cx).folder_at(&folder);
+                    crate::transfer::import_into(f.paths().to_vec(), folder, w, cx)
+                })
                 .drag_over::<DragItem>(move |d, _, _, _| d.bg(k.accent.opacity(0.3)))
                 .on_drop(move |d: &DragItem, _, cx| {
                     let id = d.id.clone();
@@ -643,7 +661,7 @@ impl Sidebar {
 
     /// Whether a group of the history is open: its two halves are at first, a run is not.
     fn is_open(&self, id: &str) -> bool {
-        [REQUESTS, RUNS].contains(&id) != self.turned.contains(id)
+        [REQUESTS, RUNS, log_list::SAVED, log_list::BESIDE].contains(&id) != self.turned.contains(id)
     }
 
     fn history(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -887,6 +905,7 @@ impl Render for Sidebar {
             Side::Environments => self.environments(cx),
             Side::History => self.history(cx),
             Side::Runner => self.runner(cx),
+            Side::Logs => self.logs(cx),
         };
         v_flex()
             .size_full()

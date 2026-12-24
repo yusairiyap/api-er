@@ -1,9 +1,10 @@
 //! The full trip of one request: scripts, variables, wire, tests.
 
 use crate::http::{self, HttpDefaults};
+use crate::oauth;
 use crate::script::{self, Info, ScriptOutput};
 use crate::vars::Scope;
-use crate::{ConsoleLine, Exchange, Inherited, Protocol, Request, TestResult, new_id};
+use crate::{Auth, ConsoleLine, Exchange, Inherited, Protocol, Request, TestResult, new_id};
 use chrono::Local;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -137,6 +138,32 @@ pub async fn send(job: Job) -> (Exchange, Scope) {
         scope = s;
         if let Some(after) = after {
             http::apply_edits(&mut request, &written, after);
+        }
+    }
+    let auth = match &request.auth {
+        Auth::Inherit => inherited.auth.as_ref(),
+        a => Some(a),
+    };
+    let own = |h: &crate::Param| h.enabled && h.key.trim().eq_ignore_ascii_case("authorization");
+    if let Some(Auth::OAuth2(o)) = auth
+        && !request.headers.iter().any(own)
+    {
+        match oauth::token(o, &scope, &defaults).await {
+            Ok((t, new)) => {
+                if new {
+                    let from = scope.resolve(&o.token_url);
+                    let text =
+                        format!("New access token from {}", from.split('?').next().unwrap_or_default());
+                    x.console.push(ConsoleLine { level: "info".into(), text });
+                }
+                request.auth = Auth::Bearer { token: t.access };
+            }
+            Err(e) => {
+                let p = http::prepare(&request, None, &scope);
+                (x.sent.method, x.sent.url) = (p.method, p.url);
+                x.error = Some(format!("{e:#}"));
+                return (x, scope);
+            }
         }
     }
     let prepared = http::prepare(&request, inherited.auth.as_ref(), &scope);

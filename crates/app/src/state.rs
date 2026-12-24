@@ -1,12 +1,19 @@
 //! App-wide data and the events views use to talk to the shell.
 
+use crate::logs_view::LOGS_TAB;
 use crate::ui::*;
 use api_er_core::complete::{Known, known};
+use api_er_core::cookies::{Cookie, Jar};
+use api_er_core::http::HttpDefaults;
+use api_er_core::logs::Look;
+use api_er_core::oauth::Tokens;
 use api_er_core::past::Past;
-use api_er_core::store::{HistoryEntry, RunEntry, Settings, Store};
+use api_er_core::store::{HistoryEntry, KeptLogs, LogSet, RunEntry, Settings, Store};
+use api_er_core::update::{self, Updates};
 use api_er_core::vars::{Scope, merge_back, to_map};
 use api_er_core::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct Handle(Entity<AppState>);
 impl Global for Handle {}
@@ -31,7 +38,14 @@ pub enum Go {
     /// Run this collection or folder. `None` shows the list to pick from.
     Runner(Option<Id>),
     Logs,
+    /// Saved logs.
+    LogSet(Id),
+    /// A request, at its logs.
+    RequestLogs(Id),
+    Cookies,
     Settings,
+    /// The version and where to find more, in the settings.
+    About,
     Import,
     Export,
     Wizard,
@@ -54,15 +68,31 @@ pub struct AppState {
     /// Variables as scripts left them, by name. They are not worth offering again.
     scripted: HashMap<String, String>,
     pub logs: Vec<LogSource>,
+    /// Logs saved under a name, in order.
+    pub log_sets: Vec<LogSet>,
+    /// How the logs of each request were left, those of the Logs tab, and saved ones.
+    log_looks: HashMap<Id, Look>,
     /// Everything sent since the app started, newest last.
     pub console: Vec<Rc<Exchange>>,
     pub expanded: HashSet<Id>,
+    /// Cookies and tokens change while requests run, away from here. See `net_changed`.
+    pub jar: Arc<Jar>,
+    pub tokens: Arc<Tokens>,
+    /// Their turns as last drawn, and as last saved.
+    seen: (u64, u64),
+    kept: (u64, u64),
+    net_save: Option<Task<()>>,
+    pub updates: Updates,
+    /// Asking for the latest version right now, and whether the last time nobody answered.
+    pub asking: bool,
+    pub unanswered: bool,
 }
 
 impl EventEmitter<Go> for AppState {}
 
-/// Console entries keep whole bodies, so cap them.
+/// Console entries keep whole bodies, so cap their number and what they weigh together.
 const CONSOLE_LIMIT: usize = 500;
+const CONSOLE_BYTES: usize = 32 << 20;
 
 /// Past runs to keep, and answers of each.
 const RUNS: usize = 50;
@@ -72,6 +102,7 @@ pub fn init(store: Store, cx: &mut App) {
     let settings: Settings = store.load("settings");
     crate::theme::init(&settings, cx);
     let session: store::Session = store.load("session");
+    cloudwatch::resume(store.load("aws"));
     let st = cx.new(|_| AppState {
         collections: store.collections(),
         environments: store.environments(),
@@ -81,8 +112,18 @@ pub fn init(store: Store, cx: &mut App) {
         past: store.load("past"),
         scripted: HashMap::new(),
         logs: store.load("logs"),
+        log_sets: store.load("log_sets"),
+        log_looks: store.load("log_looks"),
         console: vec![],
         expanded: session.expanded.into_iter().collect(),
+        jar: Arc::new(Jar::new(store.load("cookies"))),
+        tokens: Arc::new(Tokens::new(store.load("tokens"))),
+        seen: (0, 0),
+        kept: (0, 0),
+        net_save: None,
+        updates: store.load("update"),
+        asking: false,
+        unanswered: false,
         settings,
         store,
     });
@@ -123,7 +164,7 @@ impl AppState {
         }
         let r = self.store.save("settings", &s);
         self.check(r, cx);
-        if (s.verify_tls, &s.proxy) != (before.verify_tls, &before.proxy) {
+        if (s.verify_tls, &s.proxy, &s.certs) != (before.verify_tls, &before.proxy, &before.certs) {
             api_er_core::http::reset_clients();
         }
         let looks = |s: &Settings| {
@@ -134,6 +175,118 @@ impl AppState {
             cx.defer(move |cx| crate::theme::apply(&s, cx));
         }
         cx.notify();
+    }
+
+    // ---- cookies, tokens and updates ----
+
+    /// What every request is sent with.
+    pub fn http(&self) -> HttpDefaults {
+        HttpDefaults { jar: self.jar.clone(), tokens: self.tokens.clone(), ..self.settings.http() }
+    }
+
+    fn turns(&self) -> (u64, u64) {
+        (self.jar.turn(), self.tokens.turn())
+    }
+
+    /// Something was sent or signed in: draw and save what that left. Saving waits a moment,
+    /// because a run brings many answers.
+    pub fn net_changed(&mut self, cx: &mut Context<Self>) {
+        if self.turns() == self.seen {
+            return;
+        }
+        self.seen = self.turns();
+        cx.notify();
+        self.net_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| this.save_net(cx));
+        }));
+    }
+
+    /// Write cookies and tokens now, if they changed.
+    pub fn save_net(&mut self, cx: &mut Context<Self>) {
+        let now = self.turns();
+        if now.0 != self.kept.0 {
+            let r = self.store.save("cookies", &self.jar.lasting());
+            self.check(r, cx);
+        }
+        if now.1 != self.kept.1 {
+            let r = self.store.save("tokens", &self.tokens.lasting());
+            self.check(r, cx);
+        }
+        self.kept = now;
+    }
+
+    /// Put a cookie in the jar, in place of `was`.
+    pub fn put_cookie(&mut self, was: Option<&Cookie>, c: Cookie, cx: &mut Context<Self>) {
+        if let Some(w) = was {
+            self.jar.remove(w);
+        }
+        self.jar.put(c);
+        self.net_changed(cx);
+    }
+
+    pub fn remove_cookie(&mut self, c: &Cookie, cx: &mut Context<Self>) {
+        self.jar.remove(c);
+        self.net_changed(cx);
+    }
+
+    /// Of one site, or all.
+    pub fn clear_cookies(&mut self, site: Option<&str>, cx: &mut Context<Self>) {
+        self.jar.clear(site);
+        self.net_changed(cx);
+    }
+
+    /// Keep the sessions opened with an MFA code for the next start, where they can be sealed.
+    pub fn save_aws(&mut self, cx: &mut Context<Self>) {
+        if vault::SEALS {
+            let r = self.store.save("aws", &cloudwatch::sessions());
+            self.check(r, cx);
+        }
+        cx.notify();
+    }
+
+    fn save_updates(&mut self, cx: &mut Context<Self>) {
+        let r = self.store.save("update", &self.updates);
+        self.check(r, cx);
+        cx.notify();
+    }
+
+    /// Ask for the latest version if that is wanted and due. No answer is no trouble: tomorrow
+    /// is another day.
+    pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.settings.updates && self.updates.is_due() {
+            self.ask_for_update(cx);
+        }
+    }
+
+    /// Ask now, wanted or not: someone pressed the button.
+    pub fn ask_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        self.asking = true;
+        self.updates.asked = Some(chrono::Local::now());
+        self.save_updates(cx);
+        let proxy = self.settings.proxy.clone();
+        let task = RT.spawn(async move { update::latest(&proxy).await });
+        cx.spawn(async move |this, cx| {
+            let v = task.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.asking = false;
+                this.unanswered = v.is_none();
+                if let Some(v) = v {
+                    this.updates.latest = v;
+                }
+                this.save_updates(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The notice was closed: it comes back for the next version.
+    pub fn close_update(&mut self, cx: &mut Context<Self>) {
+        self.updates.closed = self.updates.latest.clone();
+        self.save_updates(cx);
     }
 
     // ---- collections ----
@@ -182,6 +335,15 @@ impl AppState {
                 f.items.push(item);
             }
         });
+    }
+
+    /// The folder to put something in that was dropped on `id`, which can be a request.
+    pub fn folder_at(&self, id: &str) -> Option<Id> {
+        let c = self.collection_of(id)?;
+        match c.find(id) {
+            Some(_) => c.path_to(id)?.last().map(|f| f.id.clone()),
+            None => Some(id.to_owned()),
+        }
     }
 
     pub fn save_request(&mut self, r: &Request, cx: &mut Context<Self>) -> bool {
@@ -296,6 +458,46 @@ impl AppState {
         self.check(r, cx);
     }
 
+    pub fn log_set(&self, id: &str) -> Option<&LogSet> {
+        self.log_sets.iter().find(|s| s.id == id)
+    }
+
+    /// Adds it, or changes the one that has its id.
+    pub fn save_log_set(&mut self, set: LogSet, cx: &mut Context<Self>) {
+        self.log_sets.retain(|s| s.id != set.id);
+        self.log_sets.push(set);
+        self.log_sets.sort_by_key(|s| s.name.to_lowercase());
+        let r = self.store.save("log_sets", &self.log_sets);
+        self.check(r, cx);
+        cx.notify();
+    }
+
+    pub fn remove_log_set(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.log_sets.retain(|s| s.id != id);
+        let r = self.store.save("log_sets", &self.log_sets);
+        self.check(r, cx);
+        self.save_log_look(id, Look::default(), cx);
+        cx.emit(Go::Refresh);
+        cx.notify();
+    }
+
+    pub fn log_look(&self, of: &str) -> Look {
+        self.log_looks.get(of).cloned().unwrap_or_default()
+    }
+
+    pub fn save_log_look(&mut self, of: &str, look: Look, cx: &mut Context<Self>) {
+        if self.log_look(of) == look {
+            return;
+        }
+        if look == Look::default() {
+            self.log_looks.remove(of);
+        } else {
+            self.log_looks.insert(of.into(), look);
+        }
+        let r = self.store.save("log_looks", &self.log_looks);
+        self.check(r, cx);
+    }
+
     /// Variables visible to a request or folder.
     pub fn scope(&self, id: &str) -> Scope {
         Scope {
@@ -357,8 +559,17 @@ impl AppState {
             self.check(r, cx);
         }
         self.console.push(x);
-        let extra = self.console.len().saturating_sub(CONSOLE_LIMIT);
+        let weight = |x: &Exchange| x.response.as_ref().map_or(0, |r| r.body.len()) + x.sent.body.len();
+        let mut all = 0;
+        // The newest stay, and the last one whatever its size.
+        let keep = self.console.iter().rev().take(CONSOLE_LIMIT).take_while(|x| {
+            let first = all == 0;
+            all += weight(x).max(1);
+            first || all <= CONSOLE_BYTES
+        });
+        let extra = self.console.len() - keep.count();
         self.console.drain(..extra);
+        self.net_changed(cx);
         cx.notify();
     }
 
@@ -416,6 +627,7 @@ impl AppState {
         self.runs.insert(0, Rc::new(run));
         self.runs.truncate(RUNS.min(self.settings.history_limit));
         self.save_runs(cx);
+        self.net_changed(cx);
     }
 
     pub fn clear_history(&mut self, cx: &mut Context<Self>) {
@@ -449,5 +661,22 @@ impl AppState {
             }
             self.save_globals(g, cx);
         }
+        for KeptLogs { set, look } in i.logs {
+            let same = |s: &LogSet| s.name == set.name && s.logs == set.logs && self.log_look(&s.id) == look;
+            // Bringing in the same file twice changes nothing.
+            if !self.log_sets.iter().any(same) {
+                let id = new_id();
+                self.save_log_look(&id, look, cx);
+                self.save_log_set(LogSet { id, ..set }, cx);
+            }
+        }
+    }
+
+    /// The saved logs, and those of the Logs tab, to take elsewhere.
+    pub fn kept_logs(&self) -> Vec<KeptLogs> {
+        let tab = LogSet { id: LOGS_TAB.into(), name: "Logs".into(), logs: self.logs.clone() };
+        let tab = Some(tab).into_iter().filter(|t| !t.logs.is_empty());
+        let all = self.log_sets.iter().cloned().chain(tab);
+        all.map(|set| KeptLogs { look: self.log_look(&set.id), set }).collect()
     }
 }

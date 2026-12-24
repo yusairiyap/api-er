@@ -3,12 +3,14 @@
 use crate::{Id, LogKind, LogSource};
 use chrono::{DateTime, Local};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
 
 const POLL: Duration = Duration::from_millis(350);
 /// How much existing content to show when a file is first opened.
@@ -16,7 +18,8 @@ const BACKLOG: u64 = 32 * 1024;
 const MAX_READ: u64 = 4 << 20;
 const MAX_FILES: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Debug,
     Info,
@@ -44,6 +47,8 @@ pub enum LogEvent {
         text: String,
         /// An MFA code would help, see `cloudwatch::unlock`.
         mfa: bool,
+        /// It is still getting there: connecting or searching.
+        busy: bool,
     },
 }
 
@@ -124,7 +129,8 @@ pub fn level_of(text: &str) -> Level {
 }
 
 /// What a filter does with the lines it finds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Use {
     /// Show only those.
     Keep,
@@ -140,6 +146,8 @@ pub struct Term {
     pub text: String,
     pub how: Use,
     pub on: bool,
+    /// Which of the chart colours it has, if someone chose one.
+    pub hue: Option<usize>,
     find: Regex,
 }
 
@@ -147,54 +155,65 @@ impl Term {
     /// A plain text, whatever signs are in it.
     pub fn plain(text: &str, how: Use) -> Option<Self> {
         let find = RegexBuilder::new(&regex::escape(text)).case_insensitive(true).build().ok()?;
-        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, find })
+        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, find })
     }
 
     fn pattern(text: &str, how: Use) -> Option<Self> {
         let p = text.strip_prefix('/')?.strip_suffix('/').filter(|p| !p.is_empty())?;
         let find = RegexBuilder::new(p).case_insensitive(true).build().ok()?;
-        Some(Self { text: text.into(), how, on: true, find })
+        Some(Self { text: text.into(), how, on: true, hue: None, find })
     }
 
-    /// As one would type it.
-    pub fn typed(&self) -> String {
-        let minus = if self.how == Use::Hide { "-" } else { "" };
-        let pattern = Self::pattern(&self.text, self.how).is_some();
-        let quote = if self.text.contains(char::is_whitespace) && !pattern { "\"" } else { "" };
-        format!("{minus}{quote}{}{quote}", self.text)
+    /// The first place in a text.
+    pub fn place(&self, text: &str) -> Option<Range<usize>> {
+        self.find.find(text).map(|m| m.range())
     }
 
-    /// `word`, `"a phrase"`, `/pattern/`, and any of them with a `-` in front to hide it.
-    pub fn parse(text: &str) -> Vec<Self> {
+    /// What someone typed, spaces and all: one text to find as it is, or a `/pattern/`.
+    pub fn typed(text: &str, how: Use) -> Option<Self> {
         let t = text.trim();
-        // A pattern may hold spaces when it is all there is.
-        let slashed = |w: &str| w.len() > 2 && w.starts_with('/') && w.ends_with('/');
-        if !t.split_whitespace().all(slashed)
-            && let Some(p) = Self::pattern(t, Use::Keep)
-        {
-            return vec![p];
-        }
-        let mut out = vec![];
-        let mut rest = t;
-        while !rest.is_empty() {
-            let (how, body) = match rest.strip_prefix('-') {
-                Some(b) if !b.is_empty() && !b.starts_with(char::is_whitespace) => (Use::Hide, b),
-                _ => (Use::Keep, rest),
-            };
-            let quoted = body.strip_prefix('"').and_then(|b| b.split_once('"'));
-            if let Some((phrase, after)) = quoted {
-                out.extend(Self::plain(phrase, how));
-                rest = after.trim_start();
-                continue;
-            }
-            let (word, after) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
-            // A quote that is not closed yet.
-            let word = word.strip_prefix('"').unwrap_or(word);
-            out.extend(Self::pattern(word, how).or_else(|| Self::plain(word, how)));
-            rest = after.trim_start();
-        }
-        out
+        Self::pattern(t, how).or_else(|| Self::plain(t, how))
     }
+}
+/// A [`Term`] as it is saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chip {
+    pub text: String,
+    pub how: Use,
+    pub on: bool,
+    #[serde(default)]
+    pub pattern: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<usize>,
+}
+
+impl From<&Term> for Chip {
+    fn from(t: &Term) -> Self {
+        let pattern = t.find.as_str() != regex::escape(&t.text);
+        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue }
+    }
+}
+
+impl Chip {
+    pub fn term(&self) -> Option<Term> {
+        let make = if self.pattern { Term::pattern } else { Term::plain };
+        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, ..t })
+    }
+}
+
+/// How someone left the logs of a request: it is there again the next time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// The logs that are switched off.
+    pub off: Vec<Id>,
+    pub chips: Vec<Chip>,
+    pub any: bool,
+    pub min: Option<Level>,
+    /// A column for each log.
+    pub split: bool,
+    /// What is typed next hides lines.
+    pub hide: bool,
 }
 
 /// Which lines to show, and what to mark in them.
@@ -203,17 +222,21 @@ pub struct Filter {
     pub terms: Vec<Term>,
     /// One of those to keep is enough. Otherwise a line needs all of them.
     pub any: bool,
+    /// Every line needs this too, whatever the others say.
+    pub must: Option<Term>,
     pub min: Option<Level>,
 }
 
 impl Filter {
+    pub const MUST: usize = usize::MAX;
+
     pub fn matches(&self, l: &LogLine) -> bool {
         if self.min.is_some_and(|m| l.level < m) {
             return false;
         }
         let of = |how| self.terms.iter().filter(move |t| t.on && t.how == how);
         let finds = |t: &Term| t.find.is_match(&l.text);
-        if of(Use::Hide).any(finds) {
+        if of(Use::Hide).any(finds) || self.must.as_ref().is_some_and(|t| !finds(t)) {
             return false;
         }
         let mut keep = of(Use::Keep).peekable();
@@ -221,10 +244,11 @@ impl Filter {
     }
 
     /// Where the terms are in a text, with the number of each. In order and never overlapping:
-    /// the earlier term wins.
+    /// the earlier term wins. The one every line needs has the number [`Filter::MUST`].
     pub fn hits(&self, text: &str) -> Vec<(Range<usize>, usize)> {
         let mut out: Vec<(Range<usize>, usize)> = vec![];
-        for (i, t) in self.terms.iter().enumerate().filter(|(_, t)| t.on && t.how != Use::Hide) {
+        let marked = self.terms.iter().enumerate().filter(|(_, t)| t.on && t.how != Use::Hide);
+        for (i, t) in self.must.iter().map(|t| (Self::MUST, t)).chain(marked) {
             for m in t.find.find_iter(text).filter(|m| !m.is_empty()) {
                 if !out.iter().any(|(r, _)| r.start < m.end() && m.start() < r.end) {
                     out.push((m.range(), i));
@@ -386,8 +410,98 @@ pub fn newest_first<L: AsRef<LogLine>>(lines: &[L], rows: &[usize]) -> Vec<usize
     out
 }
 
+/// How often to look for new lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    /// Files at once, CloudWatch every few seconds, a query every half minute.
+    #[default]
+    Usual,
+    Seconds(u32),
+    /// Only when someone asks.
+    Hand,
+}
+
+/// Shared with every source that is followed. A change of it, whatever it is, makes them look now.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace {
+    pub every: Every,
+    /// Counts how often someone asked.
+    pub asked: u64,
+}
+
+/// Until the next look: after `every`, or `usual`, but not sooner than `least`. At once when asked,
+/// also when that was while looking.
+pub async fn rest(pace: &mut watch::Receiver<Pace>, usual: Duration, least: Duration) {
+    let time = match pace.borrow().every {
+        Every::Usual => Some(usual),
+        Every::Seconds(s) => Some(Duration::from_secs(s.max(1).into()).max(least)),
+        Every::Hand => None,
+    };
+    let pause = async {
+        match time {
+            Some(t) => tokio::time::sleep(t).await,
+            None => std::future::pending().await,
+        }
+    };
+    let asked = async {
+        // Whoever could ask is gone.
+        if pace.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = pause => {}
+        _ = asked => {}
+    }
+}
+
+/// Let go of the oldest lines once there are more than `most`, oldest first in `lines`. The logs
+/// with the most lines give theirs up first, so a busy one never pushes out a quiet one. Those in
+/// `asked` hold what a query found: they have room of their own, as big. Says whether any went.
+pub fn trim<L: std::borrow::Borrow<LogLine>>(lines: &mut Vec<L>, most: usize, asked: &[Id]) -> bool {
+    if lines.len() <= most {
+        return false;
+    }
+    let mut count: HashMap<Id, usize> = HashMap::new();
+    for l in lines.iter() {
+        let source = &l.borrow().source;
+        match count.get_mut(source) {
+            Some(n) => *n += 1,
+            None => drop(count.insert(source.clone(), 1)),
+        }
+    }
+    // Share it evenly. What a quiet log leaves over is for the others.
+    let mut sizes: Vec<usize> = count.iter().filter(|(s, _)| !asked.contains(s)).map(|(_, n)| *n).collect();
+    sizes.sort_unstable();
+    let (mut room, mut left, mut share) = (most, sizes.len(), most);
+    for n in sizes {
+        share = room / left;
+        if n > share {
+            break;
+        }
+        (room, left, share) = (room - n, left - 1, most);
+    }
+    for (source, n) in &mut count {
+        *n = n.saturating_sub(if asked.contains(source) { most } else { share });
+    }
+    let before = lines.len();
+    lines.retain(|l| match count.get_mut(&l.borrow().source) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    });
+    lines.len() < before
+}
+
 /// Follow a source until the returned future is dropped.
-pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'static) {
+pub async fn follow(
+    source: LogSource,
+    mut pace: watch::Receiver<Pace>,
+    on: impl Fn(LogEvent) + Send + Sync + 'static,
+) {
     match source.kind {
         LogKind::Local { path, pattern } => {
             let mut t = Tailer::new(source.id.clone(), &path, &pattern);
@@ -418,13 +532,13 @@ pub async fn follow(source: LogSource, on: impl Fn(LogEvent) + Send + Sync + 'st
                 };
                 if last.as_ref() != Some(&state) {
                     let (ok, text) = state.clone();
-                    on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false });
+                    on(LogEvent::Status { source: source.id.clone(), ok, text, mfa: false, busy: false });
                     last = Some(state);
                 }
-                tokio::time::sleep(POLL).await;
+                rest(&mut pace, POLL, POLL).await;
             }
         }
-        LogKind::CloudWatch { .. } => crate::cloudwatch::follow(source, on).await,
+        LogKind::CloudWatch { .. } => crate::cloudwatch::follow(source, pace, on).await,
     }
 }
 
@@ -455,6 +569,37 @@ mod tests {
         std::fs::write(&a, "x\n").unwrap();
         assert_eq!(texts(t.poll().unwrap()), ["x"]);
         assert!(texts(t.poll().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_busy_log_does_not_push_out_a_quiet_one() {
+        let line = |source: &str, n: usize| LogLine {
+            source: source.into(),
+            origin: String::new(),
+            at: Local::now(),
+            level: Level::Info,
+            text: n.to_string(),
+        };
+        let many = |source: &str, n: usize| (0..n).map(|i| line(source, i)).collect::<Vec<_>>();
+        let left = |all: Vec<Vec<LogLine>>, most: usize, asked: &[Id]| {
+            let mut all: Vec<_> = all.into_iter().flatten().collect();
+            let went = trim(&mut all, most, asked);
+            let of = |s: &str| {
+                let mut of = all.iter().filter(|l| l.source == s);
+                let first = of.next().map_or(String::new(), |l| l.text.clone());
+                (usize::from(!first.is_empty()) + of.count(), first)
+            };
+            (went, of("a"), of("b"), of("c"))
+        };
+        let is = |n: usize, first: &str| (n, first.to_owned());
+        // The quiet one is the oldest, and stays whole. The others share what is left.
+        let all = || vec![many("a", 10), many("b", 100), many("c", 60)];
+        assert_eq!(left(all(), 100, &[]), (true, is(10, "0"), is(45, "55"), is(45, "15")));
+        assert_eq!(left(all(), 170, &[]), (false, is(10, "0"), is(100, "0"), is(60, "0")));
+        // What a query found does not count.
+        assert_eq!(left(all(), 100, &["c".into()]), (true, is(10, "0"), is(90, "10"), is(60, "0")));
+        assert_eq!(left(vec![many("a", 30)], 20, &[]).1, is(20, "10"));
+        assert_eq!(left(vec![many("a", 30)], 20, &["a".into()]).1, is(20, "10"));
     }
 
     #[test]
@@ -518,6 +663,30 @@ mod tests {
         assert!(seen("terror abc123 don't stop").is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn looks_when_it_is_time_or_asked() {
+        let (tx, mut rx) = watch::channel(Pace::default());
+        let s = Duration::from_secs;
+        let start = tokio::time::Instant::now();
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 3);
+        // Asked while it was still looking: no rest at all.
+        tx.send_modify(|p| p.asked += 1);
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 3);
+        tx.send_modify(|p| p.every = Every::Seconds(10));
+        rest(&mut rx, s(3), s(3)).await;
+        rest(&mut rx, s(3), s(3)).await;
+        assert_eq!(start.elapsed().as_secs(), 13);
+        // A query costs money, so it has a least.
+        rest(&mut rx, s(30), s(30)).await;
+        assert_eq!(start.elapsed().as_secs(), 43);
+        tx.send_modify(|p| p.every = Every::Hand);
+        rest(&mut rx, s(3), s(3)).await;
+        let hand = tokio::time::timeout(s(3600), rest(&mut rx, s(3), s(3))).await;
+        assert!(hand.is_err(), "nobody asked");
+    }
+
     #[test]
     fn levels_and_filters() {
         assert_eq!(level_of("2026-01-01 ERROR x"), Level::Error);
@@ -531,22 +700,32 @@ mod tests {
             level: level_of(t),
             text: t.into(),
         };
-        let f = |t: &str| Filter { terms: Term::parse(t), ..Default::default() };
-        assert!(f("pay -health").matches(&l("GET /Pay")) && !f("pay -health").matches(&l("GET /pay health")));
-        assert!(f(r"/id=\d+/").matches(&l("id=42")) && !f(r"/id=\d+/").matches(&l("id=x")));
+        // A `-` in front hides, here only.
+        let f = |all: &[&str]| {
+            let one = |t: &&str| match t.strip_prefix('-') {
+                Some(t) => Term::typed(t, Use::Hide),
+                None => Term::typed(t, Use::Keep),
+            };
+            Filter { terms: all.iter().filter_map(one).collect(), ..Default::default() }
+        };
+        let quiet = f(&["pay", "-health"]);
+        assert!(quiet.matches(&l("GET /Pay")) && !quiet.matches(&l("GET /pay health")));
+        assert!(f(&[r"/id=\d+/"]).matches(&l("id=42")) && !f(&[r"/id=\d+/"]).matches(&l("id=x")));
         assert!(!Filter { min: Some(Level::Warn), ..Default::default() }.matches(&l("info only")));
-        // Phrases, paths, and patterns with and without spaces.
-        assert!(f("\"a b\"").matches(&l("x A b")) && !f("\"a b\"").matches(&l("b a")));
-        assert!(f("/api/pay").matches(&l("GET /api/pay")) && f("/a b$/").matches(&l("xa b")));
-        assert!(f("/a$/ /b/").matches(&l("b a")) && !f("-/^x/ a").matches(&l("x a")));
-        assert_eq!(f("- \"open").terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["-", "open"]);
-        let typed = |t: &str| f(t).terms.iter().map(Term::typed).collect::<Vec<_>>().join(" ");
-        assert_eq!(typed("a -\"b c\" /d/"), "a -\"b c\" /d/");
-        let any = Filter { any: true, ..f("one two -no") };
+        // Spaces and quotes are part of it, those around it are not.
+        assert!(f(&[" a  b "]).matches(&l("x A  b")) && !f(&["a  b"]).matches(&l("a b")));
+        assert!(f(&["\"id\": 7"]).matches(&l("{\"id\": 7}")) && !f(&["a b"]).matches(&l("b a")));
+        assert!(f(&["/api/pay"]).matches(&l("GET /api/pay")) && f(&["/a b$/"]).matches(&l("xa b")));
+        assert!(f(&["  "]).terms.is_empty());
+        let any = Filter { any: true, ..f(&["one", "two", "-no"]) };
         assert!(any.matches(&l("two")) && !any.matches(&l("two no")) && !any.matches(&l("three")));
-        assert!(Filter { any: true, ..f("-no") }.matches(&l("three")));
+        assert!(Filter { any: true, ..f(&["-no"]) }.matches(&l("three")));
+        // And one that all lines need.
+        let must = Filter { must: Term::plain("id-7", Use::Keep), any: true, ..f(&["one", "two"]) };
+        assert!(must.matches(&l("two id-7")) && !must.matches(&l("two")) && !must.matches(&l("id-7")));
+        assert_eq!(must.hits("two id-7"), [(0..3, 1), (4..8, Filter::MUST)]);
         // Only marked: every line stays.
-        let mut m = f("one twone");
+        let mut m = f(&["one", "twone"]);
         m.terms.iter_mut().for_each(|t| t.how = Use::Mark);
         assert!(m.matches(&l("three")));
         assert_eq!(m.hits("One twone ONE"), [(0..3, 0), (6..9, 0), (10..13, 0)]);

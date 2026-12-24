@@ -1,6 +1,7 @@
 //! Import and export in Postman's v2.x format, single files or zip dumps.
 //! Things Postman has no field for travel under an `_apier` key it ignores.
 
+use crate::store::KeptLogs;
 use crate::vars::sync_params_from_url;
 use crate::*;
 use anyhow::{Context as _, Result, bail};
@@ -8,26 +9,39 @@ use serde_json::{Map, Value, json};
 use std::io::{Cursor, Read as _, Write as _};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+/// Holds the saved logs, in a file of their own.
+const LOGS: &str = "_apier_logs";
+/// On a collection that only carries what someone shared out of a bigger one.
+const LOOSE: &str = "_apier_loose";
 const MAX_ENTRY: u64 = 256 << 20;
 
 #[derive(Default, Debug)]
 pub struct Imported {
     pub collections: Vec<Collection>,
+    /// Requests that were shared one by one, without a collection of their own.
+    pub requests: Vec<Request>,
     pub environments: Vec<Environment>,
     pub globals: Vec<Var>,
+    pub logs: Vec<KeptLogs>,
     /// Files that were not understood, with the reason.
     pub skipped: Vec<String>,
 }
 
 impl Imported {
     pub fn is_empty(&self) -> bool {
-        self.collections.is_empty() && self.environments.is_empty() && self.globals.is_empty()
+        self.collections.is_empty()
+            && self.requests.is_empty()
+            && self.environments.is_empty()
+            && self.globals.is_empty()
+            && self.logs.is_empty()
     }
 
     fn absorb(&mut self, o: Imported) {
         self.collections.extend(o.collections);
+        self.requests.extend(o.requests);
         self.environments.extend(o.environments);
         self.globals.extend(o.globals);
+        self.logs.extend(o.logs);
         self.skipped.extend(o.skipped);
     }
 
@@ -40,8 +54,10 @@ impl Imported {
         };
         [
             n(self.collections.len(), "collection"),
+            n(self.requests.len(), "request"),
             n(self.environments.len(), "environment"),
             n(self.globals.len(), "global variable"),
+            n(self.logs.len(), "saved log"),
         ]
         .into_iter()
         .flatten()
@@ -91,8 +107,15 @@ fn import_json(data: &[u8]) -> Result<Imported> {
         Some(inner) if inner.is_object() => inner.clone(),
         _ => v,
     };
-    if v.get("item").is_some() {
-        out.collections.push(collection_in(&v));
+    if let Some(logs) = v.get(LOGS) {
+        out.logs = serde_json::from_value(logs.clone()).context("Cannot read the saved logs")?;
+    } else if v.get("item").is_some() {
+        let c = collection_in(&v);
+        if v[LOOSE] == true {
+            out.requests = c.requests(None).into_iter().cloned().collect();
+        } else {
+            out.collections.push(c);
+        }
     } else if v.get("values").is_some_and(Value::is_array) {
         let vars = vars_in(&v["values"]);
         if v["_postman_variable_scope"] == "globals" {
@@ -180,7 +203,26 @@ fn auth_in(v: &Value) -> Auth {
         "noauth" => Auth::None,
         "basic" => Auth::Basic { username: get_or("username"), password: get_or("password") },
         "bearer" => Auth::Bearer { token: get_or("token") },
-        "oauth2" => Auth::Bearer { token: get_or("accessToken") },
+        // With only a token in it, that is all there is to send.
+        "oauth2" if get_or("accessTokenUrl").is_empty() => Auth::Bearer { token: get_or("accessToken") },
+        "oauth2" => Auth::OAuth2(Box::new(OAuth2 {
+            grant: match get_or("grant_type").as_str() {
+                "client_credentials" => Grant::Client,
+                "password_credentials" => Grant::Password,
+                _ => Grant::Browser,
+            },
+            auth_url: get_or("authUrl"),
+            token_url: get_or("accessTokenUrl"),
+            client_id: get_or("clientId"),
+            client_secret: get_or("clientSecret"),
+            username: get_or("username"),
+            password: get_or("password"),
+            scope: get_or("scope"),
+            audience: get_or("audience"),
+            // Postman's own page cannot call back here.
+            redirect: get("redirect_uri").filter(|r| !r.contains("postman")).unwrap_or_default(),
+            in_body: get("client_authentication").as_deref() == Some("body"),
+        })),
         "apikey" => Auth::ApiKey {
             key: get_or("key"),
             value: get_or("value"),
@@ -376,6 +418,14 @@ fn params_out(p: &[Param]) -> Value {
         .collect()
 }
 
+/// Everything in a collection without its secrets. The variables are left to `vars_out`: someone
+/// marked which of those are secret.
+fn hushed(root: &Folder) -> Folder {
+    let mut v = serde_json::to_value(root).expect("folders are written to disk like this");
+    crate::vault::hush(&mut v);
+    serde_json::from_value(v).expect("folders are read from disk like this")
+}
+
 fn auth_out(a: &Auth) -> Option<Value> {
     let kv = |l: &[(&str, &str)]| -> Value {
         l.iter().map(|(k, v)| json!({"key": k, "value": v, "type": "string"})).collect()
@@ -389,6 +439,18 @@ fn auth_out(a: &Auth) -> Option<Value> {
         Auth::Bearer { token } => json!({"type": "bearer", "bearer": kv(&[("token", token)])}),
         Auth::ApiKey { key, value, in_query } => json!({"type": "apikey", "apikey": kv(&[
             ("key", key), ("value", value), ("in", if *in_query { "query" } else { "header" })])}),
+        Auth::OAuth2(o) => json!({"type": "oauth2", "oauth2": kv(&[
+            ("grant_type", match o.grant {
+                Grant::Browser => "authorization_code_with_pkce",
+                Grant::Client => "client_credentials",
+                Grant::Password => "password_credentials",
+            }),
+            ("authUrl", &o.auth_url), ("accessTokenUrl", &o.token_url),
+            ("clientId", &o.client_id), ("clientSecret", &o.client_secret),
+            ("username", &o.username), ("password", &o.password),
+            ("scope", &o.scope), ("audience", &o.audience), ("redirect_uri", &o.redirect),
+            ("client_authentication", if o.in_body { "body" } else { "header" }),
+            ("addTokenTo", "header")])}),
     })
 }
 
@@ -490,7 +552,8 @@ fn request_out(r: &Request) -> Value {
         follow_redirects: r.options.follow_redirects,
         ..Default::default()
     };
-    if r.protocol == Protocol::Telnet || !r.logs.is_empty() || r.options != plain {
+    if r.protocol == Protocol::Telnet || !r.logs.is_empty() || r.follow != Follow::Auto || r.options != plain
+    {
         o["_apier"] = serde_json::to_value(r).unwrap_or_default();
     }
     o
@@ -523,13 +586,15 @@ fn vars_out(v: &[Var], secrets: bool) -> Value {
 }
 
 pub fn export_collection(c: &Collection, secrets: bool) -> String {
+    let quiet = (!secrets).then(|| hushed(&c.root));
+    let root = quiet.as_ref().unwrap_or(&c.root);
     let mut o = json!({
-        "info": {"_postman_id": c.root.id, "name": c.root.name, "schema": SCHEMA},
-        "item": items_out(&c.root.items),
+        "info": {"_postman_id": root.id, "name": root.name, "schema": SCHEMA},
+        "item": items_out(&root.items),
     });
-    put(&mut o["info"], "description", (!c.root.docs.is_empty()).then(|| json!(c.root.docs)));
-    put(&mut o, "auth", auth_out(&c.root.auth));
-    put(&mut o, "event", events_out(&c.root.scripts));
+    put(&mut o["info"], "description", (!root.docs.is_empty()).then(|| json!(root.docs)));
+    put(&mut o, "auth", auth_out(&root.auth));
+    put(&mut o, "event", events_out(&root.scripts));
     if !c.vars.is_empty() {
         o["variable"] = vars_out(&c.vars, secrets);
         for v in o["variable"].as_array_mut().into_iter().flatten() {
@@ -539,6 +604,19 @@ pub fn export_collection(c: &Collection, secrets: bool) -> String {
         }
     }
     serde_json::to_string_pretty(&o).unwrap_or_default()
+}
+
+/// One request as a file of its own. For Postman it is a collection with one request in it.
+pub fn export_request(r: &Request, secrets: bool) -> String {
+    let mut c = Collection::new(&r.name);
+    c.root.items = vec![Item::Request(Box::new(r.clone()))];
+    let mut v: Value = serde_json::from_str(&export_collection(&c, secrets)).unwrap_or_default();
+    v[LOOSE] = json!(true);
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+pub fn export_logs(logs: &[KeptLogs]) -> String {
+    serde_json::to_string_pretty(&json!({ LOGS: logs })).unwrap_or_default()
 }
 
 pub fn export_environment(e: &Environment, secrets: bool) -> String {
@@ -558,6 +636,7 @@ pub fn export_zip(
     collections: &[Collection],
     environments: &[Environment],
     globals: &[Var],
+    logs: &[KeptLogs],
     secrets: bool,
 ) -> Result<Vec<u8>> {
     let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
@@ -583,6 +662,9 @@ pub fn export_zip(
     }
     if !globals.is_empty() {
         add("globals.json".into(), export_globals(globals, secrets))?;
+    }
+    if !logs.is_empty() {
+        add("logs.json".into(), export_logs(logs))?;
     }
     Ok(z.finish()?.into_inner())
 }
@@ -610,6 +692,48 @@ mod tests {
                          "originalRequest": {"method": "POST", "url": {"raw": "{{url}}/o/42"}}}]}]},
         {"name": "Ping", "request": "http://h/ping"}
       ]}"#;
+
+    #[test]
+    fn saved_logs_travel_too() {
+        use crate::logs::{Chip, Look, Term, Use};
+        let kind = LogKind::CloudWatch {
+            profile: "shop".into(),
+            region: "eu-west-1".into(),
+            groups: vec!["/till".into()],
+            query: "fields @message".into(),
+            minutes: 5,
+        };
+        let logs = vec![LogSource { id: "l".into(), name: "Till".into(), kind }];
+        let mut term = Term::typed("\u{5}0", Use::Mark).unwrap();
+        term.hue = Some(4);
+        let look = Look { off: vec!["l".into()], chips: vec![Chip::from(&term)], ..Default::default() };
+        let set = crate::store::LogSet { id: "s".into(), name: "Failed payments".into(), logs };
+        let all = [KeptLogs { set, look }];
+        let i = import("x.zip", &export_zip(&[], &[], &[], &all, false).unwrap()).unwrap();
+        assert_eq!((i.logs.as_slice(), i.summary().as_str()), (&all[..], "1 saved log"));
+        assert!(import("x.json", br#"{"_apier_logs": [{"id": 1}]}"#).is_err());
+        assert_eq!(import("till.json", export_logs(&all).as_bytes()).unwrap().logs, all);
+    }
+
+    #[test]
+    fn one_request_travels_alone() {
+        let r = Request {
+            name: "Pay".into(),
+            url: "{{url}}/pay".into(),
+            auth: Auth::Bearer { token: "abc".into() },
+            ..Request::default()
+        };
+        let i = import("pay.json", export_request(&r, false).as_bytes()).unwrap();
+        assert_eq!((i.summary().as_str(), i.collections.len()), ("1 request", 0));
+        let got = &i.requests[0];
+        assert_eq!((got.name.as_str(), got.url.as_str()), ("Pay", "{{url}}/pay"));
+        assert_ne!(got.id, r.id);
+        assert_eq!(got.auth, Auth::Bearer { token: String::new() }, "its secrets stay here");
+        // A telnet request goes along as a whole, and gets a new id too.
+        let t = Request { name: "Ping".into(), ..Request::telnet() };
+        let i = import("ping.json", export_request(&t, false).as_bytes()).unwrap();
+        assert!(i.requests[0].protocol == Protocol::Telnet && i.requests[0].id != t.id);
+    }
 
     #[test]
     fn reads_postman_v21() {
@@ -650,15 +774,95 @@ mod tests {
         e.vars = vec![Var::new("a", "1"), Var { secret: true, ..Var::new("k", "s3cret") }];
         let g = vec![Var::new("g", "9")];
 
-        let z = export_zip(&[c.clone()], &[e.clone()], &g, true).unwrap();
+        let z = export_zip(&[c.clone()], &[e.clone()], &g, &[], true).unwrap();
         let back = import("w.zip", &z).unwrap();
         assert_eq!(shape(&back.collections[0]), shape(&c));
         assert_eq!(back.environments[0].vars, e.vars);
         assert_eq!(back.globals, g);
         assert!(back.skipped.is_empty());
 
-        let z = export_zip(&[c], &[e], &g, false).unwrap();
+        let z = export_zip(&[c], &[e], &g, &[], false).unwrap();
         assert_eq!(import("w.zip", &z).unwrap().environments[0].vars[1].value, "");
+    }
+
+    #[test]
+    fn secrets_leave_only_when_asked() {
+        let hush = || "hush".to_owned();
+        let auths = [
+            Auth::Basic { username: "ada".into(), password: hush() },
+            Auth::Bearer { token: hush() },
+            Auth::ApiKey { key: "X-Shop".into(), value: hush(), in_query: false },
+        ];
+        // Telnet requests are also written whole.
+        let both = |a: Auth| [(a.clone(), Protocol::Http), (a, Protocol::Telnet)];
+        for (auth, protocol) in auths.into_iter().flat_map(both) {
+            let r = Request {
+                auth: auth.clone(),
+                protocol,
+                url: format!("http://ada:{0}@a.test/?api_key={0}&page=2", hush()),
+                params: vec![Param::new("api_key", hush()), Param::new("page", "2")],
+                headers: vec![Param::new("Cookie", hush()), Param::new("Accept", "*/*")],
+                body: Body::Form { fields: vec![Param::new("user_token", hush())] },
+                ..Default::default()
+            };
+            let mut c = Collection::new("Shop");
+            let mut inner = c.root.clone();
+            inner.id = "inner".into();
+            inner.auth = auth.clone();
+            inner.items = vec![Item::Request(Box::new(r))];
+            c.root.auth = auth;
+            c.root.items = vec![Item::Folder(inner)];
+            c.vars =
+                vec![Var { secret: true, ..Var::new("pin", hush()) }, Var::new("token_url", "http://t.test")];
+            let out = export_collection(&c, false);
+            assert!(!out.contains("hush"), "{out}");
+            for kept in ["*/*", "page=2", "http://t.test", "http://ada@a.test"] {
+                assert!(out.contains(kept), "{kept}: {out}");
+            }
+            assert!(import("a", out.as_bytes()).is_ok());
+            assert!(export_collection(&c, true).matches("hush").count() >= 8);
+        }
+        // The name of a variable gives nothing away.
+        let mut c = Collection::new("Shop");
+        c.root.auth = Auth::Bearer { token: "{{pin}}".into() };
+        assert!(export_collection(&c, false).contains("{{pin}}"));
+    }
+
+    #[test]
+    fn oauth_2_goes_both_ways_and_its_secrets_only_when_asked() {
+        let o = OAuth2 {
+            grant: Grant::Client,
+            token_url: "{{host}}/token".into(),
+            client_id: "shop".into(),
+            client_secret: "hush".into(),
+            password: "{{pass}}".into(),
+            scope: "orders".into(),
+            in_body: true,
+            ..Default::default()
+        };
+        let auth = Auth::OAuth2(Box::new(o.clone()));
+        let mut c = Collection::new("A");
+        c.root.auth = auth.clone();
+        let mut plain = Request { auth: auth.clone(), ..Default::default() };
+        // One that travels whole under `_apier` too.
+        let http_version = HttpVersion::Http1;
+        let whole =
+            Request { options: RequestOptions { http_version, ..Default::default() }, ..plain.clone() };
+        plain.name = "Plain".into();
+        c.root.items = [plain, whole].map(|r| Item::Request(Box::new(r))).into();
+        let back = |secrets| {
+            let text = export_collection(&c, secrets);
+            (import("a", text.as_bytes()).unwrap().collections.remove(0), text)
+        };
+        let (all, _) = back(true);
+        assert!(all.root.auth == auth && all.requests(None).iter().all(|r| r.auth == auth));
+        let (some, text) = back(false);
+        assert!(!text.contains("hush") && text.contains("{{pass}}"), "{text}");
+        let without = Auth::OAuth2(Box::new(OAuth2 { client_secret: String::new(), ..o }));
+        assert!(some.root.auth == without && some.requests(None).iter().all(|r| r.auth == without));
+        // As older exports have it.
+        let old = json!({"type": "oauth2", "oauth2": [{"key": "accessToken", "value": "abc"}]});
+        assert_eq!(auth_in(&old), Auth::Bearer { token: "abc".into() });
     }
 
     #[test]

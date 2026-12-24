@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/app"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/yusairiyap/api-er"
@@ -22,3 +23,7 @@ lto = "thin"
 codegen-units = 4
 strip = true
 panic = "abort"
+
+# Uses about 25 MB less, see the README there.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

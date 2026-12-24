@@ -89,19 +89,31 @@ impl Vault {
     }
 }
 
+/// Whether secrets are really sealed on this system.
+pub const SEALS: bool = sys::THERE;
+
+/// A value that was sealed for someone else and did not open.
+pub(crate) fn shut(s: &str) -> bool {
+    s.starts_with(MARK)
+}
+
+/// Fields that hold an address.
+const ADDRESSES: [&str; 4] = ["url", "proxy", "auth_url", "token_url"];
+
 /// Every secret in a file: variables marked so, passwords and tokens of a sign-in, and what has a
 /// telling name in headers, fields and addresses.
 fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(|v| secrets(v, f)),
         Value::Object(o) => {
-            if let Some(name) = secret_in(o)
-                && let Some(Value::String(s)) = o.get_mut(name)
-                && (s.starts_with(MARK) || telling(s))
-            {
-                f(s);
+            for name in secret_in(o) {
+                if let Some(Value::String(s)) = o.get_mut(*name)
+                    && (s.starts_with(MARK) || telling(s))
+                {
+                    f(s);
+                }
             }
-            for name in ["url", "proxy"] {
+            for name in ADDRESSES {
                 if let Some(Value::String(s)) = o.get_mut(name)
                     && (s.starts_with(MARK) || in_address(s))
                 {
@@ -114,20 +126,45 @@ fn secrets(v: &mut Value, f: &mut impl FnMut(&mut String)) {
     }
 }
 
-/// Which field of this object is a secret.
-fn secret_in(o: &Map<String, Value>) -> Option<&'static str> {
+/// Empty every secret in something to be shared, by the same rules. An address only loses the secret
+/// parts, and what is just the name of a variable stays.
+pub(crate) fn hush(v: &mut Value) {
+    fn addresses(v: &mut Value) {
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(addresses),
+            Value::Object(o) => {
+                for name in ADDRESSES {
+                    if let Some(Value::String(s)) = o.get_mut(name) {
+                        *s = without_secrets(s);
+                    }
+                }
+                o.values_mut().for_each(addresses);
+            }
+            _ => {}
+        }
+    }
+    addresses(v);
+    secrets(v, &mut |s| s.clear());
+}
+
+/// Which fields of this object are secrets.
+fn secret_in(o: &Map<String, Value>) -> &'static [&'static str] {
     match o.get("type").and_then(Value::as_str) {
-        Some("basic") => return Some("password"),
-        Some("bearer") => return Some("token"),
-        Some("apikey") => return Some("value"),
+        Some("basic") => return &["password"],
+        Some("bearer") => return &["token"],
+        Some("apikey" | "cookie") => return &["value"],
+        Some("oauth2") => return &["client_secret", "password"],
+        Some("token") => return &["access", "refresh"],
+        Some("certificate") => return &["passphrase"],
+        Some("aws") => return &["access", "secret", "token"],
         _ => {}
     }
     let named = o.get("key").and_then(Value::as_str).is_some_and(private);
-    (named || o.get("secret") == Some(&Value::Bool(true))).then_some("value")
+    if named || o.get("secret") == Some(&Value::Bool(true)) { &["value"] } else { &[] }
 }
 
 /// Whether there is more in it than names of variables: `Bearer {{token}}` gives nothing away.
-fn telling(s: &str) -> bool {
+pub(crate) fn telling(s: &str) -> bool {
     if !s.contains("{{") {
         return !s.trim().is_empty();
     }
@@ -153,6 +190,32 @@ fn in_address(s: &str) -> bool {
             .split(['&', '#'])
             .filter_map(|p| p.split_once('='))
             .any(|(name, value)| private(name) && telling(value))
+}
+
+/// The same address without what [`in_address`] finds.
+fn without_secrets(s: &str) -> String {
+    let (path, query) = s.split_at(s.find('?').unwrap_or(s.len()));
+    let from = path.find("://").map_or(0, |i| i + 3);
+    let to = path[from..].find('/').map_or(path.len(), |i| from + i);
+    let login = path[from..to].rsplit_once('@').and_then(|(who, host)| Some((who.split_once(':')?, host)));
+    let mut out = match login {
+        Some(((name, hidden), host)) if telling(hidden) => {
+            format!("{}{name}@{host}{}", &path[..from], &path[to..])
+        }
+        _ => path.to_owned(),
+    };
+    const ENDS: [char; 2] = ['&', '#'];
+    let query = query.strip_prefix('?').inspect(|_| out.push('?')).unwrap_or(query);
+    for part in query.split_inclusive(ENDS) {
+        let end = part.trim_end_matches(ENDS).len();
+        match part[..end].split_once('=') {
+            Some((name, value)) if private(name) && telling(value) => {
+                out.push_str(&format!("{name}={}", &part[end..]))
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -243,6 +306,7 @@ mod tests {
                 { "type": "basic", "username": "ada", "password": "tea" },
                 { "type": "bearer", "token": "abc" },
                 { "type": "apikey", "key": "X-Shop", "value": "milk", "in_query": false },
+                { "type": "aws", "profile": "shop", "access": "AK1", "secret": "tea", "token": "bun" },
             ],
             "requests": [
                 { "url": "http://a.test/?api_key=77&page=2" },
@@ -261,6 +325,9 @@ mod tests {
             "/auth/0/password",
             "/auth/1/token",
             "/auth/2/value",
+            "/auth/3/access",
+            "/auth/3/secret",
+            "/auth/3/token",
             "/requests/0/url",
             "/requests/1/url",
             "/proxy",
@@ -273,6 +340,7 @@ mod tests {
             "/headers/1/value",
             "/headers/2/value",
             "/auth/0/username",
+            "/auth/3/profile",
             "/requests/2/url",
         ] {
             assert!(!sealed(p), "{p}");
@@ -280,6 +348,20 @@ mod tests {
         assert!(!vault.open_with(&mut v, |s| Some(turned(s))), "nothing was left as it is");
         assert_eq!(v, before);
         assert!(vault.open_with(&mut v, |s| Some(turned(s))), "now there is");
+    }
+
+    #[test]
+    fn a_shared_address_only_loses_its_secrets() {
+        for (from, to) in [
+            ("http://ada:tea@a.test/x?page=2", "http://ada@a.test/x?page=2"),
+            ("{{host}}/x?api_key=77&page=2#a", "{{host}}/x?api_key=&page=2#a"),
+            ("http://a.test?page=2&token=a=b?c", "http://a.test?page=2&token="),
+            ("http://a.test/?token={{t}}", "http://a.test/?token={{t}}"),
+        ] {
+            let mut v = json!({ "url": from });
+            hush(&mut v);
+            assert_eq!(v["url"], to);
+        }
     }
 
     #[test]
@@ -306,6 +388,12 @@ mod tests {
             Auth::Basic { username: "u".into(), password: "hush".into() },
             Auth::Bearer { token: "hush".into() },
             Auth::ApiKey { key: "k".into(), value: "hush".into(), in_query: true },
+            Auth::OAuth2(Box::new(OAuth2 {
+                token_url: "http://a.test/token?key_token=hush".into(),
+                client_secret: "hush".into(),
+                password: "hush".into(),
+                ..Default::default()
+            })),
         ];
         for auth in auths {
             let r = Request { auth, headers: vec![Param::new("Cookie", "hush")], ..Default::default() };
@@ -320,6 +408,25 @@ mod tests {
             vault.open_with(&mut v, |s| Some(turned(s)));
             assert_eq!(serde_json::from_value::<Collection>(v).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn cookies_tokens_and_certificates_are_covered() {
+        use crate::{certs::ClientCert, cookies::Cookie, oauth::Token, store::Settings};
+        let cookie = Cookie { name: "visit".into(), value: "hush".into(), ..Default::default() };
+        let token = Token { access: "hush".into(), refresh: "hush".into(), ..Default::default() };
+        let certs = vec![ClientCert { passphrase: "hush".into(), ..Default::default() }];
+        let mut v = json!({
+            "cookies": [cookie],
+            "tokens": { "shop": token },
+            "settings": Settings { certs, ..Default::default() },
+        });
+        let before = v.clone();
+        let vault = Vault::default();
+        vault.seal_with(&mut v, |s| Ok(turned(s))).unwrap();
+        assert!(!v.to_string().contains("hush") && v.to_string().contains("visit"), "{v}");
+        vault.open_with(&mut v, |s| Some(turned(s)));
+        assert_eq!(v, before);
     }
 
     #[cfg(windows)]

@@ -100,11 +100,16 @@ impl Jump {
         }
         if tools.logs {
             cmd("Open logs", IconName::ScrollText, To::Go(Go::Logs));
+            for l in &s.log_sets {
+                cmd(&l.name, IconName::ScrollText, To::Go(Go::LogSet(l.id.clone())));
+            }
         }
+        cmd("Cookies", IconName::Cookie, To::Go(Go::Cookies));
         cmd("Globals", IconName::Globe, To::Go(Go::Globals));
         cmd("Import", IconName::Download, To::Go(Go::Import));
         cmd("Export", IconName::Upload, To::Go(Go::Export));
         cmd("Settings", IconName::Settings, To::Go(Go::Settings));
+        cmd("About api-er", IconName::Info, To::Go(Go::About));
         cmd("Switch light and dark", IconName::SunMoon, To::Look);
         v
     }

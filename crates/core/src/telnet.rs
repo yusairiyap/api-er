@@ -2,9 +2,10 @@
 //! with a telnet client.
 
 use crate::http::HttpDefaults;
-use crate::vars::Scope;
+use crate::vars::{Scope, spans};
 use crate::{Exchange, LineEnding, Request, StepResult, Telnet};
 use anyhow::{Context as _, Result, anyhow};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -62,6 +63,240 @@ pub fn printable(b: &[u8]) -> String {
         }
     }
     out
+}
+
+const NAMES: [&str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "TAB", "LF", "VT", "FF", "CR", "SO", "SI",
+    "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS",
+    "US",
+];
+
+/// What people call a byte: `ENQ`, `|`, or `xFF` for one without a name.
+pub fn name(b: u8) -> String {
+    match b {
+        0..32 => NAMES[b as usize].into(),
+        127 => "DEL".into(),
+        32..127 => (b as char).into(),
+        _ => format!("x{b:02X}"),
+    }
+}
+
+/// Text with the names of control bytes in it, and where those names are. Line breaks stay real.
+pub fn named(b: &[u8]) -> (String, Vec<Range<usize>>) {
+    fn put(b: u8, out: &mut String, at: &mut Vec<Range<usize>>) {
+        let from = out.len();
+        out.push_str(&name(b));
+        at.push(from..out.len());
+    }
+    let (mut out, mut at) = (String::with_capacity(b.len()), vec![]);
+    for chunk in b.utf8_chunks() {
+        let mut chars = chunk.valid().chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\n' | '\t' => out.push(c),
+                '\r' if chars.peek() == Some(&'\n') => {}
+                c if c.is_control() => put(c as u8, &mut out, &mut at),
+                c => out.push(c),
+            }
+        }
+        chunk.invalid().iter().for_each(|b| put(*b, &mut out, &mut at));
+    }
+    (out, at)
+}
+
+/// A text with the names of the control characters in it, where places can be found back.
+pub struct Shown {
+    pub text: String,
+    /// Where the names are, in order.
+    pub names: Vec<Range<usize>>,
+    /// Where those characters are in the text as it is.
+    raw: Vec<usize>,
+}
+
+impl Shown {
+    pub fn of(text: &str) -> Self {
+        let mut s = Self { text: String::with_capacity(text.len()), names: vec![], raw: vec![] };
+        for (i, c) in text.char_indices() {
+            if c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t') {
+                let from = s.text.len();
+                s.text.push_str(&name(c as u8));
+                s.names.push(from..s.text.len());
+                s.raw.push(i);
+            } else {
+                s.text.push(c);
+            }
+        }
+        s
+    }
+
+    /// The place here of one in the text as it is.
+    pub fn there(&self, raw: usize) -> usize {
+        match self.raw.partition_point(|r| *r < raw).checked_sub(1) {
+            Some(n) => self.names[n].end + raw - self.raw[n] - 1,
+            None => raw,
+        }
+    }
+
+    /// And back. A place within a name goes to its nearest side.
+    pub fn back(&self, at: usize) -> usize {
+        let Some(n) = self.names.partition_point(|r| r.start < at).checked_sub(1) else { return at };
+        let (name, raw) = (&self.names[n], self.raw[n]);
+        if at >= name.end {
+            raw + 1 + at - name.end
+        } else {
+            raw + usize::from((at - name.start) * 2 > name.len())
+        }
+    }
+}
+
+/// The brackets around a name in a field.
+const OPEN: char = '\u{2039}';
+const SHUT: char = '\u{203a}';
+
+/// The control character with this name.
+fn of_name(name: &str) -> Option<char> {
+    match NAMES.iter().position(|n| *n == name) {
+        Some(b) => Some(b as u8 as char),
+        None => (name == "DEL").then_some('\u{7f}'),
+    }
+}
+
+/// How control characters look in a one-line field, which draws nothing for them: `‹ENQ›`.
+/// A name that lost a bracket goes away as a whole, so one Backspace removes it.
+pub fn spell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = after;
+        if c == OPEN {
+            let len = after.bytes().take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit()).count();
+            let whole = after[len..].starts_with(SHUT);
+            if whole && of_name(&after[..len]).is_some() {
+                out.push(OPEN);
+                out.push_str(&after[..len]);
+                out.push(SHUT);
+                rest = &after[len + SHUT.len_utf8()..];
+            } else if whole && len < 4 {
+                rest = &after[len + SHUT.len_utf8()..];
+            } else if let Some(n) = (2..=len.min(3)).rev().find(|n| of_name(&after[..*n]).is_some()) {
+                rest = &after[n..];
+            } else {
+                out.push(c);
+            }
+        } else if c == SHUT {
+            match [3, 2]
+                .into_iter()
+                .find(|n| out.get(out.len().wrapping_sub(*n)..).and_then(of_name).is_some())
+            {
+                Some(n) => out.truncate(out.len() - n),
+                None => out.push(c),
+            }
+        } else if c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t') {
+            out.push(OPEN);
+            out.push_str(&name(c as u8));
+            out.push(SHUT);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where the names are in such a text.
+pub fn spelled(s: &str) -> Vec<Range<usize>> {
+    let end = |at: usize| {
+        let name = at + OPEN.len_utf8();
+        let to = name + s[name..].find(SHUT)?;
+        of_name(&s[name..to]).map(|_| at..to + SHUT.len_utf8())
+    };
+    s.match_indices(OPEN).filter_map(|(at, _)| end(at)).collect()
+}
+
+/// The text such a field stands for.
+pub fn unspell(s: &str) -> String {
+    let (mut out, mut from) = (String::with_capacity(s.len()), 0);
+    for r in spelled(s) {
+        out.push_str(&s[from..r.start]);
+        out.extend(of_name(&s[r.start + OPEN.len_utf8()..r.end - SHUT.len_utf8()]));
+        from = r.end;
+    }
+    out + &s[from..]
+}
+
+/// The escapes in a message as it is written, and the byte each one stands for.
+pub fn escapes(s: &str) -> Vec<(Range<usize>, u8)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(n) = s[i..].find('\\') {
+        i += n;
+        let len = match s.as_bytes().get(i + 1) {
+            Some(b'r' | b'n' | b't' | b'0' | b'\\') => 2,
+            Some(b'x') if s.get(i + 2..i + 4).is_some_and(|h| u8::from_str_radix(h, 16).is_ok()) => 4,
+            _ => 1,
+        };
+        if len > 1 {
+            out.push((i..i + len, unescape(&s[i..i + len])[0]));
+        }
+        i += len;
+    }
+    out
+}
+
+/// A byte as it is written in a message.
+fn written(b: u8) -> String {
+    match b {
+        b'\t' => "\\t".into(),
+        b'\r' => "\\r".into(),
+        b'\n' => "\\n".into(),
+        b if b.is_ascii_control() => format!("\\x{b:02x}"),
+        b => (b as char).into(),
+    }
+}
+
+/// The same message with escapes for the control characters nobody can see.
+pub fn visible(s: &str) -> String {
+    let show = |c: char| if c.is_ascii_control() { written(c as u8) } else { c.into() };
+    s.chars().map(show).collect()
+}
+
+/// The control byte that seems to stand between the parts of a message.
+pub fn separator(s: &str) -> Option<u8> {
+    // Line ends and what goes around a whole message.
+    const NOT: [u8; 7] = [0, 2, 3, 4, b'\r', b'\n', 127];
+    let mut count = [0usize; 128];
+    for (_, b) in escapes(&visible(s)) {
+        if b.is_ascii_control() && !NOT.contains(&b) {
+            count[b as usize] += 1;
+        }
+    }
+    let most = *count.iter().max()?;
+    count.iter().position(|n| *n == most && most > 0).map(|b| b as u8)
+}
+
+/// A message cut at every `by`, but not inside a `{{variable}}`.
+pub fn split(s: &str, by: u8) -> Vec<String> {
+    let escapes = escapes(s);
+    let mut cuts: Vec<_> = escapes.iter().filter(|e| e.1 == by).map(|e| e.0.clone()).collect();
+    if !by.is_ascii_control() {
+        let vars = spans(s);
+        let within =
+            |i: usize| escapes.iter().any(|e| e.0.contains(&i)) || vars.iter().any(|v| v.contains(&i));
+        cuts.extend(s.match_indices(by as char).map(|(i, _)| i..i + 1).filter(|r| !within(r.start)));
+        cuts.sort_by_key(|r| r.start);
+    }
+    let mut from = 0;
+    let mut out = vec![];
+    for c in cuts {
+        out.push(s[from..c.start].to_owned());
+        from = c.end;
+    }
+    out.push(s[from..].to_owned());
+    out
+}
+
+pub fn join(parts: &[String], by: u8) -> String {
+    parts.join(&written(by))
 }
 
 /// Classic hex dump, 16 bytes a row.
@@ -303,6 +538,63 @@ mod tests {
     }
 
     #[test]
+    fn control_bytes_have_names() {
+        let (text, at) = named(b"CUP\x05\x057\r\nok\r\x03\xff");
+        assert_eq!(text, "CUPENQENQ7\nokCRETXxFF");
+        let names: Vec<_> = at.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(names, ["ENQ", "ENQ", "CR", "ETX", "xFF"]);
+    }
+
+    #[test]
+    fn a_field_spells_control_characters() {
+        let raw = "\u{5}0\u{5} a\u{1}H\u{7f}";
+        let shown = spell(raw);
+        assert_eq!(shown, "\u{2039}ENQ\u{203a}0\u{2039}ENQ\u{203a} a\u{2039}SOH\u{203a}H\u{2039}DEL\u{203a}");
+        assert_eq!((spell(&shown), unspell(&shown).as_str()), (shown.clone(), raw));
+        assert_eq!(spelled(&shown).len(), 4);
+        // Without one of its brackets, or a letter, the name goes.
+        for cut in ["a\u{2039}ENQb", "aENQ\u{203a}b", "a\u{2039}EQ\u{203a}b"] {
+            assert_eq!(spell(cut), "ab");
+        }
+        // Brackets of someone else stay, and so do words that are like names.
+        for text in ["\u{2039}hello\u{203a}", "ENQ", "\u{203a} a", "\u{2039}"] {
+            assert_eq!((spell(text), unspell(text)), (text.into(), text.into()));
+        }
+    }
+
+    #[test]
+    fn places_are_found_among_names() {
+        let raw = "a\u{5}\u{5}bé\n\u{3}";
+        let s = Shown::of(raw);
+        assert_eq!(s.text, "aENQENQbé\nETX");
+        for (i, _) in raw.char_indices().chain([(raw.len(), ' ')]) {
+            assert_eq!(s.back(s.there(i)), i);
+        }
+        assert_eq!((s.there(2), s.there(3), s.there(raw.len())), (4, 7, s.text.len()));
+        // Within the first name.
+        assert_eq!((s.back(2), s.back(3)), (1, 2));
+        assert_eq!(Shown::of("plain").back(3), 3);
+    }
+
+    #[test]
+    fn a_message_comes_apart_and_together() {
+        let raw = "CUP\u{5}7\u{5}\u{5}oat\u{3}";
+        let shown = visible(raw);
+        assert_eq!(shown, r"CUP\x057\x05\x05oat\x03");
+        assert_eq!(unescape(&shown), raw.as_bytes());
+        assert_eq!((separator(raw), separator(&shown)), (Some(5), Some(5)));
+        let parts = split(&shown, 5);
+        assert_eq!(parts, ["CUP", "7", "", r"oat\x03"]);
+        assert_eq!(join(&parts, 5), shown);
+        // One that is escaped itself, line ends and frames are none.
+        assert_eq!(separator(r"\x02a\\x05b\r\n\x03"), None);
+        assert_eq!(split(r"a\\x05b", 5).len(), 1);
+        assert_eq!(split("a|{{b|c}}|d", b'|'), ["a", "{{b|c}}", "d"]);
+        assert_eq!(split(r"a\tb", b'\t'), ["a", "b"]);
+        assert_eq!(join(&split("a|b", b'|'), b'|'), "a|b");
+    }
+
+    #[test]
     fn negotiation_survives_split_packets() {
         let mut n = Negotiator::default();
         assert_eq!(n.feed(&[b'a', 255, 253]), (b"a".to_vec(), vec![]));
@@ -335,7 +627,8 @@ mod tests {
         r.url = addr.to_string();
         r.telnet.wait_banner = true;
         r.telnet.quiet_ms = 50;
-        r.telnet.steps = vec![TelnetStep { send: "PING {{n}}".into(), expect: "/^PONG/".into() }];
+        r.telnet.steps =
+            vec![TelnetStep { send: "PING {{n}}".into(), expect: "/^PONG/".into(), parts: None }];
         let mut scope = Scope::default();
         scope.env.insert("n".into(), "7".into());
         let job = crate::send::Job::new(r, Default::default(), scope, HttpDefaults::default());

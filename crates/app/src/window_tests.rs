@@ -438,6 +438,8 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         state(cx).update(cx, |s, cx| {
             store.save_collection(&kept).unwrap();
             s.collections = store.collections();
+            let set = api_er_core::store::LogSet { id: "set".into(), name: "Till".into(), logs: vec![] };
+            s.save_log_set(set, cx);
             cx.notify();
             s.environments[0].id.clone()
         })
@@ -450,6 +452,7 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         Go::Globals,
         Go::Runner(Some(folder.clone())),
         Go::Logs,
+        Go::LogSet("set".into()),
         Go::Settings,
         Go::Request(Box::new(draft.clone())),
     ];
@@ -491,13 +494,14 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
         Page::Environment(None),
         Page::Runner(folder),
         Page::Logs,
+        Page::LogSet("set".into()),
         Page::Settings,
         Page::Request,
     ];
     assert_eq!(kinds, all);
     let url = |t: &TabState| (t.request.as_ref().unwrap().url.clone(), t.dirty);
     assert_eq!(url(&tabs[0]), ("http://saved/edited".into(), true));
-    assert_eq!(url(&tabs[7]), ("http://draft".into(), true));
+    assert_eq!(url(&tabs[8]), ("http://draft".into(), true));
     assert_eq!(first.panes[0].active, 0);
     // The saved request itself is untouched until someone saves.
     assert_eq!(store.collections()[0].requests(None)[0].url, "http://saved");
@@ -511,11 +515,11 @@ fn closing_the_window_loses_nothing(cx: &mut TestAppContext) {
     // Tabs of things that are gone are left out, and the one in front stays in front.
     cx.update(|cx| state(cx).update(cx, |s, _| s.collections.clear()));
     let mut gone = first.clone();
-    gone.panes[0].active = 7;
+    gone.panes[0].active = 8;
     store.save("session", &gone).unwrap();
     let w = start(cx);
     let last = close(cx, w);
-    assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (6, 5));
+    assert_eq!((last.panes[0].tabs.len(), last.panes[0].active), (7, 6));
 }
 
 /// A window with a collection of two folders, and requests `a`, `b` and `c` in tabs 2, 3 and 4.
@@ -1061,4 +1065,378 @@ fn the_warm_up_is_switched_on_where_one_sends_many(cx: &mut TestAppContext) {
     after(w, cx, |w, cx| w.press("up", cx));
     after(w, cx, |w, cx| w.press("enter", cx));
     assert!(on(cx), "the last one in the menu");
+}
+
+#[gpui_kit::test]
+fn cookies_have_a_tab(cx: &mut TestAppContext) {
+    use api_er_core::cookies::Cookie;
+    let w = open("cookies", cx);
+    cx.update_window(w, |_, _, cx| {
+        state(cx).update(cx, |s, cx| {
+            let cookie = |name: &str, domain: &str| Cookie {
+                name: name.into(),
+                value: "abc".into(),
+                domain: domain.into(),
+                ..Default::default()
+            };
+            for (n, d) in [("cup", "coffee.example"), ("lid", "coffee.example"), ("cup", "tea.example")] {
+                s.put_cookie(None, cookie(n, d), cx);
+            }
+            s.go(crate::state::Go::Cookies, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Two sites and three cookies are five rows.
+    let rows = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            (0..9usize).filter(|i| window.try_find(*i).is_some()).count()
+        })
+        .unwrap()
+    };
+    assert_eq!(rows(cx), 3);
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.clear_cookies(Some("coffee.example"), cx)));
+    cx.run_until_parked();
+    assert_eq!(rows(cx), 1);
+    // The dialog for a new one says what is missing, and then adds it.
+    cx.update_window(w, |_, window, cx| crate::cookies_view::open(None, window, cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        let mut fill = |hint: &str, text: &str| {
+            let at = window.find_all_by_label(hint).last().unwrap().bounds().center();
+            click(at, window, cx);
+            window.input(text, cx);
+            window.render_frame(cx);
+        };
+        fill("api.example.com", "https://milk.example/oat");
+        fill("session", "carton");
+        let save = window.find_all_by_label("Save").last().unwrap().bounds().center();
+        click(save, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let sites: Vec<_> =
+        cx.update(|cx| state(cx).read(cx).jar.list().into_iter().map(|c| c.domain).collect::<Vec<_>>());
+    assert_eq!(sites, ["milk.example", "tea.example"]);
+    // Saved a moment later, and there after a new start.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let saved: Vec<Cookie> = cx.update(|cx| state(cx).read(cx).store.load("cookies"));
+    assert_eq!(saved.len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_new_version_is_told_once(cx: &mut TestAppContext) {
+    let w = open("update", cx);
+    let there = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("update").is_some()
+        })
+        .unwrap()
+    };
+    let tell = |cx: &mut TestAppContext, v: &str| {
+        cx.update(|cx| {
+            state(cx).update(cx, |s, cx| {
+                s.updates.latest = v.into();
+                cx.notify();
+            })
+        });
+    };
+    assert!(!there(cx));
+    tell(cx, api_er_core::update::HERE);
+    assert!(!there(cx));
+    tell(cx, "999.0.0");
+    assert!(there(cx));
+    cx.update_window(w, |_, window, cx| window.click("skip-update", cx)).unwrap();
+    assert!(!there(cx));
+    tell(cx, "999.0.1");
+    assert!(there(cx));
+    cx.update(|cx| crate::settings_view::edit(cx, |s| s.updates = false));
+    assert!(!there(cx));
+}
+
+#[gpui_kit::test]
+fn signing_in_has_a_form(cx: &mut TestAppContext) {
+    use crate::auth::AuthEditor;
+    use api_er_core::{Auth, Grant, OAuth2};
+    open("oauth", cx);
+    let o = OAuth2 {
+        grant: Grant::Client,
+        token_url: "{{host}}/token".into(),
+        client_id: "barista".into(),
+        client_secret: "{{secret}}".into(),
+        scope: "orders".into(),
+        ..Default::default()
+    };
+    let auth = Auth::OAuth2(Box::new(o));
+    let mut form = None;
+    let w = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+        let f = cx.new(|cx| AuthEditor::new(&auth, true, "none", window, cx));
+        form = Some(f.clone());
+        Root::new(f, window, cx)
+    });
+    let form = form.unwrap();
+    let look = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            ["Get new token", "Sign in", "Username"].map(|l| window.try_find_by_label(l).is_some())
+        })
+        .unwrap()
+    };
+    // What was there comes back unchanged.
+    cx.update(|cx| assert_eq!(form.read(cx).value(cx), auth));
+    assert_eq!(look(cx)[..2], [true, false]);
+    cx.update_window(w.into(), |_, window, cx| window.click(("grant", 0usize), cx)).unwrap();
+    assert_eq!(look(cx)[..2], [false, true]);
+    cx.update(|cx| {
+        let Auth::OAuth2(o) = form.read(cx).value(cx) else { panic!("still OAuth 2") };
+        assert_eq!((o.grant, o.client_id.as_str()), (Grant::Browser, "barista"));
+    });
+}
+
+#[gpui_kit::test]
+fn certificates_are_set_by_host(cx: &mut TestAppContext) {
+    let w = open("certs", cx);
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(crate::state::Go::Settings, cx)));
+    cx.run_until_parked();
+    let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    act(cx, &|w, cx| w.click(("group", 4usize), cx));
+    act(cx, &|w, cx| w.click("add-cert", cx));
+    act(cx, &|w, cx| {
+        let at = w.find_all_by_label("api.example.com or *.example.com")[0].bounds().center();
+        click(at, w, cx);
+        w.input("till.example", cx);
+    });
+    act(cx, &|w, _| assert!(w.try_find(("cert", 0usize)).is_some()));
+    cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert_eq!(s.settings.certs[0].host, "till.example");
+        assert_eq!(s.http().certs.len(), 1);
+    });
+    act(cx, &|w, cx| w.click(("cert-off", 0usize), cx));
+    cx.update(|cx| assert!(state(cx).read(cx).settings.certs.is_empty()));
+}
+
+#[gpui_kit::test]
+fn logs_have_a_panel(cx: &mut TestAppContext) {
+    use api_er_core::logs::{Chip, Look, Term, Use};
+    use api_er_core::{Collection, Item, LogKind, LogSource, Request};
+    let w = open("log-panel", cx);
+    let log = |name: &str| LogSource {
+        id: name.into(),
+        name: name.into(),
+        kind: LogKind::Local { path: format!("no such {name}"), pattern: String::new() },
+    };
+    let mut order = Request { name: "Order".into(), url: "http://a".into(), ..Default::default() };
+    order.logs = vec![log("bar")];
+    let id = order.id.clone();
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            let mut c = Collection::new("Shop");
+            c.root.items = vec![
+                Item::Request(Box::new(order)),
+                Item::Request(Box::new(Request { name: "Quiet".into(), ..Default::default() })),
+            ];
+            s.add_collection(c, cx);
+            s.edit_settings(cx, |s| s.tools.logs = true);
+            s.save_logs(vec![log("till")], cx);
+            let chips = Term::typed("health", Use::Hide).iter().map(Chip::from).collect();
+            s.save_log_look(&id, Look { chips, ..Default::default() }, cx);
+        })
+    });
+    cx.run_until_parked();
+    let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let session = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update(|cx| state(cx).read(cx).store.load::<Session>("session"))
+    };
+    let front = |cx: &mut TestAppContext| {
+        let s = session(cx);
+        s.panes[0].tabs[s.panes[0].active].clone()
+    };
+    // The rail opens the panel and the Logs tab.
+    act(cx, &|w, cx| w.click("Logs", cx));
+    assert_eq!(front(cx).page, Page::Logs);
+    // Logs, a group and the one request that has some, and how to save.
+    act(cx, &|w, _| assert!((0..3usize).all(|i| w.try_find(("log-row", i)).is_some())));
+    act(cx, &|w, _| assert!(w.try_find(("log-row", 3usize)).is_none()));
+    act(cx, &|w, cx| w.click(("log-row", 2usize), cx));
+    let tab = front(cx);
+    assert_eq!((tab.request.unwrap().id, tab.section.as_str()), (id.clone(), "Logs"));
+    // Saved from there with its filter, it is a tab and a row of its own.
+    act(cx, &|w, cx| w.click("save-logs", cx));
+    act(cx, &|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.input("Bar without health", cx);
+        w.render_frame(cx);
+        w.press("enter", cx);
+    });
+    let set = cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert_eq!((s.log_sets.len(), s.log_sets[0].name.as_str()), (1, "Bar without health"));
+        assert_eq!(s.log_look(&s.log_sets[0].id), s.log_look(&id));
+        s.log_sets[0].id.clone()
+    });
+    assert_eq!(front(cx).page, Page::LogSet(set.clone()));
+    act(cx, &|w, cx| w.click(("log-row", 0usize), cx));
+    assert_eq!(front(cx).page, Page::Logs);
+    act(cx, &|w, cx| w.click(("log-row", 2usize), cx));
+    assert_eq!(front(cx).page, Page::LogSet(set.clone()));
+    // A copy of its tab is saved too, filter and all.
+    let menu = |cx: &mut TestAppContext, at: Point<Pixels>, item: usize| {
+        act(cx, &|w, cx| {
+            w.pointer_move(at, None, cx);
+            w.pointer_down(at, MouseButton::Right, cx);
+            w.pointer_up(at, MouseButton::Right, cx);
+        });
+        (0..item).for_each(|_| act(cx, &|w, cx| w.press("down", cx)));
+        act(cx, &|w, cx| w.press("enter", cx));
+    };
+    let middle = |cx: &mut TestAppContext, find: &dyn Fn(&Window) -> Point<Pixels>| {
+        cx.update_window(w, |_, w, cx| {
+            w.render_frame(cx);
+            find(w)
+        })
+        .unwrap()
+    };
+    let tab = middle(cx, &|w| {
+        let last = (0..50usize).rev().find_map(|i| w.try_find(("tab", i)));
+        last.unwrap().bounds().center()
+    });
+    menu(cx, tab, 2);
+    let copy = cx.update(|cx| {
+        let s = state(cx).read(cx);
+        let copy = s.log_sets.iter().find(|s| s.name == "Bar without health copy").unwrap();
+        assert_eq!(s.log_look(&copy.id), s.log_look(&set));
+        copy.id.clone()
+    });
+    assert_eq!(front(cx).page, Page::LogSet(copy.clone()));
+    // A right click on a chip has its menu: the fourth switches it off.
+    let chip = middle(cx, &|w| w.find(("chip", 0usize)).bounds().center());
+    menu(cx, chip, 4);
+    cx.update(|cx| {
+        let s = state(cx).read(cx);
+        assert!(!s.log_look(&copy).chips[0].on && s.log_look(&set).chips[0].on);
+    });
+    // They travel, and coming back to where they are adds nothing.
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            let all = s.kept_logs();
+            assert_eq!(
+                all.iter().map(|l| &*l.set.name).collect::<Vec<_>>(),
+                ["Bar without health", "Bar without health copy", "Logs"]
+            );
+            let zip = api_er_core::postman::export_zip(&[], &[], &[], &all, false).unwrap();
+            for left in [3, 3] {
+                s.absorb(api_er_core::postman::import("x.zip", &zip).unwrap(), cx);
+                assert_eq!(s.log_sets.len(), left);
+            }
+            assert!(s.kept_logs()[2].set.name == "Logs" && s.kept_logs()[2].set.logs == s.logs);
+        })
+    });
+    // Deleted, its tab goes too.
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.remove_log_set(&set, cx)));
+    cx.run_until_parked();
+    assert!(session(cx).panes[0].tabs.iter().all(|t| t.page != Page::LogSet(set.clone())));
+}
+
+#[gpui_kit::test]
+fn about_tells_the_version(cx: &mut TestAppContext) {
+    let w = open("about", cx);
+    let see = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(w, |_, window, cx| {
+            window.render_frame(cx);
+            let new = window.try_find_by_label("Get 999.0.0").is_some();
+            (window.try_find("version").is_some(), new)
+        })
+        .unwrap()
+    };
+    cx.update(|cx| state(cx).update(cx, |s, cx| s.go(crate::state::Go::About, cx)));
+    assert_eq!(see(cx), (true, false));
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            // Closing the notice does not hide it here.
+            s.updates.latest = "999.0.0".into();
+            s.updates.closed = "999.0.0".into();
+            cx.notify();
+        })
+    });
+    assert_eq!(see(cx), (true, true));
+}
+
+#[gpui_kit::test]
+fn a_request_is_shared_as_a_file(cx: &mut TestAppContext) {
+    use crate::transfer;
+    use api_er_core::{Collection, Folder, Item, Request};
+    let w = open("share", cx);
+    let mut pay = Request { name: "Pay: now".into(), url: "http://a".into(), ..Default::default() };
+    pay.headers = vec![api_er_core::Param::new("Authorization", "Bearer abc")];
+    let id = pay.id.clone();
+    let mut till = Folder::new("Till");
+    till.items = vec![Item::Request(Box::new(pay))];
+    let folder = till.id.clone();
+    let mut shop = Collection::new("Shop");
+    shop.root.items = vec![Item::Folder(till)];
+    let root = shop.root.id.clone();
+    cx.update(|cx| {
+        state(cx).update(cx, |s, cx| {
+            s.expanded.extend([root.clone(), folder.clone()]);
+            s.add_collection(shop, cx);
+            assert_eq!(s.folder_at(&id).as_ref(), Some(&folder));
+            assert_eq!(s.folder_at(&folder).as_ref(), Some(&folder));
+            assert_eq!(s.folder_at(&root).as_ref(), Some(&root));
+        });
+        let name = |id: &str| transfer::parcel(id, cx).unwrap().0;
+        assert_eq!(name(&folder), "Till.postman_collection.json");
+        assert_eq!(name(&root), "Shop.postman_collection.json");
+    });
+    cx.run_until_parked();
+    // Pulled out of the window, the row becomes a file.
+    let file = std::env::temp_dir().join("api-er-shared").join("Pay- now.request.json");
+    let _ = std::fs::remove_file(&file);
+    cx.update_window(w, |_, window, cx| {
+        window.render_frame(cx);
+        let from = window.find(("row", 2usize)).bounds().center();
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(from + point(px(20.), px(0.)), Some(MouseButton::Left), cx);
+        window.render_frame(cx);
+        window.pointer_move(point(px(-30.), px(300.)), Some(MouseButton::Left), cx);
+    })
+    .unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("abc"));
+    // It comes back into the folder it is dropped on, else as a tab to be saved.
+    for (at, inside) in [(Some(folder.clone()), 2), (None, 2)] {
+        let file = file.clone();
+        cx.update_window(w, |_, window, cx| transfer::import_into(vec![file], at, window, cx)).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(state(cx).read(cx).collections[0].requests(None).len(), inside));
+    }
+    let s = after(w, cx, |_, _| ());
+    let open = |t: &&api_er_core::store::TabState| t.request.as_ref().is_some_and(|r| r.name == "Pay: now");
+    assert_eq!(s.panes[0].tabs.iter().filter(open).count(), 2);
 }

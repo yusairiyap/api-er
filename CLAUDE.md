@@ -13,7 +13,12 @@ crates/core   the engine, no UI. Tested without a window.
   complete.rs   what to suggest while typing: variables, pm.*, script words
   send.rs       Job -> scripts, HTTP or telnet, scripts -> (Exchange, Scope). The one way to send.
   http.rs       reqwest, per-phase timing, client cache
-  telnet.rs     steps, expected replies, negotiation
+  oauth.rs      OAuth 2: grants, PKCE, the sign-in answer on a local port, tokens and their renewal
+  cookies.rs    the cookie jar every request shares
+  certs.rs      client certificates by host
+  trace.rs      the value of an answer that its logs follow
+  update.rs     asks GitHub for the latest version
+  telnet.rs     steps, expected replies, negotiation, names of control bytes, messages cut in parts
   script.rs     pm.* in QuickJS; the JS half is prelude.js, bundled libraries are in vendor/
   runner.rs     functional runs and load tests, histogram
   logs.rs       following files, what to colour in a log, filters; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
@@ -35,7 +40,8 @@ crates/app    the window
   peek.rs       the value of a variable under the pointer, for every field drawn by suggest.rs
   request_view.rs response_view.rs   a request tab; repeat.rs sends it many times
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
-  log_lines.rs  the lines inside logs_view.rs: opened in place, selected like text, panned
+  log_lines.rs  the lines inside logs_view.rs: opened in place or in a popup, selected like text, panned
+  log_list.rs   the logs in the left panel: saved ones and those beside requests
   float.rs      menus and tooltips: ours, so they are themed and fade out too
   env_menu.rs   the environment picker with its search
   zoom.rs       Ctrl with +, - or the wheel over an editor, an answer or a log: the size of that text
@@ -45,7 +51,8 @@ crates/app    the window
   tray.rs       the icon beside the clock with its menu, and waking the api-er that waits there
   log_text.rs   coloured logs   frost.rs  the glass behind a frosted window, no flicker while resizing
   shots.rs      takes the pictures for promotion, see docs/BRAND.md
-  sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs
+  sidebar.rs console.rs jump.rs wizard.rs transfer.rs save_dialog.rs kv.rs auth.rs cookies_view.rs
+vendor/gpui_renderer_d3d11   the library that draws on Windows, with two small changes for memory (see its README)
 ```
 
 ## Run and check
@@ -101,4 +108,4 @@ cargo fmt --all
 
 ## Not there yet
 
-Roughly in order of use: OAuth 2 sign-in flow, client certificates, `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, cookie manager, load test history to compare runs.
+Roughly in order of use: `pm.execution.setNextRequest`, `CryptoJS.AES`, WebSocket and SSE, OpenAPI import, load test history to compare runs.

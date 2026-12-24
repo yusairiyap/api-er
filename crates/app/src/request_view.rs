@@ -52,10 +52,38 @@ const BODY_KINDS: [(BodyKind, &str); 6] = [
     (BodyKind::GraphQl, "GraphQL"),
 ];
 
+/// One message over telnet.
 struct Step {
-    send: Entity<InputState>,
+    /// The message, in parts if it is cut `by` a character.
+    send: Vec<(Entity<InputState>, Subscription)>,
+    by: Option<u8>,
+    /// What someone chose to cut it by, see [`TelnetStep::parts`].
+    chosen: Option<u8>,
     expect: Entity<InputState>,
-    _subs: [Subscription; 2],
+    _sub: Subscription,
+}
+
+impl Step {
+    fn message(&self, cx: &App) -> String {
+        let parts: Vec<_> = self.send.iter().map(|p| p.0.read(cx).value().to_string()).collect();
+        telnet::join(&parts, self.by.unwrap_or(b'|'))
+    }
+}
+
+/// What the parts of a message are often cut by.
+const CUTS: [u8; 11] = [5, 0x1c, 0x1d, 0x1e, 0x1f, b'\t', b'|', b',', b';', b'^', b'~'];
+
+/// The colour in a message: variables and bytes written as escapes.
+fn message_marks(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut all = api_er_core::vars::spans(text);
+    let more: Vec<_> = telnet::escapes(text).into_iter().map(|e| e.0).collect();
+    all.extend(
+        more.into_iter()
+            .filter(|r| !all.iter().any(|v| v.start < r.end && r.start < v.end))
+            .collect::<Vec<_>>(),
+    );
+    all.sort_by_key(|r| r.start);
+    all
 }
 
 /// The draft or its saved state changed: tab titles and the session care.
@@ -86,6 +114,8 @@ pub struct RequestView {
     steps: Vec<Step>,
     quiet: Entity<InputState>,
     logs: Option<Entity<LogsView>>,
+    /// The answer the logs know about.
+    followed: Option<Id>,
     response: Entity<ResponseView>,
     sending: Option<tokio::task::AbortHandle>,
     progress: Progress,
@@ -196,6 +226,7 @@ impl RequestView {
                 }
             }));
         }
+        subs.push(cx.observe(&response, |this, _, cx| this.tell_logs(cx)));
         subs.push(cx.subscribe_in(
             &response,
             window,
@@ -231,6 +262,7 @@ impl RequestView {
             quiet,
             steps: vec![],
             logs: None,
+            followed: None,
             response,
             sending: None,
             progress: Progress::default(),
@@ -245,15 +277,88 @@ impl RequestView {
     }
 
     fn step(&self, s: &TelnetStep, window: &mut Window, cx: &mut Context<Self>) -> Step {
-        let send = suggest::line(&s.send, "Text to send", &self.req.id, window, cx);
+        let text = telnet::visible(&s.send);
+        let by = s.parts.or_else(|| telnet::separator(&text)).filter(|b| *b != 0);
+        let send = self.fields(&text, by, window, cx);
         let expect = suggest::line(&s.expect, "Reply contains, or /regex/", &self.req.id, window, cx);
         let on = |this: &mut Self, _, e: &InputEvent, cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
                 this.pull(cx);
             }
         };
-        let _subs = [cx.subscribe(&send, on), cx.subscribe(&expect, on)];
-        Step { send, expect, _subs }
+        let _sub = cx.subscribe(&expect, on);
+        Step { send, by, chosen: s.parts, expect, _sub }
+    }
+
+    /// A field for each part of a message.
+    fn fields(
+        &self,
+        text: &str,
+        by: Option<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Entity<InputState>, Subscription)> {
+        let parts = by.map_or_else(|| vec![text.to_owned()], |b| telnet::split(text, b));
+        let hint = if by.is_some() { "empty" } else { "Text to send" };
+        let field = |p: String| {
+            let e = suggest::marked_line(&p, hint, &self.req.id, message_marks, window, cx);
+            let sub = cx.subscribe_in(&e, window, |this, e, ev: &InputEvent, w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.typed(e.clone(), w, cx);
+                }
+            });
+            (e, sub)
+        };
+        parts.into_iter().map(field).collect()
+    }
+
+    /// Someone typed or pasted in a message. What cuts it makes new parts at once.
+    fn typed(&mut self, e: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = |s: &Step| s.send.iter().position(|p| p.0 == e);
+        let Some((ix, part)) = self.steps.iter().enumerate().find_map(|(i, s)| Some((i, at(s)?))) else {
+            return;
+        };
+        let raw = e.read(cx).value().to_string();
+        let text = telnet::visible(&raw);
+        let pasted = text != raw;
+        let after = telnet::visible(&raw[e.read(cx).cursor().min(raw.len())..]).len();
+        let s = &mut self.steps[ix];
+        if s.by.is_none() && s.chosen.is_none() && pasted {
+            s.by = telnet::separator(&text);
+        }
+        let by = s.by;
+        if pasted || by.is_some_and(|b| telnet::split(&text, b).len() > 1) {
+            let new = self.fields(&text, by, window, cx);
+            // Go on where the caret was.
+            if let Some((last, _)) = new.last() {
+                last.update(cx, |i, cx| {
+                    let to = i.value().len().saturating_sub(after);
+                    i.set_selected_range(to..to, cx);
+                });
+                last.focus_handle(cx).focus(window, cx);
+            }
+            self.steps[ix].send.splice(part..=part, new);
+        }
+        self.pull(cx);
+    }
+
+    /// Cut a message by another character. 0 makes it one line, `None` what fits it.
+    fn cut(&mut self, ix: usize, by: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.steps.get(ix) else { return };
+        let (send, expect) = (s.message(cx), s.expect.read(cx).value().to_string());
+        self.steps[ix] = self.step(&TelnetStep { send, expect, parts: by }, window, cx);
+        self.pull(cx);
+    }
+
+    /// Put an empty part at `at`, or take the one there away.
+    fn part(&mut self, ix: usize, at: usize, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let new = if add { self.fields("", self.steps[ix].by, window, cx) } else { vec![] };
+        if let Some((e, _)) = new.first() {
+            e.focus_handle(cx).focus(window, cx);
+        }
+        let to = if add { at } else { at + 1 };
+        self.steps[ix].send.splice(at..to, new);
+        self.pull(cx);
     }
 
     fn on_url(
@@ -279,6 +384,7 @@ impl RequestView {
                                 r.name = self.req.name.clone();
                             }
                             r.logs = self.req.logs.clone();
+                            r.follow = self.req.follow.clone();
                             *self = Self::new(r, true, window, cx);
                             toast_ok("Filled in from cURL", window, cx);
                             self.touched(cx);
@@ -320,7 +426,7 @@ impl RequestView {
         self.req.telnet.steps = self
             .steps
             .iter()
-            .map(|s| TelnetStep { send: line(&s.send, cx), expect: line(&s.expect, cx) })
+            .map(|s| TelnetStep { send: s.message(cx), expect: line(&s.expect, cx), parts: s.chosen })
             .collect();
         self.touched(cx);
     }
@@ -381,7 +487,7 @@ impl RequestView {
         let st = state(cx);
         let s = st.read(cx);
         let inh = s.collection_of(&self.req.id).map(|c| c.inherited(&self.req.id));
-        Job::new(self.req.clone(), inh.unwrap_or_default(), s.scope(&self.req.id), s.settings.http())
+        Job::new(self.req.clone(), inh.unwrap_or_default(), s.scope(&self.req.id), s.http())
     }
 
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -839,7 +945,26 @@ impl RequestView {
             this.req.logs = e.0.clone();
             this.touched(cx);
         }));
+        self._subs.push(cx.subscribe(&v, |this, _, e: &crate::logs_view::FollowChanged, cx| {
+            this.req.follow = e.0.clone();
+            this.touched(cx);
+        }));
+        v.update(cx, |v, cx| {
+            v.recall(&self.req.id, window, cx);
+            v.beside(self.req.follow.clone(), cx);
+        });
+        self.followed = None;
         self.logs = Some(v);
+        self.tell_logs(cx);
+    }
+
+    /// The logs show what belongs to the answer on screen.
+    fn tell_logs(&mut self, cx: &mut Context<Self>) {
+        let (Some(logs), Some(x)) = (&self.logs, self.response.read(cx).answer().cloned()) else { return };
+        if self.followed.as_ref() != Some(&x.id) {
+            self.followed = Some(x.id.clone());
+            logs.update(cx, |l, cx| l.answered(x.response.as_ref(), cx));
+        }
     }
 
     fn body_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1041,24 +1166,112 @@ impl RequestView {
             .into_any_element()
     }
 
+    /// A message as a field per part.
+    fn parts(&self, ix: usize, by: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let k = skin(cx);
+        let s = &self.steps[ix];
+        let n = s.send.len();
+        let fields = s.send.iter().enumerate().map(|(at, (e, _))| {
+            // A few widths, so the fields after this one do not move at every letter.
+            let wide = match e.read(cx).value().chars().count() {
+                0..=6 => 6.,
+                7..=14 => 10.,
+                15..=22 => 14.,
+                23..=34 => 20.,
+                _ => 30.,
+            };
+            let me = cx.entity();
+            let number = div().flex_none().text_xs().text_color(k.muted).child((at + 1).to_string());
+            div()
+                .id(("part", at))
+                .test_support()
+                .w(rems(wide))
+                .max_w_full()
+                .font_family(CODE_FONT)
+                .child(suggest::marked_field(e, entry(e).small().prefix(number), message_marks, cx))
+                .context_menu(move |m, _, _| {
+                    let item = |label: &'static str, i: IconName, to: usize, add: bool| {
+                        let me = me.clone();
+                        PopupMenuItem::new(label)
+                            .icon(icon(i))
+                            .on_click(move |_, w, cx| me.update(cx, |v, cx| v.part(ix, to, add, w, cx)))
+                    };
+                    m.item(item("Add a part before", IconName::Plus, at, true))
+                        .item(item("Add a part after", IconName::Plus, at + 1, true))
+                        .when(n > 1, |m| m.item(item("Remove this part", IconName::Trash, at, false)))
+                })
+        });
+        let tip = format!("Add a part, after {}", telnet::name(by));
+        h_flex().id("parts").flex_1().min_w_0().flex_wrap().gap_1p5().children(fields).child(
+            tool("add-part", IconName::Plus, tip)
+                .on_click(cx.listener(move |this, _, w, cx| this.part(ix, n, true, w, cx))),
+        )
+    }
+
+    /// Chooses what a message is cut by.
+    fn cut_menu(&self, ix: usize, s: &Step, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (me, by) = (cx.entity(), s.by);
+        let mut cuts = CUTS.to_vec();
+        if let Some(b) = by.filter(|b| !cuts.contains(b)) {
+            cuts.insert(0, b);
+        }
+        Button::new(("cut", ix))
+            .ghost()
+            .small()
+            .label(by.map_or("One line".into(), telnet::name))
+            .tip("Edit the message in parts, cut by this")
+            .dropdown_caret(true)
+            .dropdown_menu(move |m, _, _| {
+                let item = |label: String, to: u8| {
+                    let me = me.clone();
+                    PopupMenuItem::new(label)
+                        .checked(by.unwrap_or(0) == to)
+                        .on_click(move |_, w, cx| me.update(cx, |v, cx| v.cut(ix, Some(to), w, cx)))
+                };
+                let m = m.max_h(px(360.)).scrollable(true).item(item("One line".into(), 0)).separator();
+                cuts.iter().fold(m, |m, b| m.item(item(format!("Parts between {}", telnet::name(*b)), *b)))
+            })
+    }
+
     fn steps_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let k = skin(cx);
         let this = cx.entity();
         let n = self.steps.len();
         let rows = self.steps.iter().enumerate().map(|(ix, s)| {
             h_flex()
+                .id(("step", ix))
                 .gap_2()
-                .child(div().w(rems(1.2)).text_sm().text_color(k.muted).child((ix + 1).to_string()))
-                .child(div().flex_1().font_family(CODE_FONT).child(suggest::field(
-                    &s.send,
-                    entry(&s.send).prefix(icon(IconName::ArrowUp).xsmall().text_color(k.accent)),
-                    cx,
-                )))
-                .child(div().w(relative(0.36)).font_family(CODE_FONT).child(suggest::field(
-                    &s.expect,
-                    entry(&s.expect).prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
-                    cx,
-                )))
+                .when(s.by.is_some(), |d| d.items_start())
+                .child(
+                    div().w(rems(1.2)).flex_none().text_sm().text_color(k.muted).child((ix + 1).to_string()),
+                )
+                .child(match s.by {
+                    Some(by) => self.parts(ix, by, cx).into_any_element(),
+                    None => {
+                        let e = &s.send[0].0;
+                        let up = icon(IconName::ArrowUp).xsmall().text_color(k.accent);
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(CODE_FONT)
+                            .child(suggest::marked_field(e, entry(e).prefix(up), message_marks, cx))
+                            .into_any_element()
+                    }
+                })
+                .child(
+                    div()
+                        .w(relative(if s.by.is_some() { 0.24 } else { 0.36 }))
+                        .flex_none()
+                        .font_family(CODE_FONT)
+                        .child(suggest::field(
+                            &s.expect,
+                            entry(&s.expect)
+                                .when(s.by.is_some(), |e| e.small())
+                                .prefix(icon(IconName::ArrowDown).xsmall().text_color(k.good)),
+                            cx,
+                        )),
+                )
+                .child(self.cut_menu(ix, s, cx))
                 .child(tool(("rm", ix), IconName::X, "Remove").disabled(n == 1).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.steps.remove(ix);
@@ -1071,6 +1284,8 @@ impl RequestView {
         v_flex()
             .id("steps")
             .size_full()
+            // Room for the ring around the field in use, which this would cut off.
+            .p(px(4.))
             .overflow_y_scroll()
             .gap_2()
             .children(rows)
@@ -1078,7 +1293,7 @@ impl RequestView {
                 Button::new("add").ghost().small().icon(icon(IconName::Plus)).label("Add message").on_click(
                     cx.listener(|this, _, w, cx| {
                         let s = this.step(&TelnetStep::default(), w, cx);
-                        s.send.focus_handle(cx).focus(w, cx);
+                        s.send[0].0.focus_handle(cx).focus(w, cx);
                         this.steps.push(s);
                         this.pull(cx);
                     }),
@@ -1132,7 +1347,7 @@ impl RequestView {
                 div()
                     .text_xs()
                     .text_color(k.muted)
-                    .child("Use \\x02 or \\r\\n for control bytes. {{variables}} work here too."),
+                    .child("Use \\x02 or \\r\\n for control bytes. {{variables}} work here too. Paste a message and it falls into its parts."),
             )
             .into_any_element()
     }
@@ -1250,7 +1465,12 @@ impl RequestView {
                         let this = this.clone();
                         PopupMenuItem::new(name).on_click(move |_, w, cx| {
                             let j = this.read(cx).job(cx);
-                            let p = http::prepare(&j.request, j.inherited.auth.as_ref(), &j.scope);
+                            let mut r = j.request.clone();
+                            if let (Auth::Inherit, Some(a)) = (&r.auth, &j.inherited.auth) {
+                                r.auth = a.clone();
+                            }
+                            r.auth = oauth::as_known(&r.auth, &j.scope, &j.defaults.tokens);
+                            let p = http::prepare(&r, None, &j.scope);
                             copy(f(&p), "Code", w, cx);
                         })
                     };
@@ -1427,5 +1647,99 @@ mod tests {
         assert_eq!(waits(Mood::Happy, Some(Rc::new(x))), (false, true));
         // Sent again: the last answer stays until the next one.
         assert_eq!(waits(Mood::Busy, None), (true, true));
+    }
+}
+
+#[cfg(test)]
+mod telnet_tests {
+    use super::{Rc, RequestView};
+    use api_er_core::{Request, TelnetStep};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn a_message_is_edited_in_parts(cx: &mut TestAppContext) {
+        crate::window_tests::open("telnet-parts", cx);
+        let mut r = Request::telnet();
+        // As another tool keeps it: with the byte itself.
+        let send = "CUP\u{5}7\u{5}\u{5}oat\u{3}".to_owned();
+        r.telnet.steps = vec![TelnetStep { send, ..Default::default() }, TelnetStep::default()];
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+            let v = cx.new(|cx| RequestView::new(r, false, window, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = view.unwrap();
+        let texts = |ix: usize, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let v = view.read(cx);
+                let all = v.steps[ix].send.iter().map(|p| p.0.read(cx).value().to_string());
+                (all.collect::<Vec<_>>().join(" "), v.req.telnet.steps[ix].send.clone())
+            })
+        };
+        assert_eq!(texts(0, cx).0, r"CUP 7  oat\x03");
+        let type_in = |ix: usize, part: usize, text: &str, cx: &mut TestAppContext| {
+            cx.update_window(w.into(), |_, window, cx| {
+                window.activate_window();
+                let e = view.read(cx).steps[ix].send[part].0.clone();
+                e.focus_handle(cx).focus(window, cx);
+                window.render_frame(cx);
+                window.input(text, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        type_in(0, 2, "milk", cx);
+        assert_eq!(texts(0, cx).1, r"CUP\x057\x05milk\x05oat\x03");
+        // The separator itself makes a part.
+        type_in(0, 2, r"\x05cold", cx);
+        assert_eq!(texts(0, cx).0, r"CUP 7 milk cold oat\x03");
+        // A whole message pasted in an empty one falls apart.
+        type_in(1, 0, "TEA\u{5}9", cx);
+        assert_eq!(texts(1, cx), ("TEA 9".into(), r"TEA\x059".into()));
+        // One line and back, by hand.
+        cx.update_window(w.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.cut(1, Some(0), window, cx);
+                assert_eq!((v.steps[1].send.len(), v.req.telnet.steps[1].parts), (1, Some(0)));
+                v.cut(1, Some(5), window, cx);
+                v.part(1, 1, true, window, cx);
+                assert_eq!(v.req.telnet.steps[1].send, r"TEA\x05\x059");
+                v.part(1, 1, false, window, cx);
+                assert_eq!(v.req.telnet.steps[1].send, r"TEA\x059");
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_names_its_control_bytes(cx: &mut TestAppContext) {
+        use crate::response_view::ResponseView;
+        crate::window_tests::open("telnet-names", cx);
+        let x: api_er_core::Exchange = serde_json::from_value(serde_json::json!({
+            "id": "x", "request_id": "r", "name": "Cup", "protocol": "telnet", "at": chrono::Local::now(),
+            "sent": { "method": "TCP", "url": "till:23", "headers": [], "body": "" },
+            "timing": api_er_core::Timing::default(), "error": null,
+            "response": api_er_core::Response { body: b"CUP\x05\x0512.50\x03".into(), ..Default::default() },
+        }))
+        .unwrap();
+        let mut view = None;
+        let w = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let v = cx.new(|cx| ResponseView::new(window, cx));
+            v.update(cx, |v, cx| v.show(Rc::new(x), cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        cx.update_window(w.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (text, marked) = view.unwrap().read(cx).shown(cx);
+            assert_eq!(text, "CUPENQENQ12.50ETX");
+            // Three names and a number.
+            assert_eq!(marked, 4);
+        })
+        .unwrap();
     }
 }

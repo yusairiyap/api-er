@@ -145,6 +145,39 @@ pub enum Auth {
         value: String,
         in_query: bool,
     },
+    OAuth2(Box<OAuth2>),
+}
+
+/// Who proves what to get a token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grant {
+    /// Someone signs in with their browser: authorization code with PKCE.
+    #[default]
+    Browser,
+    /// The client itself: client credentials.
+    Client,
+    Password,
+}
+
+/// How to get an access token. The token itself is not in here, see `oauth.rs`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuth2 {
+    pub grant: Grant,
+    /// Where someone signs in.
+    pub auth_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub username: String,
+    pub password: String,
+    pub scope: String,
+    pub audience: String,
+    /// Where the browser comes back to. Empty: any free port on this computer.
+    pub redirect: String,
+    /// The client's id and secret go in the body, not in a header.
+    pub in_body: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -223,6 +256,9 @@ pub struct TelnetStep {
     /// Plain text to look for, or a regex when written as `/pattern/`.
     #[serde(default)]
     pub expect: String,
+    /// The character the message is edited in parts by. 0 is one line, `None` whatever fits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -308,6 +344,18 @@ pub enum LogKind {
     },
 }
 
+/// How the logs of a request know which lines are about its last answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Follow {
+    /// The most telling id in the answer.
+    #[default]
+    Auto,
+    Off,
+    /// The value by this name.
+    Key(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub id: Id,
@@ -339,6 +387,9 @@ pub struct Request {
     /// Logs to watch while working on this request. Saved and exported with it.
     #[serde(default)]
     pub logs: Vec<LogSource>,
+    /// The part of the answer that picks the log lines to show.
+    #[serde(default)]
+    pub follow: Follow,
 }
 
 impl Default for Request {
@@ -359,6 +410,7 @@ impl Default for Request {
             docs: String::new(),
             examples: vec![],
             logs: vec![],
+            follow: Follow::Auto,
         }
     }
 }
