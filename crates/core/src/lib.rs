@@ -4,6 +4,7 @@
 pub mod certs;
 pub mod cloudwatch;
 pub mod codegen;
+pub mod columns;
 pub mod complete;
 pub mod cookies;
 pub mod curl;

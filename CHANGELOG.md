@@ -12,6 +12,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **CloudWatch lines are ordered by the time written in them**, not by when they were collected.
 - **Warnings shows only warnings**, no longer errors too.
 - **The time picker shows only while a query log is switched on**, and says which logs it is for when live ones are beside them.
+- **Logs as a table.** Tick the fields api-er finds in XML, JSON and `name=value` lines, or select any part of a line and add it as a column. Clicking a row still opens the whole line.
 - **Import your data** is up front when api-er starts for the first time.
 
 ## 1.1.0

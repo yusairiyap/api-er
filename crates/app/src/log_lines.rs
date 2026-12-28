@@ -224,9 +224,22 @@ impl LogsView {
         if dirty || busy || count != self.touch.open.len() {
             self.size_up(cx);
         }
+        let run = TextRun { len: 1, font: font(CODE_FONT), ..Default::default() };
+        self.ch = window.text_system().shape_line("0".into(), mono, &[run], None).width;
+        if self.table && self.shown.iter().any(|c| c.wide == px(0.) || dirty) {
+            self.measure();
+        }
         for ix in 0..self.shown.len() {
             let c = &self.shown[ix];
             if c.wide > px(0.) && !dirty {
+                continue;
+            }
+            if self.table {
+                let rem = window.rem_size();
+                let columns = self.widths(window).into_iter().fold(px(0.), |all, w| all + w + rem * 0.5);
+                // A line with none of the columns shows as it is, and can be longer than them.
+                let whole = self.ch * self.line(ix, c.longest).map_or(0, |l| l.text.len().min(LINE)) as f32;
+                self.shown[ix].wide = self.time_wide() + columns.max(whole) + rem * 1.5;
                 continue;
             }
             let Some(l) = self.line(ix, c.longest) else { continue };
@@ -319,7 +332,7 @@ impl LogsView {
         let top = above(&c.sizes, row);
         let y = into(now.y, top, top + self.row, seen.height, above(&c.sizes, c.sizes.len()));
         let open = self.touch.open.iter().any(|o| Rc::ptr_eq(&o.line, &self.lines[c.rows[row]]));
-        let x = if open {
+        let x = if open || self.table {
             px(0.)
         } else {
             let mono = Theme::global(cx).mono_font_size;
@@ -495,6 +508,15 @@ impl LogsView {
             self.touch.step = None;
             return;
         }
+        let g = &self.scroll[column];
+        let y = e.position.y - g.viewport_bounds().top() - g.offset().y;
+        let row = row_at(&self.shown[column].sizes, y);
+        let open = |l: &Rc<LogLine>| self.touch.open.iter().any(|o| !o.closing && Rc::ptr_eq(&o.line, l));
+        if self.table && !self.line(column, row).is_some_and(open) {
+            self.touch.selection = None;
+            self.touch.press = Some(Press { column, at: e.position, row, head: true, clicks: e.click_count });
+            return;
+        }
         let Some(place) = self.place(column, e.position) else { return };
         let len = place.0.text.len();
         let whole = |line: Rc<LogLine>, r: Range<usize>| Selection {
@@ -512,11 +534,7 @@ impl LogsView {
             }
             _ => whole(place.0, 0..len),
         });
-        let g = &self.scroll[column];
-        let y = e.position.y - g.viewport_bounds().top() - g.offset().y;
-        let sizes = &self.shown[column].sizes;
-        let row = row_at(sizes, y);
-        let head = y - above(sizes, row) < self.row;
+        let head = y - above(&self.shown[column].sizes, row) < self.row;
         self.touch.press = Some(Press { column, at: e.position, row, head, clicks: e.click_count });
         self.touch.step = None;
     }
@@ -677,7 +695,14 @@ impl LogsView {
 
     // ---- drawing -------------------------------------------------------------------
 
-    fn row(&self, ix: usize, row: usize, ends: Option<[(usize, usize); 2]>, cx: &App) -> Option<AnyElement> {
+    fn row(
+        &self,
+        ix: usize,
+        row: usize,
+        ends: Option<[(usize, usize); 2]>,
+        widths: &[Pixels],
+        cx: &App,
+    ) -> Option<AnyElement> {
         let k = skin(cx);
         let l = self.line(ix, row)?.clone();
         let grip = &self.scroll[ix];
@@ -689,13 +714,17 @@ impl LogsView {
             hits.push((r, HighlightStyle { background_color: Some(color), ..Default::default() }));
         }
         let part = ends.and_then(|e| Self::part(e, row, l.text.len()));
-        let (text, layout) = log_text::line(&l.text, max, open.is_none(), hits, part, cx);
-        // Known once it has its place, for finding what is under the pointer.
-        let texts = grip.texts.clone();
-        let text = div()
-            .on_children_prepainted(move |_, _, _| texts.borrow_mut().push((row, layout.clone())))
-            .text_color(if l.level == Level::Debug { k.muted } else { k.text })
-            .child(text);
+        let cells = self.table && open.is_none();
+        // A row of cells has no text to select.
+        let text = (!cells).then(|| {
+            let (text, layout) = log_text::line(&l.text, max, open.is_none(), hits, part, cx);
+            // Known once it has its place, for finding what is under the pointer.
+            let texts = grip.texts.clone();
+            div()
+                .on_children_prepainted(move |_, _, _| texts.borrow_mut().push((row, layout.clone())))
+                .text_color(if l.level == Level::Debug { k.muted } else { k.text })
+                .child(text)
+        });
         let mark = div().flex_none().w(px(3.)).rounded_full().bg(self.color(&l.source, cx));
         let tint = match l.level {
             Level::Error => Some(k.bad.opacity(0.1)),
@@ -722,11 +751,15 @@ impl LogsView {
                     .hover(|d| d.bg(k.raised))
                     .children(ring)
                     .child(mark.h(relative(0.7)))
-                    .when(!has_time(&l.text), |d| {
+                    .when(cells || !has_time(&l.text), |d| {
                         let time = l.at.format("%H:%M:%S").to_string();
-                        d.child(div().flex_none().text_color(k.muted).child(time))
+                        let wide = cells.then(|| self.time_wide());
+                        d.child(
+                            div().flex_none().when_some(wide, |d, w| d.w(w)).text_color(k.muted).child(time),
+                        )
                     })
-                    .child(text.flex_none())
+                    .children(text.map(|t| t.flex_none()))
+                    .when(cells, |d| d.child(self.cells(&l, widths, cx)))
                     .into_any_element(),
             );
         };
@@ -765,19 +798,19 @@ impl LogsView {
                 .when_some(tint, |d, t| d.border_1().border_color(t.opacity(0.5)))
                 .children(ring)
                 .child(head)
-                .child(
-                    text.ml(PAD)
+                .children(text.map(|t| {
+                    t.ml(PAD)
                         .mt(PAD * 0.5)
                         .w(open.wrap)
                         .line_height(self.row)
                         .whitespace_normal()
-                        .cursor_text(),
-                )
+                        .cursor_text()
+                }))
                 .into_any_element(),
         )
     }
 
-    pub fn column(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub fn column(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = &self.shown[ix];
         let (source, longest, sizes) = (c.source.clone(), c.longest, c.sizes.clone());
         let grip = &self.scroll[ix];
@@ -785,17 +818,20 @@ impl LogsView {
         let title = source.as_ref().and_then(|s| self.sources.iter().find(|x| x.id == *s));
         let mono = Theme::global(cx).mono_font_size;
         let texts = grip.texts.clone();
-        let list = v_virtual_list(cx.entity(), ("log", ix), sizes, move |this: &mut Self, range, _, cx| {
-            let ends = this.selected().filter(|s| s.0 == ix).map(|s| s.1);
-            // One for each row, also for one that is gone.
-            range
-                .map(|i| this.row(ix, i, ends, cx).unwrap_or_else(|| div().into_any_element()))
-                .collect::<Vec<_>>()
-        })
-        .track_scroll(&grip.list)
-        .with_item_to_measure_index(longest)
-        .font_family(CODE_FONT)
-        .text_size(mono);
+        let head = self.table.then(|| self.head_row(ix, grip.offset().x, window, cx));
+        let list =
+            v_virtual_list(cx.entity(), ("log", ix), sizes, move |this: &mut Self, range, window, cx| {
+                let widths = if this.table { this.widths(window) } else { vec![] };
+                let ends = this.selected().filter(|s| s.0 == ix).map(|s| s.1);
+                // One for each row, also for one that is gone.
+                range
+                    .map(|i| this.row(ix, i, ends, &widths, cx).unwrap_or_else(|| div().into_any_element()))
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(&grip.list)
+            .with_item_to_measure_index(longest)
+            .font_family(CODE_FONT)
+            .text_size(mono);
         let me = cx.entity();
         let up = || {
             let me = cx.entity();
@@ -859,6 +895,7 @@ impl LogsView {
                         .child(s.name.clone()),
                 )
             })
+            .children(head)
             .child(
                 div()
                     .relative()
@@ -900,6 +937,12 @@ impl LogsView {
         let text = line.text.clone();
         let v = me.clone();
         let (full, all) = (me.clone(), line.clone());
+        let (chooses, sample) = (me.clone(), line.clone());
+        // The selected part of one line can become a column.
+        let part = this
+            .selected()
+            .filter(|(_, ends)| ends[0].0 == ends[1].0)
+            .and_then(|(c, ends)| Some((this.line(c, ends[0].0)?.clone(), ends[0].1..ends[1].1)));
         let m = m
             .when_some(selected, |m, t| {
                 m.item(
@@ -926,6 +969,21 @@ impl LogsView {
                     .icon(icon(IconName::AppWindow))
                     .on_click(move |_, w, cx| full.update(cx, |v, cx| v.popup(&all, w, cx))),
             )
+            .separator()
+            .item(PopupMenuItem::new("Choose columns from this line").icon(icon(IconName::Table)).on_click(
+                move |_, w, cx| {
+                    chooses.update(cx, |v, cx| {
+                        v.table = true;
+                        v.choose(Some(sample.clone()), w, cx);
+                    })
+                },
+            ))
+            .when_some(part, |m, (line, part)| {
+                let v = me.clone();
+                m.item(PopupMenuItem::new("Add as column").icon(icon(IconName::ListPlus)).on_click(
+                    move |_, w, cx| v.update(cx, |v, cx| v.selection_column(&line, part.clone(), w, cx)),
+                ))
+            })
             .when(this.any_open(), |m| {
                 let v = me.clone();
                 m.item(
@@ -986,7 +1044,7 @@ impl LogsView {
             split = split.child(
                 part(kept.as_ref().map(|s| s[i]))
                     .size_range(px(120.)..Pixels::MAX)
-                    .child(div().size_full().when(i > 0, |d| d.pl_2()).child(self.column(i, cx))),
+                    .child(div().size_full().when(i > 0, |d| d.pl_2()).child(self.column(i, window, cx))),
             );
         }
         let lines = h_flex()

@@ -1,5 +1,6 @@
 //! Follow log files as they grow, across a folder and through rotation.
 
+use crate::columns::LogColumn;
 use crate::span::Span;
 use crate::{Id, LogKind, LogSource};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta};
@@ -301,6 +302,10 @@ pub struct Look {
     /// The time the query logs cover, instead of what each of them says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<Span>,
+    /// The columns of the table, and whether it is shown instead of the lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<LogColumn>,
+    pub table: bool,
 }
 
 /// Which lines to show, and what to mark in them.

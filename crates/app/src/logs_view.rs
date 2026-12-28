@@ -5,6 +5,8 @@
 mod log_chips;
 #[path = "log_lines.rs"]
 mod log_lines;
+#[path = "log_table.rs"]
+mod log_table;
 
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
@@ -13,6 +15,7 @@ use crate::range_picker;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
+use api_er_core::columns::LogColumn;
 use api_er_core::logs::{
     Chip, ERROR_WORDS, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, WARN_WORDS, follow,
     level_of, newest_first, set_level_words, trim,
@@ -26,6 +29,7 @@ use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, RopeExt as _};
 use gpui_kit::component::scroll::ScrollbarHandle as _;
 use log_lines::{Grip, Touch, above, row_at};
+use log_table::Chooser;
 use std::collections::HashMap;
 
 /// Lines to hold, of all logs together.
@@ -158,6 +162,14 @@ pub struct LogsView {
     /// Only beside a request.
     trail: Option<Trail>,
     split: bool,
+    /// Columns of a table, shown instead of the lines when `table` is on.
+    columns: Vec<LogColumn>,
+    table: bool,
+    chooser: Option<Chooser>,
+    /// How many letters wide each column has grown.
+    letters: Vec<usize>,
+    /// The width of a letter of a line.
+    ch: Pixels,
     /// New lines wait here while paused.
     held: Vec<LogLine>,
     paused: bool,
@@ -233,6 +245,11 @@ impl LogsView {
             whose: None,
             trail: None,
             split: false,
+            columns: vec![],
+            table: false,
+            chooser: None,
+            letters: vec![],
+            ch: px(8.),
             held: vec![],
             paused: false,
             stick: true,
@@ -337,6 +354,8 @@ impl LogsView {
         self.terms = look.chips.iter().filter_map(Chip::term).collect();
         (self.filter.any, self.filter.level) = (look.any, look.level);
         (self.split, self.hide) = (look.split, look.hide);
+        (self.columns, self.table) = (look.columns, look.table);
+        (self.chooser, self.letters) = (None, vec![]);
         self.set_span(look.span, cx);
         self.typed.update(cx, |t, cx| t.set_placeholder(hint(look.hide), window, cx));
         self.refilter(cx);
@@ -356,6 +375,8 @@ impl LogsView {
             split: self.split,
             hide: self.hide,
             span: self.pace.borrow().span,
+            columns: self.columns.clone(),
+            table: self.table,
         }
     }
 
@@ -553,6 +574,9 @@ impl LogsView {
             self.terms = look.chips.iter().filter_map(Chip::term).collect();
             self.filter.any = look.any;
         }
+        if self.columns.is_empty() {
+            (self.columns, self.table) = (look.columns, look.table);
+        }
         if self.sources.is_empty() {
             (self.split, self.filter.level) = (look.split, look.level);
         }
@@ -597,6 +621,9 @@ impl LogsView {
     }
 
     fn visible_text(&self) -> String {
+        if self.table {
+            return self.table_text();
+        }
         let mut out = String::new();
         for c in &self.shown {
             for i in c.rows.iter() {
@@ -1098,6 +1125,21 @@ impl Render for LogsView {
                                 this.refilter(cx);
                             })),
                     )
+                    .child(
+                        tool("table", IconName::Table, "Show as a table")
+                            .selected(self.table)
+                            .on_click(cx.listener(|this, _, w, cx| this.set_table(!this.table, w, cx))),
+                    )
+                    .when(self.table, |d| {
+                        d.child(
+                            tool("columns-choose", IconName::ListPlus, "Choose columns")
+                                .selected(self.chooser.is_some())
+                                .on_click(cx.listener(|this, _, w, cx| match this.chooser {
+                                    Some(_) => this.done_choosing(w, cx),
+                                    None => this.choose(None, w, cx),
+                                })),
+                        )
+                    })
                     .child(self.refresher(cx))
                     .child(
                         tool(
@@ -1166,6 +1208,7 @@ impl Render for LogsView {
                         },
                     ),
             )
+            .children(self.chooser_panel(cx))
             .child(if count == 0 {
                 let held = if self.paused && !self.held.is_empty() {
                     format!("Paused, {} new lines waiting", self.held.len())
@@ -2480,6 +2523,8 @@ mod tests {
     #[gpui_kit::test]
     fn chips_are_dragged_and_coloured(cx: &mut TestAppContext) {
         crate::window_tests::open("log-chips", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
         let mut view = None;
         let w = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
             let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
@@ -2543,6 +2588,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_time_is_picked_for_queries_alone(cx: &mut TestAppContext) {
         crate::window_tests::open("log-range", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
         let mut view = None;
         let w = cx.open_window(size(px(1100.), px(800.)), |window, cx| {
             let file = LogKind::Local { path: "no such file".into(), pattern: String::new() };
@@ -2647,8 +2694,97 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn fields_are_ticked_into_a_table(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-table", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.recall("table-test", window, cx);
+            })
+        });
+        act(cx, &|_, cx| {
+            view.update(cx, |v, cx| {
+                let line = |text: &str| LogLine {
+                    source: "s".into(),
+                    origin: "o".into(),
+                    at: chrono::Local::now(),
+                    level: Level::Info,
+                    text: text.into(),
+                };
+                v.push(vec![line("app=shop code=7"), line("nothing to find")], cx);
+            })
+        });
+        // The first time, the chooser comes with the table.
+        act(cx, &|window, cx| window.click("table", cx));
+        act(cx, &|window, cx| window.click(("field", 1usize), cx));
+        act(cx, &|window, cx| window.click(("field", 0usize), cx));
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["code", "app"]);
+            let text = v.visible_text();
+            assert!(text.starts_with("time\tcode\tapp\n"), "{text}");
+            assert!(text.contains("\t7\tshop\n") && text.contains("\tnothing to find\n"), "{text}");
+        });
+        // A column is carried up in the chooser, and its edge dragged in the table.
+        act(cx, &|window, cx| {
+            let grip = |i: usize| window.find(("col-grip", i)).bounds().center();
+            window.drag(grip(1), grip(0), cx);
+        });
+        cx.update(|cx| assert_eq!(view.read(cx).columns[0].name, "app"));
+        act(cx, &|window, cx| {
+            let edge = window.find(("widen", 0usize)).bounds().center();
+            window.drag(edge, point(edge.x + px(80.), edge.y), cx);
+        });
+        cx.update(|cx| assert!(view.read(cx).columns[0].width.is_some()));
+        act(cx, &|window, cx| window.click(("col-drop", 1usize), cx));
+        act(cx, &|window, cx| window.click("columns-done", cx));
+        act(cx, &|window, cx| {
+            assert!(window.try_find("chooser").is_none());
+            window.click(("lines", 0usize), cx);
+        });
+        cx.update(|cx| {
+            let look = view.read(cx).look();
+            assert!(look.table && look.columns.len() == 1, "{look:?}");
+            let kept = crate::state::state(cx).read(cx).log_look("table-test");
+            assert_eq!(kept.columns, look.columns);
+        });
+        act(cx, &|window, cx| {
+            let line = view.read(cx).lines.iter().find(|l| l.text.starts_with("nothing")).unwrap().clone();
+            view.update(cx, |v, cx| v.selection_column(&line, 8..10, window, cx));
+        });
+        act(cx, &|window, cx| window.press("enter", cx));
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.columns.len(), 2, "{:?}", v.columns);
+            assert!(v.visible_text().contains("\tto\n"), "{}", v.visible_text());
+        });
+        act(cx, &|window, cx| window.click("table", cx));
+        cx.update(|cx| assert!(!view.read(cx).look().table));
+    }
+
+    #[gpui_kit::test]
     fn a_chip_goes_to_its_lines(cx: &mut TestAppContext) {
         crate::window_tests::open("log-jump", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
         let mut view = None;
         let w = cx.open_window(size(px(700.), px(400.)), |window, cx| {
             let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };

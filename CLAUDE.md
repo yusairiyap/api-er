@@ -21,6 +21,7 @@ crates/core   the engine, no UI. Tested without a window.
   telnet.rs     steps, expected replies, negotiation, names of control bytes, messages cut in parts
   script.rs     pm.* in QuickJS; the JS half is prelude.js, bundled libraries are in vendor/
   runner.rs     functional runs and load tests, histogram
+  columns.rs    the fields of a log line, and what a table column takes from it
   logs.rs       following files, what to colour in a log, filters; cloudwatch.rs for AWS (own SigV4, no SDK, MFA sessions)
   insights.rs   the CloudWatch query language: colours and suggestions
   span.rs       the time a query covers
@@ -43,6 +44,7 @@ crates/app    the window
   runner_view.rs logs_view.rs details.rs settings_view.rs   the other tabs (details.rs also has the variables pane)
   log_lines.rs  the lines inside logs_view.rs: opened in place or in a popup, selected like text, panned
   log_chips.rs  the filter chips of logs_view.rs: menu, colour, dragging
+  log_table.rs  the same lines as a table: header, cells, choosing columns
   color_card.rs their colours   range_picker.rs  the time a query covers
   log_list.rs   the logs in the left panel: saved ones and those beside requests
   float.rs      menus and tooltips: ours, so they are themed and fade out too

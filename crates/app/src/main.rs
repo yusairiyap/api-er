@@ -55,6 +55,9 @@ icon_assets!(
     [
         AppWindow,
         CalendarClock,
+        GripVertical,
+        ListPlus,
+        Table,
         ArrowDownToLine,
         ArrowUpToLine,
         BadgeCheck,
