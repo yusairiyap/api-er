@@ -434,6 +434,20 @@ impl LogsView {
         self.refilter(cx);
     }
 
+    /// Says which logs a time is for, when live ones are beside the queries.
+    fn only_for(&self) -> Option<String> {
+        let asked = self.asked();
+        let shown = self.sources.iter().filter(|s| !self.hidden.contains(&s.id));
+        let (queries, live): (Vec<_>, Vec<_>) = shown.partition(|s| asked.contains(&s.id));
+        let names = match queries.as_slice() {
+            [] => return None,
+            [one] => one.name.clone(),
+            [one, two] => format!("{} and {}", one.name, two.name),
+            more => format!("{} query logs", more.len()),
+        };
+        (!live.is_empty()).then(|| format!("Applies to {names}. Other logs are not affected."))
+    }
+
     /// What the query logs cover, on a button.
     fn covers(&self) -> String {
         if let Some(s) = self.pace.borrow().span {
@@ -673,16 +687,19 @@ impl LogsView {
         let asked = self.asked().iter().filter(|id| !self.hidden.contains(id)).count();
         let range = (asked > 0).then(|| {
             let me = cx.entity();
+            let note = self.only_for();
+            let tip = note.clone().unwrap_or_else(|| "The time the queries cover".into());
             Button::new("range")
                 .ghost()
                 .small()
                 .icon(icon(IconName::CalendarClock))
                 .label(self.covers())
-                .tip("The time the queries cover")
+                .tip(tip)
                 .dropdown_caret(true)
                 .dropdown(move |spot, w, cx| {
                     let (now, me) = (me.read(cx).pace.borrow().span, me.clone());
-                    let offer = range_picker::Offer { now, refresh: true, reset: now.is_some() };
+                    let note = note.clone();
+                    let offer = range_picker::Offer { now, refresh: true, reset: now.is_some(), note };
                     let on = move |s, _: &mut Window, cx: &mut App| me.update(cx, |v, cx| v.set_span(s, cx));
                     range_picker::open(spot, offer, on, w, cx)
                 })
@@ -1596,205 +1613,208 @@ impl Render for SourceForm {
                 },
             )))
             .child(row("Name", entry(&self.name).into_any_element()));
-        let base = if !self.cloud {
-            let browse = |id: &'static str, i, tip: &'static str, what| {
-                tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
-                    let p = this.path.clone();
-                    pick(what, w, cx, move |f, w, cx| {
-                        if let Some(f) = f.first() {
-                            let f = f.display().to_string();
-                            p.update(cx, |p, cx| p.replace_all(f, w, cx));
-                        }
-                    })
-                }))
-            };
-            base.child(row(
-                "Where",
-                h_flex()
-                    .gap_1()
-                    .child(entry(&self.path))
-                    .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
-                    .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
-                    .into_any_element(),
-            ))
-            .child(row("Files", entry(&self.pattern).into_any_element()))
-        } else {
-            let (t, profiles) = (this.clone(), self.profiles.clone());
-            let profile = Button::new("profile")
-                .outline()
-                .label(if self.profile.is_empty() {
-                    "No AWS profile found".to_owned()
-                } else {
-                    self.profile.clone()
-                })
-                .dropdown_caret(true)
-                .dropdown_menu(move |mut m, _, _| {
-                    m = m.max_h(px(320.)).scrollable(true);
-                    for (n, r) in profiles.clone() {
-                        let t = t.clone();
-                        m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
-                            t.update(cx, |t, cx| {
-                                t.profile = n.clone();
-                                if !r.is_empty() {
-                                    t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
-                                }
-                                t.found = None;
-                                (t.mfa, t.error) = (false, None);
-                                t.code.update(cx, |i, cx| i.set_value("", w, cx));
-                                cx.notify();
-                            })
-                        }));
-                    }
-                    m
-                });
-            let hits =
-                cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
-            let note = match (&self.found, hits.len()) {
-                (Some(all), 0) if all.is_empty() => {
-                    Some("This account has no log groups in this region".into())
-                }
-                (Some(_), 0) => Some("No log group matches".into()),
-                (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
-                _ => None,
-            };
-            let mut list: Vec<String> = self.groups.clone();
-            list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
-            let t = this.clone();
-            base.child(row(
-                "Account",
-                h_flex()
-                    .gap_2()
-                    .child(profile)
-                    .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
-                    .into_any_element(),
-            ))
-            .when(self.mfa, |d| {
-                d.child(row(
-                    "MFA code",
+        let base =
+            if !self.cloud {
+                let browse = |id: &'static str, i, tip: &'static str, what| {
+                    tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
+                        let p = this.path.clone();
+                        pick(what, w, cx, move |f, w, cx| {
+                            if let Some(f) = f.first() {
+                                let f = f.display().to_string();
+                                p.update(cx, |p, cx| p.replace_all(f, w, cx));
+                            }
+                        })
+                    }))
+                };
+                base.child(row(
+                    "Where",
                     h_flex()
-                        .gap_2()
-                        .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
-                        .child(
-                            Button::new("unlock")
-                                .primary()
-                                .label("Unlock")
-                                .loading(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
-                        )
+                        .gap_1()
+                        .child(entry(&self.path))
+                        .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
+                        .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
                         .into_any_element(),
                 ))
-            })
-            .child(row(
-                "Log groups",
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
-                            Button::new("find")
-                                .label("Find")
-                                .loading(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                        ),
-                    )
-                    .when(self.busy && self.found.is_none(), |d| {
-                        d.child(
-                            h_flex()
-                                .gap_3()
-                                .py_2()
-                                .child(mood("log-groups", Mood::Busy, 2., cx))
-                                .child(div().text_sm().text_color(k.muted).child("Looking for log groups")),
-                        )
+                .child(row("Files", entry(&self.pattern).into_any_element()))
+            } else {
+                let (t, profiles) = (this.clone(), self.profiles.clone());
+                let profile = Button::new("profile")
+                    .outline()
+                    .label(if self.profile.is_empty() {
+                        "No AWS profile found".to_owned()
+                    } else {
+                        self.profile.clone()
                     })
-                    .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
-                        list.into_iter().enumerate().map(|(i, g)| {
-                            let on = self.groups.contains(&g);
-                            h_flex()
-                                .id(i)
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(k.raised))
-                                .child(
-                                    icon(if on { IconName::Check } else { IconName::Plus })
-                                        .xsmall()
-                                        .text_color(if on { k.good } else { k.muted }),
-                                )
-                                .child(div().truncate().child(g.clone()))
-                                .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
-                        }),
-                    ))
-                    .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
-                    .into_any_element(),
-            ))
-            .child(row(
-                "Show",
-                h_flex()
-                    .gap_3()
-                    .child(segmented(
-                        "live",
-                        [(true, "Live tail".into()), (false, "Insights query".into())],
-                        self.live,
-                        cx,
-                        move |v, _, cx| {
-                            t.update(cx, |t, cx| {
-                                t.live = v;
-                                cx.notify();
-                            })
-                        },
-                    ))
-                    .map(|d| {
-                        if self.live {
-                            return d
-                                .child(div().text_sm().text_color(k.muted).child("last"))
-                                .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
-                                .child(div().text_sm().text_color(k.muted).child("minutes"));
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut m, _, _| {
+                        m = m.max_h(px(320.)).scrollable(true);
+                        for (n, r) in profiles.clone() {
+                            let t = t.clone();
+                            m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
+                                t.update(cx, |t, cx| {
+                                    t.profile = n.clone();
+                                    if !r.is_empty() {
+                                        t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
+                                    }
+                                    t.found = None;
+                                    (t.mfa, t.error) = (false, None);
+                                    t.code.update(cx, |i, cx| i.set_value("", w, cx));
+                                    cx.notify();
+                                })
+                            }));
                         }
-                        let form = this.clone();
-                        d.child(
-                            Button::new("form-range")
-                                .outline()
-                                .icon(icon(IconName::CalendarClock))
-                                .label(self.span.label())
-                                .dropdown_caret(true)
-                                .dropdown(move |spot, w, cx| {
-                                    let (now, form) = (form.read(cx).span, form.clone());
-                                    let offer =
-                                        range_picker::Offer { now: Some(now), refresh: false, reset: false };
-                                    let on = move |s: Option<Span>, _: &mut Window, cx: &mut App| {
-                                        form.update(cx, |f, cx| {
-                                            f.span = s.unwrap_or(f.span);
-                                            cx.notify();
-                                        })
-                                    };
-                                    range_picker::open(spot, offer, on, w, cx)
-                                }),
+                        m
+                    });
+                let hits =
+                    cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
+                let note = match (&self.found, hits.len()) {
+                    (Some(all), 0) if all.is_empty() => {
+                        Some("This account has no log groups in this region".into())
+                    }
+                    (Some(_), 0) => Some("No log group matches".into()),
+                    (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
+                    _ => None,
+                };
+                let mut list: Vec<String> = self.groups.clone();
+                list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
+                let t = this.clone();
+                base.child(row(
+                    "Account",
+                    h_flex()
+                        .gap_2()
+                        .child(profile)
+                        .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
+                        .into_any_element(),
+                ))
+                .when(self.mfa, |d| {
+                    d.child(row(
+                        "MFA code",
+                        h_flex()
+                            .gap_2()
+                            .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
+                            .child(
+                                Button::new("unlock")
+                                    .primary()
+                                    .label("Unlock")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+                            )
+                            .into_any_element(),
+                    ))
+                })
+                .child(row(
+                    "Log groups",
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
+                                Button::new("find")
+                                    .label("Find")
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                            ),
                         )
-                    })
-                    .into_any_element(),
-            ))
-            .when(!self.live, |d| {
-                d.child(row(
-                    "Query",
-                    div()
-                        .id("query")
-                        .test_support()
-                        .h(high)
-                        .child(suggest::code(&self.query, cx))
+                        .when(self.busy && self.found.is_none(), |d| {
+                            d.child(
+                                h_flex().gap_3().py_2().child(mood("log-groups", Mood::Busy, 2., cx)).child(
+                                    div().text_sm().text_color(k.muted).child("Looking for log groups"),
+                                ),
+                            )
+                        })
+                        .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
+                            list.into_iter().enumerate().map(|(i, g)| {
+                                let on = self.groups.contains(&g);
+                                h_flex()
+                                    .id(i)
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(k.raised))
+                                    .child(
+                                        icon(if on { IconName::Check } else { IconName::Plus })
+                                            .xsmall()
+                                            .text_color(if on { k.good } else { k.muted }),
+                                    )
+                                    .child(div().truncate().child(g.clone()))
+                                    .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
+                            }),
+                        ))
+                        .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
                         .into_any_element(),
                 ))
                 .child(row(
-                    "",
-                    div()
-                        .text_xs()
-                        .text_color(k.muted)
-                        .child("Runs at most every 30 seconds while open. AWS charges per GB scanned.")
+                    "Show",
+                    h_flex()
+                        .gap_3()
+                        .child(segmented(
+                            "live",
+                            [(true, "Live tail".into()), (false, "Insights query".into())],
+                            self.live,
+                            cx,
+                            move |v, _, cx| {
+                                t.update(cx, |t, cx| {
+                                    t.live = v;
+                                    cx.notify();
+                                })
+                            },
+                        ))
+                        .map(|d| {
+                            if self.live {
+                                return d
+                                    .child(div().text_sm().text_color(k.muted).child("last"))
+                                    .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
+                                    .child(div().text_sm().text_color(k.muted).child("minutes"));
+                            }
+                            let form = this.clone();
+                            d.child(
+                                Button::new("form-range")
+                                    .outline()
+                                    .icon(icon(IconName::CalendarClock))
+                                    .label(self.span.label())
+                                    .dropdown_caret(true)
+                                    .dropdown(move |spot, w, cx| {
+                                        let (now, form) = (form.read(cx).span, form.clone());
+                                        let offer = range_picker::Offer {
+                                            now: Some(now),
+                                            refresh: false,
+                                            reset: false,
+                                            note: None,
+                                        };
+                                        let on = move |s: Option<Span>, _: &mut Window, cx: &mut App| {
+                                            form.update(cx, |f, cx| {
+                                                f.span = s.unwrap_or(f.span);
+                                                cx.notify();
+                                            })
+                                        };
+                                        range_picker::open(spot, offer, on, w, cx)
+                                    }),
+                            )
+                        })
                         .into_any_element(),
                 ))
-            })
-        };
+                .when(!self.live, |d| {
+                    d.child(row(
+                        "Query",
+                        div()
+                            .id("query")
+                            .test_support()
+                            .h(high)
+                            .child(suggest::code(&self.query, cx))
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "",
+                        div()
+                            .text_xs()
+                            .text_color(k.muted)
+                            .child("Runs at most every 30 seconds while open. AWS charges per GB scanned.")
+                            .into_any_element(),
+                    ))
+                })
+            };
         base.when_some(self.error.clone(), |d, e| d.child(div().text_sm().text_color(k.bad).child(e)))
     }
 }
@@ -2557,11 +2577,16 @@ mod tests {
         eprintln!("STEP 2");
         act(cx, &|window, cx| {
             assert!(window.try_find("every").is_none(), "the picker has it");
+            let note = view.read(cx).only_for().unwrap();
+            assert_eq!(note, "Applies to q. Other logs are not affected.");
             assert_eq!(view.read(cx).covers(), "Last 15 min");
             window.click("range", cx);
         });
         eprintln!("STEP 3");
-        act(cx, &|window, cx| window.click(("preset", 3usize), cx));
+        act(cx, &|window, cx| {
+            assert!(window.try_find("range-note").is_some());
+            window.click(("preset", 3usize), cx)
+        });
         eprintln!("STEP 4");
         cx.update(|cx| assert_eq!(view.read(cx).covers(), "Last 1 h"));
         eprintln!("STEP 5");

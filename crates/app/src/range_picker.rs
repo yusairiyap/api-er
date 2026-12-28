@@ -30,6 +30,8 @@ pub struct Offer {
     pub refresh: bool,
     /// There is something to go back to, which is picked as `None`.
     pub reset: bool,
+    /// Which logs the time is for, when it is not for all of them.
+    pub note: Option<String>,
 }
 
 pub struct RangeCard {
@@ -274,6 +276,11 @@ impl Render for RangeCard {
                 cx.stop_propagation();
                 this.apply(w, cx)
             }))
+            .children(
+                self.offer.note.clone().map(|note| {
+                    div().id("range-note").text_xs().text_color(k.muted).child(note).test_support()
+                }),
+            )
             .child(h_flex().child(segmented(
                 "range-kind",
                 [(false, "Relative".into()), (true, "Absolute".into())],
