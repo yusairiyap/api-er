@@ -2,6 +2,13 @@
 
 Versions are `major.minor.patch`: patch for fixes, minor for new things, major when saved files or exports stop working with older versions.
 
+## 1.2.0
+
+- **Drag filter chips** to put them in your order, which is saved. Drop one on another group to change what it does.
+- **Colors** in a chip's menu: more ready colours, and Custom for any other.
+- **Choose the time of Log Insights queries** from the toolbar: the last minutes, hours or days, or from one day and time to another. It holds for that tab until you reset it, and the add and edit dialog picks the log's own the same way.
+- **Import your data** is up front when api-er starts for the first time.
+
 ## 1.1.0
 
 - **OAuth 2** under Auth, for a request, a folder or a collection: sign in with your browser, client credentials or a password. It shows when the token ends and renews it by itself.

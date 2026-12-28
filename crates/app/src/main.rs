@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod color_card;
 mod console;
 mod cookies_view;
 mod details;
@@ -15,6 +16,7 @@ mod log_text;
 mod logs_view;
 mod mood;
 mod peek;
+mod range_picker;
 mod repeat;
 mod request_view;
 mod response_view;
@@ -52,6 +54,7 @@ icon_assets!(
     ExtraIcons,
     [
         AppWindow,
+        CalendarClock,
         ArrowDownToLine,
         ArrowUpToLine,
         BadgeCheck,

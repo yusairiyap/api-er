@@ -1,25 +1,28 @@
 //! Live logs from files, folders and CloudWatch, together or side by side.
 //! The same view is a tab of its own and a section inside a request.
 
+#[path = "log_chips.rs"]
+mod log_chips;
 #[path = "log_lines.rs"]
 mod log_lines;
 
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
 use crate::mood::{Mood, mood};
+use crate::range_picker;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::logs::{
     Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first, trim,
 };
+use api_er_core::span::Span;
 use api_er_core::store::{LineClick, LogSet};
 use api_er_core::telnet::{Shown, spell, spelled, unspell};
 use api_er_core::trace::{self, Found};
 use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, RopeExt as _};
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollbarHandle as _;
 use log_lines::{Grip, Touch, above, row_at};
 use std::collections::HashMap;
@@ -43,7 +46,7 @@ struct Trail {
 }
 
 /// How often to refresh: on the button, and in its menu.
-const EVERY: [(Every, &str, &str); 8] = [
+pub(crate) const EVERY: [(Every, &str, &str); 8] = [
     (Every::Usual, "Auto", "Auto, as fast as the log allows"),
     (Every::Seconds(1), "1 s", "Every second"),
     (Every::Seconds(5), "5 s", "Every 5 seconds"),
@@ -164,6 +167,8 @@ pub struct LogsView {
     row: Pixels,
     focus: FocusHandle,
     scroll: Vec<Grip>,
+    /// The chip a dragged one is over, and whether it goes after it.
+    landing: Option<(usize, bool)>,
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     pace: tokio::sync::watch::Sender<Pace>,
     _pump: Task<()>,
@@ -229,8 +234,9 @@ impl LogsView {
             row: px(20.),
             focus: cx.focus_handle(),
             scroll: vec![],
+            landing: None,
             tx,
-            pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, asked: 0 }),
+            pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, ..Pace::default() }),
             _pump,
             _subs,
         };
@@ -324,6 +330,7 @@ impl LogsView {
         self.terms = look.chips.iter().filter_map(Chip::term).collect();
         (self.filter.any, self.filter.min) = (look.any, look.min);
         (self.split, self.hide) = (look.split, look.hide);
+        self.set_span(look.span, cx);
         self.typed.update(cx, |t, cx| t.set_placeholder(hint(look.hide), window, cx));
         self.refilter(cx);
     }
@@ -341,6 +348,7 @@ impl LogsView {
             min: self.filter.min,
             split: self.split,
             hide: self.hide,
+            span: self.pace.borrow().span,
         }
     }
 
@@ -381,6 +389,41 @@ impl LogsView {
         // New lines come this way too, and change nothing.
         if state(cx).read(cx).log_look(whose) != look {
             state(cx).update(cx, |s, cx| s.save_log_look(whose, look, cx));
+        }
+    }
+
+    /// The time the query logs cover, instead of what each says. They start over.
+    fn set_span(&mut self, span: Option<Span>, cx: &mut Context<Self>) {
+        if self.pace.borrow().span == span {
+            return;
+        }
+        self.pace.send_modify(|p| p.span = span);
+        let asked = self.asked();
+        self.lines.retain(|l| !asked.contains(&l.source));
+        self.held.retain(|l| !asked.contains(&l.source));
+        self.forget();
+        for s in self.sources.clone() {
+            if asked.contains(&s.id) {
+                self.start(s);
+            }
+        }
+        self.refilter(cx);
+    }
+
+    /// What the query logs cover, on a button.
+    fn covers(&self) -> String {
+        if let Some(s) = self.pace.borrow().span {
+            return s.label();
+        }
+        let mut own = self.sources.iter().filter_map(|s| match &s.kind {
+            LogKind::CloudWatch { query, minutes, between, .. } if !query.trim().is_empty() => {
+                Some(between.map_or(Span::Last((*minutes).max(1)), |(a, b)| Span::Between(a, b)))
+            }
+            _ => None,
+        });
+        match own.next() {
+            Some(first) if own.all(|s| s == first) => first.label(),
+            _ => "Own times".into(),
         }
     }
 
@@ -525,13 +568,6 @@ impl LogsView {
         out
     }
 
-    /// The colour of a term, the same in its chip and in the lines.
-    fn hue(&self, term: usize, cx: &App) -> Hsla {
-        let k = skin(cx);
-        let picked = self.filter.terms.get(term).and_then(|t| t.hue);
-        k.hues.get(picked.unwrap_or(term)).copied().unwrap_or(k.accent)
-    }
-
     fn typing(&self, cx: &App) -> Option<Term> {
         let text = unspell(&self.typed.read(cx).value());
         let mut t = Term::typed(&text, if self.hide { Use::Hide } else { Use::Keep })?;
@@ -608,12 +644,30 @@ impl LogsView {
     /// Look for new lines now, and choose how often that happens by itself.
     fn refresher(&self, cx: &mut Context<Self>) -> Div {
         let now = settings(cx).log_every;
+        let asked = self.asked().len();
+        let range = (asked > 0).then(|| {
+            let me = cx.entity();
+            Button::new("range")
+                .ghost()
+                .small()
+                .icon(icon(IconName::CalendarClock))
+                .label(self.covers())
+                .tip("The time the queries cover")
+                .dropdown_caret(true)
+                .dropdown(move |spot, w, cx| {
+                    let (now, me) = (me.read(cx).pace.borrow().span, me.clone());
+                    let offer = range_picker::Offer { now, refresh: true, reset: now.is_some() };
+                    let on = move |s, _: &mut Window, cx: &mut App| me.update(cx, |v, cx| v.set_span(s, cx));
+                    range_picker::open(spot, offer, on, w, cx)
+                })
+        });
         h_flex()
+            .children(range)
             .child(
                 tool("refresh", IconName::RefreshCw, "Refresh now")
                     .on_click(cx.listener(|this, _, _, _| this.pace.send_modify(|p| p.asked += 1))),
             )
-            .child(
+            .children((asked < self.sources.len()).then(|| {
                 Button::new("every")
                     .ghost()
                     .small()
@@ -627,8 +681,8 @@ impl LogsView {
                                 move |_, _, cx| crate::settings_view::edit(cx, |s| s.log_every = every),
                             ))
                         })
-                    }),
-            )
+                    })
+            }))
     }
 
     /// Chooses what a click on a line does.
@@ -773,149 +827,6 @@ impl LogsView {
         self.terms.retain(|t| !t.text.eq_ignore_ascii_case(text));
         self.terms.extend(Term::plain(text, how));
         self.refilter(cx);
-    }
-
-    /// One thing entered to look for. A click goes to its lines, a right click offers what to do.
-    fn term(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let t = &self.terms[i];
-        let k = skin(cx);
-        let color = if t.how == Use::Hide { k.bad } else { self.hue(i, cx) };
-        let set = |how: Use| {
-            cx.listener(move |v: &mut Self, _: &ClickEvent, _, cx| {
-                v.terms.get_mut(i).into_iter().for_each(|t| t.how = how);
-                v.refilter(cx);
-            })
-        };
-        let (sign, tip, other) = match t.how {
-            Use::Keep => (IconName::Eye, "Hide these lines instead", Use::Hide),
-            Use::Hide => (IconName::EyeOff, "Show only these lines instead", Use::Keep),
-            Use::Mark => (IconName::Highlighter, "Show only these lines instead", Use::Keep),
-        };
-        let (me, term) = (cx.entity(), t.clone());
-        let hidden = t.how == Use::Hide;
-        let label = Button::new(("term", i))
-            .ghost()
-            .xsmall()
-            .label(Shown::of(&t.text).text)
-            .tip(match (hidden, t.on) {
-                (false, _) => {
-                    "Go to the next line with it, with Shift to the one before. Right click to change it"
-                }
-                (true, true) => "Switch off. Right click to change it",
-                (true, false) => "Switch on. Right click to change it",
-            })
-            .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
-                if hidden {
-                    // Its lines are not there to go to.
-                    v.terms.get_mut(i).into_iter().for_each(|t| t.on ^= true);
-                    v.refilter(cx);
-                } else {
-                    v.jump(i, e.modifiers().shift, w, cx);
-                }
-            }));
-        let went = self.jumped(&t.text);
-        let hues = k.hues;
-        let now = t.hue.unwrap_or(i);
-        let menu = move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let change = |label: &'static str, f: fn(&mut Term)| {
-                let me = me.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    me.update(cx, |v, cx| {
-                        v.terms.get_mut(i).into_iter().for_each(f);
-                        v.refilter(cx);
-                    })
-                })
-            };
-            let (me, paint) = (me.clone(), me.clone());
-            let m = m
-                .item(change("Show only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep))
-                .item(change("Hide lines with it", |t| t.how = Use::Hide).checked(term.how == Use::Hide))
-                .item(change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark))
-                .separator()
-                .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
-                .item(
-                    PopupMenuItem::new("Edit")
-                        .on_click(move |_, w, cx| me.update(cx, |v, cx| v.edit_term(i, w, cx))),
-                );
-            if term.how == Use::Hide {
-                return m;
-            }
-            HUES.iter().enumerate().fold(m.separator(), |m, (hue, name)| {
-                let me = paint.clone();
-                m.item(
-                    PopupMenuItem::new(*name)
-                        .icon(
-                            icon(if hue == now { IconName::Check } else { IconName::Palette })
-                                .text_color(hues[hue]),
-                        )
-                        .on_click(move |_, _, cx| {
-                            me.update(cx, |v, cx| {
-                                v.terms.get_mut(i).into_iter().for_each(|t| t.hue = Some(hue));
-                                v.refilter(cx);
-                            })
-                        }),
-                )
-            })
-        };
-        h_flex()
-            .id(("chip", i))
-            .test_support()
-            .rounded_full()
-            .border_1()
-            .border_color(color.opacity(0.5))
-            .bg(color.opacity(0.1))
-            .when(!t.on, |d| d.opacity(0.45))
-            .child(
-                Button::new(("flip", i))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(sign).text_color(color))
-                    .accessibility_label(tip)
-                    .tip(tip)
-                    .on_click(set(other)),
-            )
-            .child(label)
-            .children(went.map(|n| div().text_xs().text_color(k.muted).child(n)))
-            .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.terms.remove(i);
-                    this.refilter(cx);
-                },
-            )))
-            .context_menu(menu)
-            .into_any_element()
-    }
-
-    /// What was entered, by what it does.
-    fn terms(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let k = skin(cx);
-        let uses =
-            [(Use::Keep, "Only with", k.muted), (Use::Hide, "Hidden", k.bad), (Use::Mark, "Marked", k.muted)];
-        let mut out = vec![];
-        for (how, name, color) in uses {
-            let all: Vec<usize> = (0..self.terms.len()).filter(|i| self.terms[*i].how == how).collect();
-            if all.is_empty() {
-                continue;
-            }
-            let several = how == Use::Keep && all.iter().filter(|i| self.terms[**i].on).count() > 1;
-            let chips: Vec<AnyElement> = all.into_iter().map(|i| self.term(i, cx)).collect();
-            let me = cx.entity();
-            out.push(self.group(name, color, cx).children(chips).when(several, |d| {
-                d.child(segmented(
-                    "any",
-                    [(false, "All of them".into()), (true, "Any of them".into())],
-                    self.filter.any,
-                    cx,
-                    move |v, _, cx| {
-                        me.update(cx, |this, cx| {
-                            this.filter.any = v;
-                            this.refilter(cx);
-                        })
-                    },
-                ))
-            }));
-        }
-        out
     }
 
     /// What the logs that are not there yet are doing.
@@ -1244,6 +1155,11 @@ fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+/// What a chip says, with control characters by name.
+fn clip_chip(text: &str) -> String {
+    Shown::of(text).text
+}
+
 /// A value that fits a chip.
 fn clip(value: &str) -> String {
     let short: String = value.chars().take(40).collect();
@@ -1307,6 +1223,8 @@ struct SourceForm {
     live: bool,
     query: Entity<EditorState>,
     minutes: Entity<InputState>,
+    /// What a query covers.
+    span: Span,
     busy: bool,
     error: Option<String>,
     /// The account wants an MFA code first.
@@ -1355,10 +1273,18 @@ impl SourceForm {
         let mut pattern = "*.log;*.txt".to_owned();
         let (mut profile, mut region, mut groups, mut query, mut minutes, mut cloud) =
             (String::new(), String::new(), vec![], String::new(), 15, false);
+        let mut between = None;
         match s.map(|s| s.kind) {
             Some(LogKind::Local { path: p, pattern: q }) => (path, pattern) = (p, q),
-            Some(LogKind::CloudWatch { profile: a, region: b, groups: c, query: d, minutes: e }) => {
-                (profile, region, groups, query, minutes, cloud) = (a, b, c, d, e, true);
+            Some(LogKind::CloudWatch {
+                profile: a,
+                region: b,
+                groups: c,
+                query: d,
+                minutes: e,
+                between: f,
+            }) => {
+                (profile, region, groups, query, minutes, between, cloud) = (a, b, c, d, e, f, true);
             }
             None => {}
         }
@@ -1390,6 +1316,7 @@ impl SourceForm {
             live,
             query,
             minutes: input(&minutes.to_string(), "15", window, cx),
+            span: between.map_or(Span::Last(minutes.max(1)), |(a, b)| Span::Between(a, b)),
             busy: false,
             error: None,
             mfa: false,
@@ -1412,12 +1339,19 @@ impl SourceForm {
                 return None;
             }
             let query = if self.live { String::new() } else { self.query.read(cx).value().to_string() };
+            let typed = get(&self.minutes, cx).parse().unwrap_or(15);
+            let (minutes, between) = match self.span {
+                _ if self.live => (typed, None),
+                Span::Last(m) => (m, None),
+                Span::Between(a, b) => (typed, Some((a, b))),
+            };
             let kind = |groups: &[String]| LogKind::CloudWatch {
                 profile: self.profile.clone(),
                 region: get(&self.region, cx),
                 groups: groups.to_vec(),
                 query: query.clone(),
-                minutes: get(&self.minutes, cx).parse().unwrap_or(15),
+                minutes,
+                between,
             };
             let first = short(&self.groups[0]);
             let more = self.groups.len() - 1;
@@ -1588,179 +1522,205 @@ impl Render for SourceForm {
                 },
             )))
             .child(row("Name", entry(&self.name).into_any_element()));
-        let base =
-            if !self.cloud {
-                let browse = |id: &'static str, i, tip: &'static str, what| {
-                    tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
-                        let p = this.path.clone();
-                        pick(what, w, cx, move |f, w, cx| {
-                            if let Some(f) = f.first() {
-                                let f = f.display().to_string();
-                                p.update(cx, |p, cx| p.replace_all(f, w, cx));
-                            }
-                        })
-                    }))
-                };
-                base.child(row(
-                    "Where",
-                    h_flex()
-                        .gap_1()
-                        .child(entry(&self.path))
-                        .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
-                        .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
-                        .into_any_element(),
-                ))
-                .child(row("Files", entry(&self.pattern).into_any_element()))
-            } else {
-                let (t, profiles) = (this.clone(), self.profiles.clone());
-                let profile = Button::new("profile")
-                    .outline()
-                    .label(if self.profile.is_empty() {
-                        "No AWS profile found".to_owned()
-                    } else {
-                        self.profile.clone()
-                    })
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |mut m, _, _| {
-                        m = m.max_h(px(320.)).scrollable(true);
-                        for (n, r) in profiles.clone() {
-                            let t = t.clone();
-                            m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
-                                t.update(cx, |t, cx| {
-                                    t.profile = n.clone();
-                                    if !r.is_empty() {
-                                        t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
-                                    }
-                                    t.found = None;
-                                    (t.mfa, t.error) = (false, None);
-                                    t.code.update(cx, |i, cx| i.set_value("", w, cx));
-                                    cx.notify();
-                                })
-                            }));
+        let base = if !self.cloud {
+            let browse = |id: &'static str, i, tip: &'static str, what| {
+                tool(id, i, tip).on_click(cx.listener(move |this, _, w, cx| {
+                    let p = this.path.clone();
+                    pick(what, w, cx, move |f, w, cx| {
+                        if let Some(f) = f.first() {
+                            let f = f.display().to_string();
+                            p.update(cx, |p, cx| p.replace_all(f, w, cx));
                         }
-                        m
-                    });
-                let hits =
-                    cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
-                let note = match (&self.found, hits.len()) {
-                    (Some(all), 0) if all.is_empty() => {
-                        Some("This account has no log groups in this region".into())
+                    })
+                }))
+            };
+            base.child(row(
+                "Where",
+                h_flex()
+                    .gap_1()
+                    .child(entry(&self.path))
+                    .child(browse("dir", IconName::FolderOpen, "Choose folder", PickWhat::Folder))
+                    .child(browse("file", IconName::File, "Choose file", PickWhat::Files))
+                    .into_any_element(),
+            ))
+            .child(row("Files", entry(&self.pattern).into_any_element()))
+        } else {
+            let (t, profiles) = (this.clone(), self.profiles.clone());
+            let profile = Button::new("profile")
+                .outline()
+                .label(if self.profile.is_empty() {
+                    "No AWS profile found".to_owned()
+                } else {
+                    self.profile.clone()
+                })
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut m, _, _| {
+                    m = m.max_h(px(320.)).scrollable(true);
+                    for (n, r) in profiles.clone() {
+                        let t = t.clone();
+                        m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, w, cx| {
+                            t.update(cx, |t, cx| {
+                                t.profile = n.clone();
+                                if !r.is_empty() {
+                                    t.region.update(cx, |i, cx| i.set_value(r.clone(), w, cx));
+                                }
+                                t.found = None;
+                                (t.mfa, t.error) = (false, None);
+                                t.code.update(cx, |i, cx| i.set_value("", w, cx));
+                                cx.notify();
+                            })
+                        }));
                     }
-                    (Some(_), 0) => Some("No log group matches".into()),
-                    (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
-                    _ => None,
-                };
-                let mut list: Vec<String> = self.groups.clone();
-                list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
-                let t = this.clone();
-                base.child(row(
-                    "Account",
+                    m
+                });
+            let hits =
+                cloudwatch::matching(self.found.as_deref().unwrap_or(&[]), &self.find.read(cx).value());
+            let note = match (&self.found, hits.len()) {
+                (Some(all), 0) if all.is_empty() => {
+                    Some("This account has no log groups in this region".into())
+                }
+                (Some(_), 0) => Some("No log group matches".into()),
+                (_, n) if n > SHOWN => Some(format!("{} more. Type a part of the name", n - SHOWN)),
+                _ => None,
+            };
+            let mut list: Vec<String> = self.groups.clone();
+            list.extend(hits.into_iter().take(SHOWN).filter(|g| !self.groups.contains(g)).cloned());
+            let t = this.clone();
+            base.child(row(
+                "Account",
+                h_flex()
+                    .gap_2()
+                    .child(profile)
+                    .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
+                    .into_any_element(),
+            ))
+            .when(self.mfa, |d| {
+                d.child(row(
+                    "MFA code",
                     h_flex()
                         .gap_2()
-                        .child(profile)
-                        .child(enters(&self.region, cx, Self::search).max_w(rems(11.)))
-                        .into_any_element(),
-                ))
-                .when(self.mfa, |d| {
-                    d.child(row(
-                        "MFA code",
-                        h_flex()
-                            .gap_2()
-                            .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
-                            .child(
-                                Button::new("unlock")
-                                    .primary()
-                                    .label("Unlock")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
-                            )
-                            .into_any_element(),
-                    ))
-                })
-                .child(row(
-                    "Log groups",
-                    v_flex()
-                        .gap_1()
+                        .child(enters(&self.code, cx, Self::unlock).max_w(rems(8.)))
                         .child(
-                            h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
-                                Button::new("find")
-                                    .label("Find")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                            ),
+                            Button::new("unlock")
+                                .primary()
+                                .label("Unlock")
+                                .loading(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
                         )
-                        .when(self.busy && self.found.is_none(), |d| {
-                            d.child(
-                                h_flex().gap_3().py_2().child(mood("log-groups", Mood::Busy, 2., cx)).child(
-                                    div().text_sm().text_color(k.muted).child("Looking for log groups"),
-                                ),
-                            )
-                        })
-                        .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
-                            list.into_iter().enumerate().map(|(i, g)| {
-                                let on = self.groups.contains(&g);
-                                h_flex()
-                                    .id(i)
-                                    .gap_2()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(k.raised))
-                                    .child(
-                                        icon(if on { IconName::Check } else { IconName::Plus })
-                                            .xsmall()
-                                            .text_color(if on { k.good } else { k.muted }),
-                                    )
-                                    .child(div().truncate().child(g.clone()))
-                                    .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
-                            }),
-                        ))
-                        .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
+                        .into_any_element(),
+                ))
+            })
+            .child(row(
+                "Log groups",
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex().gap_2().child(enters(&self.find, cx, Self::search)).child(
+                            Button::new("find")
+                                .label("Find")
+                                .loading(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                        ),
+                    )
+                    .when(self.busy && self.found.is_none(), |d| {
+                        d.child(
+                            h_flex()
+                                .gap_3()
+                                .py_2()
+                                .child(mood("log-groups", Mood::Busy, 2., cx))
+                                .child(div().text_sm().text_color(k.muted).child("Looking for log groups")),
+                        )
+                    })
+                    .child(v_flex().id("groups").max_h(rems(10.)).overflow_y_scrollbar().children(
+                        list.into_iter().enumerate().map(|(i, g)| {
+                            let on = self.groups.contains(&g);
+                            h_flex()
+                                .id(i)
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(k.raised))
+                                .child(
+                                    icon(if on { IconName::Check } else { IconName::Plus })
+                                        .xsmall()
+                                        .text_color(if on { k.good } else { k.muted }),
+                                )
+                                .child(div().truncate().child(g.clone()))
+                                .on_click(cx.listener(move |this, _, w, cx| this.tick(g.clone(), w, cx)))
+                        }),
+                    ))
+                    .children(note.map(|n: String| div().text_sm().text_color(k.muted).child(n)))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "Show",
+                h_flex()
+                    .gap_3()
+                    .child(segmented(
+                        "live",
+                        [(true, "Live tail".into()), (false, "Insights query".into())],
+                        self.live,
+                        cx,
+                        move |v, _, cx| {
+                            t.update(cx, |t, cx| {
+                                t.live = v;
+                                cx.notify();
+                            })
+                        },
+                    ))
+                    .map(|d| {
+                        if self.live {
+                            return d
+                                .child(div().text_sm().text_color(k.muted).child("last"))
+                                .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
+                                .child(div().text_sm().text_color(k.muted).child("minutes"));
+                        }
+                        let form = this.clone();
+                        d.child(
+                            Button::new("form-range")
+                                .outline()
+                                .icon(icon(IconName::CalendarClock))
+                                .label(self.span.label())
+                                .dropdown_caret(true)
+                                .dropdown(move |spot, w, cx| {
+                                    let (now, form) = (form.read(cx).span, form.clone());
+                                    let offer =
+                                        range_picker::Offer { now: Some(now), refresh: false, reset: false };
+                                    let on = move |s: Option<Span>, _: &mut Window, cx: &mut App| {
+                                        form.update(cx, |f, cx| {
+                                            f.span = s.unwrap_or(f.span);
+                                            cx.notify();
+                                        })
+                                    };
+                                    range_picker::open(spot, offer, on, w, cx)
+                                }),
+                        )
+                    })
+                    .into_any_element(),
+            ))
+            .when(!self.live, |d| {
+                d.child(row(
+                    "Query",
+                    div()
+                        .id("query")
+                        .test_support()
+                        .h(high)
+                        .child(suggest::code(&self.query, cx))
                         .into_any_element(),
                 ))
                 .child(row(
-                    "Show",
-                    h_flex()
-                        .gap_3()
-                        .child(segmented(
-                            "live",
-                            [(true, "Live tail".into()), (false, "Insights query".into())],
-                            self.live,
-                            cx,
-                            move |v, _, cx| {
-                                t.update(cx, |t, cx| {
-                                    t.live = v;
-                                    cx.notify();
-                                })
-                            },
-                        ))
-                        .child(div().text_sm().text_color(k.muted).child("last"))
-                        .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
-                        .child(div().text_sm().text_color(k.muted).child("minutes"))
+                    "",
+                    div()
+                        .text_xs()
+                        .text_color(k.muted)
+                        .child("Runs at most every 30 seconds while open. AWS charges per GB scanned.")
                         .into_any_element(),
                 ))
-                .when(!self.live, |d| {
-                    d.child(row(
-                        "Query",
-                        div()
-                            .id("query")
-                            .test_support()
-                            .h(high)
-                            .child(suggest::code(&self.query, cx))
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        "",
-                        div()
-                            .text_xs()
-                            .text_color(k.muted)
-                            .child("Runs at most every 30 seconds while open. AWS charges per GB scanned.")
-                            .into_any_element(),
-                    ))
-                })
-            };
+            })
+        };
         base.when_some(self.error.clone(), |d, e| d.child(div().text_sm().text_color(k.bad).child(e)))
     }
 }
@@ -2408,6 +2368,167 @@ mod tests {
             assert!(plain.len() > 9 && plain.len().abs_diff(names.len() * 3) <= 3, "{plain} {names:?}");
         })
         .unwrap();
+    }
+
+    /// The logs with what floats over them, as the window draws it.
+    struct Held(gpui_kit::Entity<LogsView>);
+
+    impl gpui_kit::Render for Held {
+        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _};
+            gpui_kit::div().size_full().child(self.0.clone()).child(crate::float::float(cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn chips_are_dragged_and_coloured(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-chips", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let chips = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let v = view.read(cx);
+                v.terms.iter().map(|t| (t.text.clone(), t.how, t.hue)).collect::<Vec<_>>()
+            })
+        };
+        act(cx, &|_, cx| {
+            view.update(cx, |v, cx| {
+                v.add_term("one", Use::Mark, cx);
+                v.add_term("two", Use::Mark, cx);
+                v.add_term("gone", Use::Hide, cx);
+            })
+        });
+        // Dragged onto the near half of the first one, the second goes before it.
+        act(cx, &|window, cx| {
+            let chip = |i: usize| window.find(("chip", i)).bounds();
+            let to = point(chip(0).left() + px(4.), chip(0).center().y);
+            window.drag(point(chip(1).left() + px(40.), chip(1).center().y), to, cx);
+        });
+        let now = chips(cx);
+        assert_eq!(now[0], ("two".into(), Use::Mark, Some(1)), "{now:?}");
+        assert_eq!(now[1], ("one".into(), Use::Mark, Some(0)));
+        // Onto a chip of another group, it does what that one does.
+        act(cx, &|window, cx| {
+            let chip = |i: usize| window.find(("chip", i)).bounds();
+            window.drag(
+                point(chip(0).left() + px(40.), chip(0).center().y),
+                point(chip(2).right() - px(4.), chip(2).center().y),
+                cx,
+            );
+        });
+        assert_eq!(chips(cx)[2], ("two".into(), Use::Hide, Some(1)));
+        // The colours are in a menu of their own.
+        act(cx, &|window, cx| window.right_click(("chip", 0usize), cx));
+        act(cx, &|window, cx| window.press("up", cx));
+        act(cx, &|window, cx| window.press("right", cx));
+        act(cx, &|window, cx| window.click(("more", 1usize), cx));
+        cx.update(|cx| {
+            let t = &view.read(cx).terms[0];
+            assert_eq!(t.rgb, Some(crate::color_card::MORE[1].0), "{}", t.text);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_time_is_picked_for_queries_alone(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-range", cx);
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(800.)), |window, cx| {
+            let file = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "f".into(), name: "f".into(), kind: file };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        eprintln!("STEP 1");
+        act(cx, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("range").is_none() && window.try_find("every").is_some());
+            let kind = LogKind::CloudWatch {
+                profile: "none".into(),
+                region: "none".into(),
+                groups: vec!["group".into()],
+                query: "fields @message".into(),
+                minutes: 15,
+                between: None,
+            };
+            view.update(cx, |v, cx| v.put(LogSource { id: "q".into(), name: "q".into(), kind }, cx));
+        });
+        eprintln!("STEP 2");
+        act(cx, &|window, cx| {
+            assert!(window.try_find("every").is_some(), "a file is still watched");
+            assert_eq!(view.read(cx).covers(), "Last 15 min");
+            window.click("range", cx);
+        });
+        eprintln!("STEP 3");
+        act(cx, &|window, cx| window.click(("preset", 3usize), cx));
+        eprintln!("STEP 4");
+        cx.update(|cx| assert_eq!(view.read(cx).covers(), "Last 1 h"));
+        eprintln!("STEP 5");
+        cx.update(|cx| assert_eq!(view.read(cx).look().span, Some(api_er_core::span::Span::Last(60))));
+
+        // Today from its first to its last minute, then back to what the log says itself.
+        eprintln!("STEP 6");
+        act(cx, &|window, cx| window.click("range", cx));
+        eprintln!("STEP 7");
+        act(cx, &|window, cx| window.click(("range-kind", 1usize), cx));
+        eprintln!("STEP 8");
+        act(cx, &|window, cx| window.click("range-apply", cx));
+        eprintln!("STEP 9");
+        cx.update(|cx| {
+            let span = view.read(cx).look().span;
+            assert!(
+                matches!(span, Some(api_er_core::span::Span::Between(a, b)) if b - a > 80_000),
+                "{span:?}"
+            );
+        });
+        eprintln!("STEP 10");
+        act(cx, &|window, cx| window.click("range", cx));
+        eprintln!("STEP 11");
+        act(cx, &|window, cx| window.click("range-reset", cx));
+        eprintln!("STEP 12");
+        cx.update(|cx| assert_eq!(view.read(cx).look().span, None));
+
+        // The dialog of a log picks its own time the same way, over the dialog.
+        eprintln!("STEP 13");
+        act(cx, &|window, cx| {
+            let source = view.read(cx).sources[1].clone();
+            super::open_editor(view.clone(), Some(source), window, cx);
+        });
+        eprintln!("STEP 14");
+        act(cx, &|window, cx| window.click("form-range", cx));
+        eprintln!("STEP 15");
+        act(cx, &|window, cx| window.click(("preset", 4usize), cx));
+        eprintln!("STEP 16");
+        act(cx, &|window, cx| window.click("ok", cx));
+        eprintln!("STEP 17");
+        cx.update(|cx| {
+            let kind = &view.read(cx).sources[1].kind;
+            assert!(matches!(kind, LogKind::CloudWatch { minutes: 180, between: None, .. }), "{kind:?}");
+        });
     }
 
     #[gpui_kit::test]

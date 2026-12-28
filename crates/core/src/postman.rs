@@ -702,6 +702,7 @@ mod tests {
             groups: vec!["/till".into()],
             query: "fields @message".into(),
             minutes: 5,
+            between: None,
         };
         let logs = vec![LogSource { id: "l".into(), name: "Till".into(), kind }];
         let mut term = Term::typed("\u{5}0", Use::Mark).unwrap();

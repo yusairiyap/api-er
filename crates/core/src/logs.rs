@@ -1,5 +1,6 @@
 //! Follow log files as they grow, across a folder and through rotation.
 
+use crate::span::Span;
 use crate::{Id, LogKind, LogSource};
 use chrono::{DateTime, Local};
 use regex::{Regex, RegexBuilder};
@@ -148,6 +149,8 @@ pub struct Term {
     pub on: bool,
     /// Which of the chart colours it has, if someone chose one.
     pub hue: Option<usize>,
+    /// A colour of its own as `0xrrggbb`, instead of one of those.
+    pub rgb: Option<u32>,
     find: Regex,
 }
 
@@ -155,13 +158,13 @@ impl Term {
     /// A plain text, whatever signs are in it.
     pub fn plain(text: &str, how: Use) -> Option<Self> {
         let find = RegexBuilder::new(&regex::escape(text)).case_insensitive(true).build().ok()?;
-        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, find })
+        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, rgb: None, find })
     }
 
     fn pattern(text: &str, how: Use) -> Option<Self> {
         let p = text.strip_prefix('/')?.strip_suffix('/').filter(|p| !p.is_empty())?;
         let find = RegexBuilder::new(p).case_insensitive(true).build().ok()?;
-        Some(Self { text: text.into(), how, on: true, hue: None, find })
+        Some(Self { text: text.into(), how, on: true, hue: None, rgb: None, find })
     }
 
     /// The first place in a text.
@@ -185,20 +188,36 @@ pub struct Chip {
     pub pattern: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hue: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<u32>,
 }
 
 impl From<&Term> for Chip {
     fn from(t: &Term) -> Self {
         let pattern = t.find.as_str() != regex::escape(&t.text);
-        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue }
+        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue, rgb: t.rgb }
     }
 }
 
 impl Chip {
     pub fn term(&self) -> Option<Term> {
         let make = if self.pattern { Term::pattern } else { Term::plain };
-        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, ..t })
+        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, rgb: self.rgb, ..t })
     }
+}
+
+/// Puts the term at `from` before the one now at `before`, to do `how` there. A colour nobody chose
+/// went by the place, so it is kept first.
+pub fn move_term(terms: &mut Vec<Term>, from: usize, before: usize, how: Use) {
+    if from >= terms.len() || before > terms.len() {
+        return;
+    }
+    for (i, t) in terms.iter_mut().enumerate() {
+        t.hue.get_or_insert(i);
+    }
+    let mut t = terms.remove(from);
+    t.how = how;
+    terms.insert(if before > from { before - 1 } else { before }, t);
 }
 
 /// How someone left the logs of a request: it is there again the next time.
@@ -214,6 +233,9 @@ pub struct Look {
     pub split: bool,
     /// What is typed next hides lines.
     pub hide: bool,
+    /// The time the query logs cover, instead of what each of them says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<Span>,
 }
 
 /// Which lines to show, and what to mark in them.
@@ -428,6 +450,8 @@ pub struct Pace {
     pub every: Every,
     /// Counts how often someone asked.
     pub asked: u64,
+    /// The time queries cover, instead of their own.
+    pub span: Option<Span>,
 }
 
 /// Until the next look: after `every`, or `usual`, but not sooner than `least`. At once when asked,
@@ -545,6 +569,33 @@ pub async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_chip_keeps_its_colour() {
+        let of = |t: &str| Term::plain(t, Use::Keep).unwrap();
+        let mut terms = vec![of("a"), of("b"), of("c")];
+        move_term(&mut terms, 0, 3, Use::Mark);
+        let now: Vec<_> = terms.iter().map(|t| (t.text.as_str(), t.how, t.hue)).collect();
+        assert_eq!(now, [("b", Use::Keep, Some(1)), ("c", Use::Keep, Some(2)), ("a", Use::Mark, Some(0))]);
+        move_term(&mut terms, 2, 0, Use::Keep);
+        assert_eq!(terms.iter().map(|t| t.text.as_str()).collect::<String>(), "abc");
+        move_term(&mut terms, 7, 0, Use::Hide);
+        move_term(&mut terms, 0, 7, Use::Hide);
+        assert_eq!((terms.len(), terms[0].how), (3, Use::Keep));
+    }
+
+    #[test]
+    fn chip_colours_are_kept() {
+        let mut t = Term::plain("x", Use::Mark).unwrap();
+        t.rgb = Some(0x12a5a5);
+        let chip = Chip::from(&t);
+        let back: Chip = serde_json::from_str(&serde_json::to_string(&chip).unwrap()).unwrap();
+        assert_eq!(back.term().unwrap().rgb, Some(0x12a5a5));
+        let old: Chip = serde_json::from_str(r#"{"text":"x","how":"mark","on":true}"#).unwrap();
+        assert_eq!((old.rgb, old.hue), (None, None));
+        let look: Look = serde_json::from_str("{}").unwrap();
+        assert_eq!(look.span, None);
+    }
     use std::io::Write as _;
 
     #[test]

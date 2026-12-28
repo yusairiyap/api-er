@@ -101,6 +101,20 @@ pub fn show<V: Render + EventEmitter<DismissEvent>>(
     })
 }
 
+/// Close the menu that is open, and give the keyboard back.
+pub fn close(window: &mut Window, cx: &mut App) {
+    float(cx).update(cx, |f, cx| {
+        let back = f.cards.iter().find_map(|c| match &c.what {
+            What::Menu(_, _, back) if !c.leaving => back.clone(),
+            _ => None,
+        });
+        if let Some(b) = back {
+            b.focus(window, cx);
+        }
+        f.leave(|c| matches!(c.what, What::Menu(..)), cx);
+    })
+}
+
 /// The pointer came over something with a tooltip, or left it.
 pub fn hover(on: bool, text: &SharedString, window: &mut Window, cx: &mut App) {
     let text = text.clone();

@@ -18,6 +18,7 @@ pub mod postman;
 pub mod runner;
 pub mod script;
 pub mod send;
+pub mod span;
 pub mod store;
 pub mod telnet;
 pub mod trace;

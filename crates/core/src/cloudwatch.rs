@@ -4,6 +4,7 @@
 //! with a code: STS trades it and the access key for a session of 12 hours. The app keeps it, sealed.
 
 use crate::logs::{Every, LogEvent, LogLine, Pace, level_of, rest};
+use crate::span::Span;
 use crate::{LogKind, LogSource};
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeZone as _, Utc};
@@ -446,14 +447,14 @@ impl Client {
         Ok(out)
     }
 
-    /// Run a Logs Insights query over the last `minutes` and wait for it.
-    pub async fn insights(&self, groups: &[String], query: &str, minutes: u32) -> Result<Vec<Value>> {
-        let now = Utc::now().timestamp();
+    /// Run a Logs Insights query over that time and wait for it.
+    pub async fn insights(&self, groups: &[String], query: &str, span: Span) -> Result<Vec<Value>> {
+        let (from, to) = span.bounds(Utc::now().timestamp());
         let v = self
             .call(
                 "StartQuery",
                 json!({"logGroupNames": groups, "queryString": query,
-                       "startTime": now - minutes.max(1) as i64 * 60, "endTime": now}),
+                       "startTime": from, "endTime": to}),
             )
             .await?;
         let id = v["queryId"].as_str().context("CloudWatch returned no query id")?.to_owned();
@@ -508,7 +509,7 @@ pub async fn follow(
     mut pace: watch::Receiver<Pace>,
     on: impl Fn(LogEvent) + Send + Sync + 'static,
 ) {
-    let LogKind::CloudWatch { profile, region, groups, query, minutes } = &source.kind else {
+    let LogKind::CloudWatch { profile, region, groups, query, minutes, between } = &source.kind else {
         return;
     };
     let report = |ok: bool, text: String, mfa: bool, busy: bool| {
@@ -530,15 +531,23 @@ pub async fn follow(
                 // Worth telling for the first look and for each that someone asks for.
                 let mut told = None;
                 loop {
-                    let asked = pace.borrow().asked;
+                    let (asked, over) = {
+                        let p = pace.borrow();
+                        (p.asked, p.span)
+                    };
+                    let own = between.map_or(Span::Last((*minutes).max(1)), |(a, b)| Span::Between(a, b));
+                    let span = if live { Span::Last((*minutes).clamp(1, 60)) } else { over.unwrap_or(own) };
+                    let fixed = matches!(span, Span::Between(..));
                     if told.replace(asked) != Some(asked) {
-                        let back = if live { (*minutes).clamp(1, 60) } else { (*minutes).max(1) };
-                        busy(format!("Searching the last {back} min"));
+                        busy(match span {
+                            Span::Last(m) => format!("Searching the last {m} min"),
+                            Span::Between(..) => format!("Searching {}", span.label()),
+                        });
                     }
                     let r = if live {
                         live_tail(&c, &source.id, groups, &mut since).await
                     } else {
-                        c.insights(groups, query, *minutes)
+                        c.insights(groups, query, span)
                             .await
                             .map(|v| v.iter().map(|r| row(&source.id, r)).collect())
                     };
@@ -564,12 +573,19 @@ pub async fn follow(
                                 Every::Seconds(s) => format!("Repeats every {} s", s.max(30)),
                                 Every::Hand => "Waits for you to refresh".into(),
                             };
-                            status(true, every);
+                            status(true, if fixed { "A fixed time".into() } else { every });
                         }
                     }
                     let usual = if live { LIVE_POLL } else { QUERY_POLL };
                     let least = if live { Duration::from_secs(1) } else { QUERY_POLL };
-                    rest(&mut pace, usual, least).await;
+                    if fixed {
+                        // Nothing new comes into a time that is over, so only asking looks again.
+                        if pace.changed().await.is_err() {
+                            return;
+                        }
+                    } else {
+                        rest(&mut pace, usual, least).await;
+                    }
                 }
             }
         };
