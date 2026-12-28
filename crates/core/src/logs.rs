@@ -291,7 +291,9 @@ pub struct Look {
     pub off: Vec<Id>,
     pub chips: Vec<Chip>,
     pub any: bool,
-    pub min: Option<Level>,
+    /// Only lines of this level.
+    #[serde(alias = "min")]
+    pub level: Option<Level>,
     /// A column for each log.
     pub split: bool,
     /// What is typed next hides lines.
@@ -309,14 +311,15 @@ pub struct Filter {
     pub any: bool,
     /// Every line needs this too, whatever the others say.
     pub must: Option<Term>,
-    pub min: Option<Level>,
+    /// Only lines of this level.
+    pub level: Option<Level>,
 }
 
 impl Filter {
     pub const MUST: usize = usize::MAX;
 
     pub fn matches(&self, l: &LogLine) -> bool {
-        if self.min.is_some_and(|m| l.level < m) {
+        if self.level.is_some_and(|only| l.level != only) {
             return false;
         }
         let of = |how| self.terms.iter().filter(move |t| t.on && t.how == how);
@@ -913,7 +916,12 @@ mod tests {
         let quiet = f(&["pay", "-health"]);
         assert!(quiet.matches(&l("GET /Pay")) && !quiet.matches(&l("GET /pay health")));
         assert!(f(&[r"/id=\d+/"]).matches(&l("id=42")) && !f(&[r"/id=\d+/"]).matches(&l("id=x")));
-        assert!(!Filter { min: Some(Level::Warn), ..Default::default() }.matches(&l("info only")));
+        let warnings = Filter { level: Some(Level::Warn), ..Default::default() };
+        assert!(!warnings.matches(&l("info only")) && !warnings.matches(&l("an error")));
+        assert!(warnings.matches(&l("a warning")));
+        // Filters saved before keep their level.
+        let old: Look = serde_json::from_str(r#"{"min":"warn"}"#).unwrap();
+        assert_eq!(old.level, Some(Level::Warn));
         // Spaces and quotes are part of it, those around it are not.
         assert!(f(&[" a  b "]).matches(&l("x A  b")) && !f(&["a  b"]).matches(&l("a b")));
         assert!(f(&["\"id\": 7"]).matches(&l("{\"id\": 7}")) && !f(&["a b"]).matches(&l("b a")));

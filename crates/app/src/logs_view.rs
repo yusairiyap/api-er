@@ -335,7 +335,7 @@ impl LogsView {
         self.hidden = look.off;
         self.hidden.retain(|h| self.sources.iter().any(|s| s.id == *h));
         self.terms = look.chips.iter().filter_map(Chip::term).collect();
-        (self.filter.any, self.filter.min) = (look.any, look.min);
+        (self.filter.any, self.filter.level) = (look.any, look.level);
         (self.split, self.hide) = (look.split, look.hide);
         self.set_span(look.span, cx);
         self.typed.update(cx, |t, cx| t.set_placeholder(hint(look.hide), window, cx));
@@ -352,7 +352,7 @@ impl LogsView {
             off: self.hidden.clone(),
             chips: self.terms.iter().map(Chip::from).collect(),
             any: self.filter.any,
-            min: self.filter.min,
+            level: self.filter.level,
             split: self.split,
             hide: self.hide,
             span: self.pace.borrow().span,
@@ -539,7 +539,7 @@ impl LogsView {
             self.filter.any = look.any;
         }
         if self.sources.is_empty() {
-            (self.split, self.filter.min) = (look.split, look.min);
+            (self.split, self.filter.level) = (look.split, look.level);
         }
         for s in all {
             if !has(&self.sources, s) {
@@ -1030,11 +1030,11 @@ impl Render for LogsView {
                                     level(Some(Level::Warn), "Warnings"),
                                     level(Some(Level::Error), "Errors"),
                                 ],
-                                self.filter.min,
+                                self.filter.level,
                                 cx,
                                 move |v, _, cx| {
                                     this.update(cx, |this, cx| {
-                                        this.filter.min = v;
+                                        this.filter.level = v;
                                         this.refilter(cx);
                                     })
                                 },
@@ -2050,7 +2050,7 @@ mod tests {
             v.add_term("a /b/", Use::Hide, cx);
             v.terms.extend(["/c+/", "d"].into_iter().filter_map(|t| Term::typed(t, Use::Keep)));
             v.terms[2].on = false;
-            (v.filter.any, v.filter.min, v.split, v.hide) = (true, Some(Level::Warn), true, true);
+            (v.filter.any, v.filter.level, v.split, v.hide) = (true, Some(Level::Warn), true, true);
         });
         visit("two", cx, &|v, _| {
             assert!(v.terms.is_empty() && v.hidden.is_empty() && !v.split, "each request has its own")
@@ -2067,7 +2067,10 @@ mod tests {
                 terms,
                 [("a /b/", Use::Hide, true), ("/c+/", Use::Keep, true), ("d", Use::Keep, false)]
             );
-            assert_eq!((v.filter.any, v.filter.min, v.split, v.hide), (true, Some(Level::Warn), true, true));
+            assert_eq!(
+                (v.filter.any, v.filter.level, v.split, v.hide),
+                (true, Some(Level::Warn), true, true)
+            );
         });
     }
 
