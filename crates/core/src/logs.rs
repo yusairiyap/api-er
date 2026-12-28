@@ -2,7 +2,7 @@
 
 use crate::span::Span;
 use crate::{Id, LogKind, LogSource};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -475,6 +475,52 @@ pub fn has_time(text: &str) -> bool {
     text.chars().take(12).filter(char::is_ascii_digit).count() >= 6
 }
 
+/// The time a line says it was written, told as `at` tells time. It may be written in another time
+/// zone, so whole quarters of an hour between the two are the zone's. `None` when the line starts
+/// with no date and time, or with one that is nowhere near.
+fn written_time(text: &str, at: DateTime<Local>) -> Option<DateTime<Local>> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\W{0,3}(\d{4})[-/](\d\d)[-/](\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,:](\d{1,9}))?").unwrap()
+    });
+    let c = RE.captures(text)?;
+    let n = |i: usize| c[i].parse::<u32>().ok();
+    let day = NaiveDate::from_ymd_opt(c[1].parse().ok()?, n(2)?, n(3)?)?;
+    // `.5` is half a second.
+    let part = c.get(7).map_or(Some(0), |m| format!("{:0<9}", m.as_str()).parse().ok())?;
+    let said = day.and_hms_nano_opt(n(4)?, n(5)?, n(6)?, part)?;
+    let apart = at.naive_local() - said;
+    const QUARTER: i64 = 15 * 60;
+    let zone = TimeDelta::seconds((apart.num_seconds() as f64 / QUARTER as f64).round() as i64 * QUARTER);
+    let near = (apart - zone).abs() <= TimeDelta::minutes(5) && zone.abs() <= TimeDelta::hours(14);
+    near.then(|| at - (apart - zone))
+}
+
+/// Orders lines by when they say they were written. A collector stamps them when it gets to them,
+/// which can be out of order. `lines` come sorted by that stamp. What goes on below a line, such as a
+/// stack trace, stays with it.
+pub fn use_written_times(lines: &mut [LogLine]) {
+    // For each log stream: the stamp of the last line with a time, and the time it says.
+    let mut last: HashMap<(Id, String), (DateTime<Local>, DateTime<Local>)> = HashMap::new();
+    for l in lines.iter_mut() {
+        let stream = (l.source.clone(), l.origin.clone());
+        match written_time(&l.text, l.at) {
+            Some(said) => {
+                last.insert(stream, (l.at, said));
+                l.at = said;
+            }
+            None if !has_time(&l.text) => {
+                if let Some((stamp, said)) = last.get(&stream)
+                    && *stamp == l.at
+                {
+                    l.at = *said;
+                }
+            }
+            None => {}
+        }
+    }
+    lines.sort_by_key(|l| l.at);
+}
+
 /// Turn rows, indexes into `lines` from old to new, around. Lines that were written together,
 /// such as an exception and its stack trace, keep their own order.
 pub fn newest_first<L: AsRef<LogLine>>(lines: &[L], rows: &[usize]) -> Vec<usize> {
@@ -648,6 +694,31 @@ mod tests {
         );
         set_level_words(" , ", "");
         assert_eq!(level_of("payment declined"), Level::Info);
+    }
+
+    #[test]
+    fn lines_go_by_the_time_they_say() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 4).unwrap().and_hms_opt(13, 9, 6).unwrap();
+        let stamp = day.and_local_timezone(Local).unwrap();
+        let line = |text: &str, late: i64| LogLine {
+            source: "s".into(),
+            origin: "o".into(),
+            at: stamp + TimeDelta::seconds(late),
+            level: Level::Info,
+            text: text.into(),
+        };
+        // Stamped in another order than written, and written eight hours ahead.
+        let mut lines = vec![
+            line("2026/03/04 21:09:05:325 third", 0),
+            line("2026/03/04 21:09:04:924 first", 1),
+            line("   at Some.Stack()", 1),
+            line("2026/03/04 21:09:05:246 second", 2),
+            line("2001/01/01 00:07:30 a date it only talks about", 3),
+        ];
+        use_written_times(&mut lines);
+        let order: Vec<_> = lines.iter().map(|l| l.text.split_whitespace().last().unwrap()).collect();
+        assert_eq!(order, ["first", "Some.Stack()", "second", "third", "about"]);
+        assert_eq!(lines[0].at, stamp - TimeDelta::milliseconds(1076));
     }
 
     #[test]

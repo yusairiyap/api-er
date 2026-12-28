@@ -3,7 +3,7 @@
 //! assume-role and other profile types. An account that insists on MFA is unlocked
 //! with a code: STS trades it and the access key for a session of 12 hours. The app keeps it, sealed.
 
-use crate::logs::{Every, LogEvent, LogLine, Pace, level_of, rest};
+use crate::logs::{Every, LogEvent, LogLine, Pace, level_of, rest, use_written_times};
 use crate::span::Span;
 use crate::{LogKind, LogSource};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -563,6 +563,7 @@ pub async fn follow(
                                 seen.clear();
                             }
                             fresh.sort_by_key(|l| l.at);
+                            use_written_times(&mut fresh);
                             if !fresh.is_empty() {
                                 on(LogEvent::Lines(fresh));
                             }

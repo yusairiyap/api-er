@@ -9,6 +9,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Choose the time of Log Insights queries** from the toolbar: the last minutes, hours or days, or from one day and time to another. It holds for that tab until you reset it, and the add and edit dialog picks the log's own the same way.
 - **Choose what counts as an error or a warning**: right click Warnings or Errors in the logs.
 - **A new time range shows that it is searching**, and the refresh choice is in its picker.
+- **CloudWatch lines are ordered by the time written in them**, not by when they were collected.
 - **Import your data** is up front when api-er starts for the first time.
 
 ## 1.1.0
