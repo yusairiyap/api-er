@@ -439,7 +439,8 @@ impl LogsView {
         if let Some(s) = self.pace.borrow().span {
             return s.label();
         }
-        let mut own = self.sources.iter().filter_map(|s| match &s.kind {
+        let shown = self.sources.iter().filter(|s| !self.hidden.contains(&s.id));
+        let mut own = shown.filter_map(|s| match &s.kind {
             LogKind::CloudWatch { query, minutes, between, .. } if !query.trim().is_empty() => {
                 Some(between.map_or(Span::Last((*minutes).max(1)), |(a, b)| Span::Between(a, b)))
             }
@@ -668,7 +669,8 @@ impl LogsView {
     /// Look for new lines now, and choose how often that happens by itself.
     fn refresher(&self, cx: &mut Context<Self>) -> Div {
         let now = settings(cx).log_every;
-        let asked = self.asked().len();
+        // A time does nothing to a log that is switched off.
+        let asked = self.asked().iter().filter(|id| !self.hidden.contains(id)).count();
         let range = (asked > 0).then(|| {
             let me = cx.entity();
             Button::new("range")
@@ -2564,6 +2566,19 @@ mod tests {
         cx.update(|cx| assert_eq!(view.read(cx).covers(), "Last 1 h"));
         eprintln!("STEP 5");
         cx.update(|cx| assert_eq!(view.read(cx).look().span, Some(api_er_core::span::Span::Last(60))));
+
+        // With the query switched off there is no time to choose.
+        for (off, shown) in [(vec!["q".to_owned()], false), (vec![], true)] {
+            act(cx, &|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.hidden = off.clone();
+                    v.refilter(cx);
+                });
+                window.render_frame(cx);
+                assert_eq!(window.try_find("range").is_some(), shown);
+                assert_eq!(window.try_find("every").is_some(), !shown);
+            });
+        }
 
         // Today from its first to its last minute, then back to what the log says itself.
         eprintln!("STEP 6");

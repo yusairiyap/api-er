@@ -11,6 +11,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **A new time range shows that it is searching**, and the refresh choice is in its picker.
 - **CloudWatch lines are ordered by the time written in them**, not by when they were collected.
 - **Warnings shows only warnings**, no longer errors too.
+- **The time picker shows only while a query log is switched on.**
 - **Import your data** is up front when api-er starts for the first time.
 
 ## 1.1.0
