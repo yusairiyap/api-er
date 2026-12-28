@@ -94,15 +94,14 @@ impl LogsView {
         self.ch * 8.
     }
 
-    /// The columns of one line, or the line as it is when it has none of them.
+    /// Whether a closed line shows as cells. One with none of the columns stays text.
+    pub(super) fn celled(&self, text: &str) -> bool {
+        self.table && self.values(text).iter().any(Option::is_some)
+    }
+
+    /// The columns of one line.
     pub(super) fn cells(&self, l: &LogLine, window_widths: &[Pixels], cx: &App) -> AnyElement {
-        let k = skin(cx);
         let values = self.values(&l.text);
-        if values.iter().all(Option::is_none) {
-            let head = &l.text[..l.text.floor_char_boundary(LINE)];
-            let text = Shown::of(head).text.replace(['\n', '\r'], " ");
-            return div().flex_none().text_color(k.muted).child(text).into_any_element();
-        }
         let one = |(value, wide): (Option<String>, &Pixels)| {
             let text = value.map(|v| cell(&v)).unwrap_or_default();
             let marks = self.filter.hits(&text).into_iter().map(|(r, term)| {
@@ -265,7 +264,9 @@ impl LogsView {
     pub(super) fn done_choosing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.join_namesakes(window, cx);
         self.chooser = None;
-        cx.notify();
+        // A table of no columns is no table.
+        self.table &= !self.columns.is_empty();
+        self.refilter(cx);
     }
 
     /// Columns of one name are one column, with every way of finding its value.
@@ -395,22 +396,25 @@ impl LogsView {
         let more: Vec<_> = more.collect();
         let empty = kept.is_empty() && more.is_empty();
 
-        let top =
-            h_flex()
-                .gap_2()
-                .child(div().font_weight(FontWeight::MEDIUM).child("Columns"))
-                .child(
-                    div().flex_1().min_w_0().truncate().text_xs().text_color(k.muted).child(
-                        "Tick what to show. For anything else, open a line, select it and right click.",
-                    ),
-                )
-                .child(
-                    Button::new("columns-done")
-                        .small()
-                        .primary()
-                        .label("Done")
-                        .on_click(cx.listener(|this, _, w, cx| this.done_choosing(w, cx))),
-                );
+        let top = h_flex()
+            .gap_2()
+            .child(div().font_weight(FontWeight::MEDIUM).child("Columns"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(k.muted)
+                    .child("Tick what to show. For anything else, select it in a line and right click."),
+            )
+            .child(
+                Button::new("columns-done")
+                    .small()
+                    .primary()
+                    .label("Done")
+                    .on_click(cx.listener(|this, _, w, cx| this.done_choosing(w, cx))),
+            );
         let list = v_flex()
             .id("column-list")
             .max_h(rems(14.))

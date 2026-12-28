@@ -2756,6 +2756,19 @@ mod tests {
         cx.update(|cx| assert!(view.read(cx).columns[0].width.is_some()));
         act(cx, &|window, cx| window.click(("col-drop", 1usize), cx));
         act(cx, &|window, cx| window.click("columns-done", cx));
+        // A line with none of the columns is still text to select.
+        act(cx, &|window, cx| {
+            let v = view.read(cx);
+            let rows = v.shown[0].rows.clone();
+            let row = rows.iter().position(|i| v.lines[*i].text.starts_with("nothing")).unwrap();
+            let at = window.find(("lines", 0usize)).bounds().origin;
+            let y = at.y + v.row * (row as f32 + 0.5);
+            window.drag(point(at.x + px(100.), y), point(at.x + px(220.), y), cx);
+        });
+        cx.update(|cx| {
+            let text = view.read(cx).selected_text();
+            assert!(text.as_ref().is_some_and(|t| "nothing to find".contains(t.as_str())), "{text:?}");
+        });
         act(cx, &|window, cx| {
             assert!(window.try_find("chooser").is_none());
             window.click(("lines", 0usize), cx);
@@ -2777,6 +2790,15 @@ mod tests {
             assert!(v.visible_text().contains("\tto\n"), "{}", v.visible_text());
         });
         act(cx, &|window, cx| window.click("table", cx));
+        cx.update(|cx| assert!(!view.read(cx).look().table));
+        // A table of no columns is no table.
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.columns.clear();
+                v.set_table(true, window, cx);
+            })
+        });
+        act(cx, &|window, cx| window.click("columns-done", cx));
         cx.update(|cx| assert!(!view.read(cx).look().table));
     }
 

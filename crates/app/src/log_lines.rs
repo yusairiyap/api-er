@@ -512,7 +512,7 @@ impl LogsView {
         let y = e.position.y - g.viewport_bounds().top() - g.offset().y;
         let row = row_at(&self.shown[column].sizes, y);
         let open = |l: &Rc<LogLine>| self.touch.open.iter().any(|o| !o.closing && Rc::ptr_eq(&o.line, l));
-        if self.table && !self.line(column, row).is_some_and(open) {
+        if self.line(column, row).is_some_and(|l| !open(l) && self.celled(&l.text)) {
             self.touch.selection = None;
             self.touch.press = Some(Press { column, at: e.position, row, head: true, clicks: e.click_count });
             return;
@@ -714,15 +714,16 @@ impl LogsView {
             hits.push((r, HighlightStyle { background_color: Some(color), ..Default::default() }));
         }
         let part = ends.and_then(|e| Self::part(e, row, l.text.len()));
-        let cells = self.table && open.is_none();
+        let cells = open.is_none() && self.celled(&l.text);
         // A row of cells has no text to select.
         let text = (!cells).then(|| {
             let (text, layout) = log_text::line(&l.text, max, open.is_none(), hits, part, cx);
             // Known once it has its place, for finding what is under the pointer.
             let texts = grip.texts.clone();
+            let faint = l.level == Level::Debug || (self.table && open.is_none());
             div()
                 .on_children_prepainted(move |_, _, _| texts.borrow_mut().push((row, layout.clone())))
-                .text_color(if l.level == Level::Debug { k.muted } else { k.text })
+                .text_color(if faint { k.muted } else { k.text })
                 .child(text)
         });
         let mark = div().flex_none().w(px(3.)).rounded_full().bg(self.color(&l.source, cx));
@@ -751,9 +752,9 @@ impl LogsView {
                     .hover(|d| d.bg(k.raised))
                     .children(ring)
                     .child(mark.h(relative(0.7)))
-                    .when(cells || !has_time(&l.text), |d| {
+                    .when(self.table || !has_time(&l.text), |d| {
                         let time = l.at.format("%H:%M:%S").to_string();
-                        let wide = cells.then(|| self.time_wide());
+                        let wide = self.table.then(|| self.time_wide());
                         d.child(
                             div().flex_none().when_some(wide, |d, w| d.w(w)).text_color(k.muted).child(time),
                         )
