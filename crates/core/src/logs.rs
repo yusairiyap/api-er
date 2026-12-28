@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
@@ -67,41 +67,102 @@ pub enum Mark {
     Level(Level),
 }
 
+/// What makes a line an error, unless someone says otherwise. `*` stands for the rest of a word.
+pub const ERROR_WORDS: &str = "error, err, fatal, critical, fail, failed, failure, *exception";
+/// The same for a warning.
+pub const WARN_WORDS: &str = "warn, warning, wrn";
+
+struct Words {
+    error: Regex,
+    warn: Regex,
+    /// Everything that gets a colour.
+    marks: Regex,
+}
+
+static WORDS: LazyLock<RwLock<Arc<Words>>> = LazyLock::new(|| RwLock::new(Arc::new(Words::new("", ""))));
+
+fn words() -> Arc<Words> {
+    WORDS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Choose the words, split by commas. Nothing means the usual ones.
+pub fn set_level_words(error: &str, warn: &str) {
+    let new = Arc::new(Words::new(error, warn));
+    *WORDS.write().unwrap_or_else(|e| e.into_inner()) = new;
+}
+
+/// Finds any of the words, each as a whole one.
+fn any_of(list: &str, usual: &str) -> String {
+    let list = if list.split(',').all(|w| w.trim().is_empty()) { usual } else { list };
+    let one = |w: &str| {
+        let body = w.split('*').map(regex::escape).collect::<Vec<_>>().join(r"[\w.]*");
+        // A word ends where letters do. One that ends in a sign, such as `:02`, ends itself.
+        let edge = |c: Option<char>| {
+            if c.is_some_and(|c| c == '*' || c == '_' || c.is_alphanumeric()) { r"\b" } else { "" }
+        };
+        format!("{}{body}{}", edge(w.chars().next()), edge(w.chars().last()))
+    };
+    let all: Vec<_> = list.split(',').map(str::trim).filter(|w| !w.is_empty()).map(one).collect();
+    format!("(?i:{})", all.join("|"))
+}
+
+const KINDS: [&str; 14] = [
+    "title", "time", "link", "json", "text", "error", "warn", "info", "debug", "name", "header", "word",
+    "id", "number",
+];
+
+impl Words {
+    fn new(error: &str, warn: &str) -> Self {
+        let (error, warn) = (any_of(error, ERROR_WORDS), any_of(warn, WARN_WORDS));
+        let parts: [&str; 14] = [
+            r"^(?:===|---) .+ (?:===|---)$",
+            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,:]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
+            r#"\bhttps?://[^\s"'<>]+"#,
+            r#""(?:[^"\\\n]|\\.)*"\s*:"#,
+            r#""(?:[^"\\\n]|\\.)*""#,
+            &error,
+            &warn,
+            r"\b(?:(?i:info|information)|INF|PASS)\b",
+            r"\b(?i:debug|dbg|trace|verbose)\b",
+            r"\b[A-Za-z_][\w.@-]*=",
+            r"^[A-Za-z][\w-]*:(?:\s|$)",
+            r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|true|false|null)\b",
+            r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b",
+            r"\b\d+(?:\.\d+)*\b",
+        ];
+        let all: Vec<_> = KINDS.iter().zip(parts).map(|(n, r)| format!("(?P<{n}>{r})")).collect();
+        // So many words that no pattern takes them all leave the usual ones.
+        let build = |p: &str| Regex::new(p).ok();
+        match (build(&error), build(&warn), build(&format!("(?m){}", all.join("|")))) {
+            (Some(error), Some(warn), Some(marks)) => Self { error, warn, marks },
+            _ => Self::new("", ""),
+        }
+    }
+}
+
 /// The parts of a log worth a colour, in order and never overlapping.
 pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
-    const KINDS: [(&str, Mark, &str); 14] = [
-        ("title", Mark::Title, r"^(?:===|---) .+ (?:===|---)$"),
-        (
-            "time",
-            Mark::Time,
-            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,:]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
-        ),
-        ("link", Mark::Link, r#"\bhttps?://[^\s"'<>]+"#),
-        ("json", Mark::Key, r#""(?:[^"\\\n]|\\.)*"\s*:"#),
-        ("text", Mark::Text, r#""(?:[^"\\\n]|\\.)*""#),
-        (
-            "error",
-            Mark::Level(Level::Error),
-            r"\b(?i:error|err|fatal|critical|fail(?:ed|ure)?|(?:\w+\.)*\w*exception)\b",
-        ),
-        ("warn", Mark::Level(Level::Warn), r"\b(?i:warn(?:ing)?|wrn)\b"),
-        ("info", Mark::Level(Level::Info), r"\b(?:(?i:info|information)|INF|PASS)\b"),
-        ("debug", Mark::Level(Level::Debug), r"\b(?i:debug|dbg|trace|verbose)\b"),
-        ("name", Mark::Key, r"\b[A-Za-z_][\w.@-]*="),
-        ("header", Mark::Key, r"^[A-Za-z][\w-]*:(?:\s|$)"),
-        ("word", Mark::Word, r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|true|false|null)\b"),
-        ("id", Mark::Number, r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"),
-        ("number", Mark::Number, r"\b\d+(?:\.\d+)*\b"),
+    const MARKS: [Mark; 14] = [
+        Mark::Title,
+        Mark::Time,
+        Mark::Link,
+        Mark::Key,
+        Mark::Text,
+        Mark::Level(Level::Error),
+        Mark::Level(Level::Warn),
+        Mark::Level(Level::Info),
+        Mark::Level(Level::Debug),
+        Mark::Key,
+        Mark::Key,
+        Mark::Word,
+        Mark::Number,
+        Mark::Number,
     ];
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        let all: Vec<_> = KINDS.iter().map(|(n, _, r)| format!("(?P<{n}>{r})")).collect();
-        Regex::new(&format!("(?m){}", all.join("|"))).unwrap()
-    });
-    RE.captures_iter(text)
+    words()
+        .marks
+        .captures_iter(text)
         .filter_map(|c| {
-            // Groups are numbered from 1, in the order above: none has a capturing group inside.
-            let (i, m) = (1..c.len()).find_map(|i| c.get(i).map(|m| (i - 1, m)))?;
-            let kind = KINDS[i].1;
+            let (kind, m) = KINDS.iter().zip(MARKS).find_map(|(n, k)| c.name(n).map(|m| (k, m)))?;
             // The `:` or `=` after a name stays plain.
             let end = match kind {
                 Mark::Key => m.as_str().trim_end().trim_end_matches([':', '=']).trim_end().len(),
@@ -113,20 +174,22 @@ pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
 }
 
 pub fn level_of(text: &str) -> Level {
-    static RE: LazyLock<[(Level, Regex); 3]> = LazyLock::new(|| {
-        let r = |p: &str| RegexBuilder::new(p).case_insensitive(true).build().unwrap();
-        [
-            (Level::Error, r(r"\b(error|err|fatal|critical|fail(ed|ure)?|[a-z.]*exception)\b")),
-            (Level::Warn, r(r"\b(warn(ing)?)\b")),
-            (Level::Debug, r(r"\b(debug|trace|verbose)\b")),
-        ]
-    });
+    static DEBUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(debug|trace|verbose)\b").unwrap());
     // The level is near the start; scanning whole payloads would mislabel them.
     let mut end = text.len().min(160);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    RE.iter().find(|(_, r)| r.is_match(&text[..end])).map_or(Level::Info, |(l, _)| *l)
+    let (w, head) = (words(), &text[..end]);
+    if w.error.is_match(head) {
+        Level::Error
+    } else if w.warn.is_match(head) {
+        Level::Warn
+    } else if DEBUG.is_match(head) {
+        Level::Debug
+    } else {
+        Level::Info
+    }
 }
 
 /// What a filter does with the lines it finds.
@@ -569,6 +632,23 @@ pub async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_of_ones_own_make_a_level() {
+        // With the usual ones, so tests beside this one see no difference.
+        set_level_words(&format!("{ERROR_WORDS}, declined, code:99"), "");
+        assert_eq!(level_of("payment Declined"), Level::Error);
+        assert_eq!(level_of("got code:99 back"), Level::Error);
+        assert_eq!(level_of("undeclined"), Level::Info);
+        let text = "was declined";
+        assert!(
+            marks(text)
+                .iter()
+                .any(|(r, m)| &text[r.clone()] == "declined" && *m == Mark::Level(Level::Error))
+        );
+        set_level_words(" , ", "");
+        assert_eq!(level_of("payment declined"), Level::Info);
+    }
 
     #[test]
     fn a_moved_chip_keeps_its_colour() {

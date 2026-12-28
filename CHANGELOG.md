@@ -7,6 +7,8 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **Drag filter chips** to put them in your order, which is saved. Drop one on another group to change what it does.
 - **Colors** in a chip's menu: more ready colours, and Custom for any other.
 - **Choose the time of Log Insights queries** from the toolbar: the last minutes, hours or days, or from one day and time to another. It holds for that tab until you reset it, and the add and edit dialog picks the log's own the same way.
+- **Choose what counts as an error or a warning**: right click Warnings or Errors in the logs.
+- **A new time range shows that it is searching**, and the refresh choice is in its picker.
 - **Import your data** is up front when api-er starts for the first time.
 
 ## 1.1.0

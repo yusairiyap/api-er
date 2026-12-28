@@ -14,7 +14,8 @@ use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
 use api_er_core::logs::{
-    Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first, trim,
+    Chip, ERROR_WORDS, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, WARN_WORDS, follow,
+    level_of, newest_first, set_level_words, trim,
 };
 use api_er_core::span::Span;
 use api_er_core::store::{LineClick, LogSet};
@@ -102,7 +103,7 @@ fn lenders(here: &[LogSource], cx: &App) -> Vec<Lent> {
 
 /// What an empty filter field says.
 fn hint(hide: bool) -> &'static str {
-    if hide { "Hide lines with this, then Enter" } else { "Show only lines with this, then Enter" }
+    if hide { "Hide, then Enter" } else { "Filter, then Enter" }
 }
 
 /// The names of the colours a chip can have, in the order of `Skin::hues`.
@@ -169,6 +170,8 @@ pub struct LogsView {
     scroll: Vec<Grip>,
     /// The chip a dragged one is over, and whether it goes after it.
     landing: Option<(usize, bool)>,
+    /// What makes a line an error and a warning, as the lines here were read.
+    words: (String, String),
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     pace: tokio::sync::watch::Sender<Pace>,
     _pump: Task<()>,
@@ -181,6 +184,8 @@ impl EventEmitter<FollowChanged> for LogsView {}
 impl LogsView {
     pub fn new(sources: Vec<LogSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let words = chosen_words(cx);
+        set_level_words(&words.0, &words.1);
         let typed = input("", hint(false), window, cx);
         let _subs = [
             cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
@@ -196,6 +201,7 @@ impl LogsView {
                     this.pace.send_modify(|p| p.every = every);
                     cx.notify();
                 }
+                this.relevel(cx);
             }),
         ];
         let _pump = cx.spawn(async move |this, cx| {
@@ -235,6 +241,7 @@ impl LogsView {
             focus: cx.focus_handle(),
             scroll: vec![],
             landing: None,
+            words,
             tx,
             pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, ..Pace::default() }),
             _pump,
@@ -392,6 +399,21 @@ impl LogsView {
         }
     }
 
+    /// Other words were chosen for errors and warnings.
+    fn relevel(&mut self, cx: &mut Context<Self>) {
+        let words = chosen_words(cx);
+        if self.words == words {
+            return;
+        }
+        set_level_words(&words.0, &words.1);
+        self.words = words;
+        for l in self.lines.iter_mut() {
+            Rc::make_mut(l).level = level_of(&l.text);
+        }
+        self.held.iter_mut().for_each(|l| l.level = level_of(&l.text));
+        self.refilter(cx);
+    }
+
     /// The time the query logs cover, instead of what each says. They start over.
     fn set_span(&mut self, span: Option<Span>, cx: &mut Context<Self>) {
         if self.pace.borrow().span == span {
@@ -404,6 +426,8 @@ impl LogsView {
         self.forget();
         for s in self.sources.clone() {
             if asked.contains(&s.id) {
+                let text = "Searching".into();
+                self.status.insert(s.id.clone(), Status { ok: true, text, mfa: false, busy: true });
                 self.start(s);
             }
         }
@@ -667,7 +691,7 @@ impl LogsView {
                 tool("refresh", IconName::RefreshCw, "Refresh now")
                     .on_click(cx.listener(|this, _, _, _| this.pace.send_modify(|p| p.asked += 1))),
             )
-            .children((asked < self.sources.len()).then(|| {
+            .children((asked == 0).then(|| {
                 Button::new("every")
                     .ghost()
                     .small()
@@ -995,22 +1019,47 @@ impl Render for LogsView {
                                     ),
                             ),
                     )
-                    .child(segmented(
-                        "level",
-                        [
-                            level(None, "All"),
-                            level(Some(Level::Warn), "Warnings"),
-                            level(Some(Level::Error), "Errors"),
-                        ],
-                        self.filter.min,
-                        cx,
-                        move |v, _, cx| {
-                            this.update(cx, |this, cx| {
-                                this.filter.min = v;
-                                this.refilter(cx);
-                            })
-                        },
-                    ))
+                    .child(
+                        div()
+                            .id("levels")
+                            .tip("Right click to choose what counts")
+                            .child(segmented(
+                                "level",
+                                [
+                                    level(None, "All"),
+                                    level(Some(Level::Warn), "Warnings"),
+                                    level(Some(Level::Error), "Errors"),
+                                ],
+                                self.filter.min,
+                                cx,
+                                move |v, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.filter.min = v;
+                                        this.refilter(cx);
+                                    })
+                                },
+                            ))
+                            .context_menu(|m, _, _| {
+                                m.item(
+                                    PopupMenuItem::new("Edit error words")
+                                        .icon(icon(IconName::Pencil))
+                                        .on_click(|_, w, cx| ask_words(true, w, cx)),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Edit warning words")
+                                        .icon(icon(IconName::Pencil))
+                                        .on_click(|_, w, cx| ask_words(false, w, cx)),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("Use the usual words").on_click(|_, _, cx| {
+                                        crate::settings_view::edit(cx, |s| {
+                                            (s.error_words, s.warn_words) = Default::default();
+                                        })
+                                    }),
+                                )
+                            }),
+                    )
                     .when(self.sources.len() > 1, |d| {
                         d.child(
                             tool("split", IconName::Columns2, "One column per log")
@@ -1101,9 +1150,11 @@ impl Render for LogsView {
             .child(if count == 0 {
                 let held = if self.paused && !self.held.is_empty() {
                     format!("Paused, {} new lines waiting", self.held.len())
+                } else if let Some(what) = searching.clone() {
+                    what
                 } else if self.lines.is_empty() {
                     let why = self.status.values().find(|s| !s.ok).map(|s| s.text.clone());
-                    searching.clone().or(why).unwrap_or_else(|| {
+                    why.unwrap_or_else(|| {
                         let answered = self.sources.iter().all(|s| self.status.contains_key(&s.id));
                         if answered { "Waiting for new lines" } else { "Opening the logs" }.into()
                     })
@@ -1113,7 +1164,8 @@ impl Render for LogsView {
                     "Nothing matches the filter".into()
                 };
                 let bad = searching.is_none() && self.status.values().any(|s| !s.ok);
-                let look = match (self.lines.is_empty(), self.paused) {
+                let waiting = self.lines.is_empty() || searching.is_some();
+                let look = match (waiting, self.paused) {
                     (true, false) => Some(if bad { Mood::Sad } else { Mood::Busy }),
                     _ => None,
                 };
@@ -1153,6 +1205,26 @@ impl Render for LogsView {
 /// The end of `data.referenceId`.
 fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
+}
+
+fn chosen_words(cx: &App) -> (String, String) {
+    let s = settings(cx);
+    (s.error_words.clone(), s.warn_words.clone())
+}
+
+/// Change the words for errors, or for warnings.
+fn ask_words(errors: bool, window: &mut Window, cx: &mut App) {
+    let (error, warn) = chosen_words(cx);
+    let (title, now, usual) = match errors {
+        true => ("Words that mean an error", error, ERROR_WORDS),
+        false => ("Words that mean a warning", warn, WARN_WORDS),
+    };
+    let now = if now.is_empty() { usual.to_owned() } else { now };
+    ask_for(title, &now, "Words split by commas, * for any ending", "Save", window, cx, move |v, _, cx| {
+        // The usual ones are not kept, so they can grow with api-er.
+        let v = if v == usual { String::new() } else { v };
+        crate::settings_view::edit(cx, |s| if errors { s.error_words = v } else { s.warn_words = v });
+    });
 }
 
 /// What a chip says, with control characters by name.
@@ -2479,7 +2551,7 @@ mod tests {
         });
         eprintln!("STEP 2");
         act(cx, &|window, cx| {
-            assert!(window.try_find("every").is_some(), "a file is still watched");
+            assert!(window.try_find("every").is_none(), "the picker has it");
             assert_eq!(view.read(cx).covers(), "Last 15 min");
             window.click("range", cx);
         });
