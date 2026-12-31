@@ -15,6 +15,7 @@ use api_er_core::send::{Job, Progress, Stage, send};
 use api_er_core::vars::{sync_params_from_url, url_with_params};
 use api_er_core::*;
 use gpui_kit::base::motion::{Transition, transition};
+use gpui_kit::component::input::Backspace;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_resizable, v_resizable};
 
@@ -66,6 +67,7 @@ struct Step {
 impl Step {
     fn message(&self, cx: &App) -> String {
         let parts: Vec<_> = self.send.iter().map(|p| p.0.read(cx).value().to_string()).collect();
+        let parts: Vec<_> = parts.iter().map(|p| telnet::unbadged(p)).collect();
         telnet::join(&parts, self.by.unwrap_or(b'|'))
     }
 }
@@ -73,10 +75,11 @@ impl Step {
 /// What the parts of a message are often cut by.
 const CUTS: [u8; 11] = [5, 0x1c, 0x1d, 0x1e, 0x1f, b'\t', b'|', b',', b';', b'^', b'~'];
 
-/// The colour in a message: variables and bytes written as escapes.
+/// The colour in a message: variables, and bytes written as escapes or shown by name.
 fn message_marks(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut all = api_er_core::vars::spans(text);
-    let more: Vec<_> = telnet::escapes(text).into_iter().map(|e| e.0).collect();
+    let mut more: Vec<_> = telnet::escapes(text).into_iter().map(|e| e.0).collect();
+    more.extend(telnet::spelled(text));
     all.extend(
         more.into_iter()
             .filter(|r| !all.iter().any(|v| v.start < r.end && r.start < v.end))
@@ -301,6 +304,7 @@ impl RequestView {
         let parts = by.map_or_else(|| vec![text.to_owned()], |b| telnet::split(text, b));
         let hint = if by.is_some() { "empty" } else { "Text to send" };
         let field = |p: String| {
+            let p = telnet::badged(&p);
             let e = suggest::marked_line(&p, hint, &self.req.id, message_marks, window, cx);
             let sub = cx.subscribe_in(&e, window, |this, e, ev: &InputEvent, w, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -319,11 +323,15 @@ impl RequestView {
             return;
         };
         let raw = e.read(cx).value().to_string();
-        let text = telnet::visible(&raw);
-        let pasted = text != raw;
-        let after = telnet::visible(&raw[e.read(cx).cursor().min(raw.len())..]).len();
+        // A name that lost a bracket goes as a whole, and control bytes get theirs.
+        let written = |s: &str| telnet::unbadged(&telnet::visible(s));
+        let text = written(&telnet::spell(&raw));
+        let pasted = telnet::badged(&text) != raw;
+        let rest = &raw[e.read(cx).cursor().min(raw.len())..];
+        let after = telnet::badged(&written(rest)).len();
         let s = &mut self.steps[ix];
-        if s.by.is_none() && s.chosen.is_none() && pasted {
+        // Only bytes that came as they are say what cuts a message.
+        if s.by.is_none() && s.chosen.is_none() && telnet::visible(&raw) != raw {
             s.by = telnet::separator(&text);
         }
         let by = s.by;
@@ -359,6 +367,23 @@ impl RequestView {
         let to = if add { at } else { at + 1 };
         self.steps[ix].send.splice(at..to, new);
         self.pull(cx);
+    }
+
+    /// Backspace in an empty part takes it away, and goes on at the end of the one before.
+    fn back_out(&mut self, ix: usize, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.steps.get(ix) else { return };
+        if s.send.len() < 2 || s.send.get(at).is_none_or(|p| !p.0.read(cx).value().is_empty()) {
+            return;
+        }
+        cx.stop_propagation();
+        self.part(ix, at, false, window, cx);
+        let (e, _) = &self.steps[ix].send[at.saturating_sub(1)];
+        let e = e.clone();
+        e.update(cx, |e, cx| {
+            let end = e.value().len();
+            e.set_selected_range(end..end, cx);
+        });
+        e.focus_handle(cx).focus(window, cx);
     }
 
     fn on_url(
@@ -1188,6 +1213,7 @@ impl RequestView {
                 .w(rems(wide))
                 .max_w_full()
                 .font_family(CODE_FONT)
+                .capture_action(cx.listener(move |this, _: &Backspace, w, cx| this.back_out(ix, at, w, cx)))
                 .child(suggest::marked_field(e, entry(e).small().prefix(number), message_marks, cx))
                 .context_menu(move |m, _, _| {
                     let item = |label: &'static str, i: IconName, to: usize, add: bool| {
@@ -1679,7 +1705,7 @@ mod telnet_tests {
                 (all.collect::<Vec<_>>().join(" "), v.req.telnet.steps[ix].send.clone())
             })
         };
-        assert_eq!(texts(0, cx).0, r"CUP 7  oat\x03");
+        assert_eq!(texts(0, cx).0, "CUP 7  oat‹ETX›");
         let type_in = |ix: usize, part: usize, text: &str, cx: &mut TestAppContext| {
             cx.update_window(w.into(), |_, window, cx| {
                 window.activate_window();
@@ -1695,7 +1721,27 @@ mod telnet_tests {
         assert_eq!(texts(0, cx).1, r"CUP\x057\x05milk\x05oat\x03");
         // The separator itself makes a part.
         type_in(0, 2, r"\x05cold", cx);
-        assert_eq!(texts(0, cx).0, r"CUP 7 milk cold oat\x03");
+        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat‹ETX›");
+        // A byte typed as an escape gets its name, and one Backspace takes it away whole.
+        type_in(0, 1, r"\x03", cx);
+        assert_eq!(texts(0, cx).0, "CUP 7‹ETX› milk cold oat‹ETX›");
+        let backspace = |cx: &mut TestAppContext| {
+            cx.update_window(w.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press("backspace", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        backspace(cx);
+        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat‹ETX›");
+        // Emptied, one more takes the part away and goes on in the one before.
+        backspace(cx);
+        assert_eq!(texts(0, cx).0, "CUP  milk cold oat‹ETX›");
+        backspace(cx);
+        assert_eq!(texts(0, cx).0, "CUP milk cold oat‹ETX›");
+        backspace(cx);
+        assert_eq!(texts(0, cx), ("CU milk cold oat‹ETX›".into(), r"CU\x05milk\x05cold\x05oat\x03".into()));
         // A whole message pasted in an empty one falls apart.
         type_in(1, 0, "TEA\u{5}9", cx);
         assert_eq!(texts(1, cx), ("TEA 9".into(), r"TEA\x059".into()));
