@@ -253,6 +253,31 @@ pub fn unbadged(s: &str) -> String {
     out + &s[from..]
 }
 
+/// A message as written, cut into the bytes that open it (SOH, STX), what it says, and the bytes
+/// that close it (ETX, EOT, with any line end after them).
+pub fn framed(s: &str) -> (&str, &str, &str) {
+    let all = escapes(s);
+    let mut from = 0;
+    for (r, b) in &all {
+        if r.start != from || !matches!(b, 1 | 2) {
+            break;
+        }
+        from = r.end;
+    }
+    let (mut to, mut end) = (s.len(), s.len());
+    for (r, b) in all.iter().rev() {
+        if r.end != end || r.start < from || !matches!(b, 3 | 4 | b'\r' | b'\n') {
+            break;
+        }
+        end = r.start;
+        // A line end alone is not a frame.
+        if matches!(b, 3 | 4) {
+            to = r.start;
+        }
+    }
+    (&s[..from], &s[from..to], &s[to..])
+}
+
 /// The escapes in a message as it is written, and the byte each one stands for.
 pub fn escapes(s: &str) -> Vec<(Range<usize>, u8)> {
     let mut out = vec![];
@@ -621,6 +646,10 @@ mod tests {
         let shown = badged(r"a\x03\x05\r\x0a\\x03\x41{{v}}");
         assert_eq!(shown, r"a‹ETX›‹ENQ›\r\n\\x03\x41{{v}}");
         assert_eq!(unbadged(&shown), r"a\x03\x05\r\n\\x03\x41{{v}}");
+
+        assert_eq!(framed(r"\x02a\x03b\x03\r\n"), (r"\x02", r"a\x03b", r"\x03\r\n"));
+        assert_eq!(framed(r"a\r\n"), ("", r"a\r\n", ""));
+        assert_eq!(framed(r"\x02\x03"), (r"\x02", "", r"\x03"));
         assert_eq!(split(r"a\\x05b", 5).len(), 1);
         assert_eq!(split("a|{{b|c}}|d", b'|'), ["a", "{{b|c}}", "d"]);
         assert_eq!(split(r"a\tb", b'\t'), ["a", "b"]);

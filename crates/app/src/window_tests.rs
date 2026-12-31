@@ -1236,6 +1236,8 @@ fn logs_have_a_panel(cx: &mut TestAppContext) {
     use api_er_core::logs::{Chip, Look, Term, Use};
     use api_er_core::{Collection, Item, LogKind, LogSource, Request};
     let w = open("log-panel", cx);
+    // The logs are followed on a thread of their own, which reports when it likes.
+    cx.executor().allow_parking();
     let log = |name: &str| LogSource {
         id: name.into(),
         name: name.into(),

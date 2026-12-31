@@ -57,6 +57,9 @@ const BODY_KINDS: [(BodyKind, &str); 6] = [
 struct Step {
     /// The message, in parts if it is cut `by` a character.
     send: Vec<(Entity<InputState>, Subscription)>,
+    /// The bytes around the message, such as STX and ETX, as written. Shown beside the fields.
+    head: String,
+    tail: String,
     by: Option<u8>,
     /// What someone chose to cut it by, see [`TelnetStep::parts`].
     chosen: Option<u8>,
@@ -68,7 +71,7 @@ impl Step {
     fn message(&self, cx: &App) -> String {
         let parts: Vec<_> = self.send.iter().map(|p| p.0.read(cx).value().to_string()).collect();
         let parts: Vec<_> = parts.iter().map(|p| telnet::unbadged(p)).collect();
-        telnet::join(&parts, self.by.unwrap_or(b'|'))
+        format!("{}{}{}", self.head, telnet::join(&parts, self.by.unwrap_or(b'|')), self.tail)
     }
 }
 
@@ -282,7 +285,8 @@ impl RequestView {
     fn step(&self, s: &TelnetStep, window: &mut Window, cx: &mut Context<Self>) -> Step {
         let text = telnet::visible(&s.send);
         let by = s.parts.or_else(|| telnet::separator(&text)).filter(|b| *b != 0);
-        let send = self.fields(&text, by, window, cx);
+        let (head, body, tail) = telnet::framed(&text);
+        let send = self.fields(body, by, window, cx);
         let expect = suggest::line(&s.expect, "Reply contains, or /regex/", &self.req.id, window, cx);
         let on = |this: &mut Self, _, e: &InputEvent, cx: &mut Context<Self>| {
             if matches!(e, InputEvent::Change) {
@@ -290,7 +294,7 @@ impl RequestView {
             }
         };
         let _sub = cx.subscribe(&expect, on);
-        Step { send, by, chosen: s.parts, expect, _sub }
+        Step { send, head: head.into(), tail: tail.into(), by, chosen: s.parts, expect, _sub }
     }
 
     /// A field for each part of a message.
@@ -326,10 +330,19 @@ impl RequestView {
         // A name that lost a bracket goes as a whole, and control bytes get theirs.
         let written = |s: &str| telnet::unbadged(&telnet::visible(s));
         let text = written(&telnet::spell(&raw));
-        let pasted = telnet::badged(&text) != raw;
         let rest = &raw[e.read(cx).cursor().min(raw.len())..];
-        let after = telnet::badged(&written(rest)).len();
+        let mut after = telnet::badged(&written(rest)).len();
         let s = &mut self.steps[ix];
+        // Bytes around the whole message leave the field at either end of it.
+        let (head, _, tail) = telnet::framed(&text);
+        let head = if part == 0 { head } else { "" };
+        let tail = if part + 1 == s.send.len() { tail } else { "" };
+        let body = &text[head.len()..text.len() - tail.len()];
+        after = after.saturating_sub(telnet::badged(tail).len());
+        s.head.push_str(head);
+        s.tail.insert_str(0, tail);
+        let text = body.to_owned();
+        let pasted = telnet::badged(&text) != raw;
         // Only bytes that came as they are say what cuts a message.
         if s.by.is_none() && s.chosen.is_none() && telnet::visible(&raw) != raw {
             s.by = telnet::separator(&text);
@@ -1191,6 +1204,47 @@ impl RequestView {
             .into_any_element()
     }
 
+    /// The bytes before or after a message, which are not typed over. Each can be taken away.
+    fn frame(&self, ix: usize, head: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let k = skin(cx);
+        let s = &self.steps[ix];
+        let all = if head { &s.head } else { &s.tail };
+        let chip = |(n, (r, b)): (usize, (std::ops::Range<usize>, u8))| {
+            let id = ix * 100 + n * 2 + usize::from(!head);
+            h_flex()
+                .id(("frame", id))
+                .flex_none()
+                .gap_1()
+                .pl_2()
+                .pr_0p5()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(k.border)
+                .font_family(CODE_FONT)
+                .text_sm()
+                .text_color(k.accent)
+                .child(telnet::name(b))
+                .child(
+                    tool(("frame-drop", id), IconName::X, "Remove this byte")
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| this.unframe(ix, head, r.clone(), cx))),
+                )
+                .test_support()
+                .into_any_element()
+        };
+        telnet::escapes(all).into_iter().enumerate().map(chip).collect()
+    }
+
+    fn unframe(&mut self, ix: usize, head: bool, at: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let Some(s) = self.steps.get_mut(ix) else { return };
+        let all = if head { &mut s.head } else { &mut s.tail };
+        if at.end <= all.len() {
+            all.replace_range(at, "");
+        }
+        self.pull(cx);
+        cx.notify();
+    }
+
     /// A message as a field per part.
     fn parts(&self, ix: usize, by: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let k = skin(cx);
@@ -1228,10 +1282,20 @@ impl RequestView {
                 })
         });
         let tip = format!("Add a part, after {}", telnet::name(by));
-        h_flex().id("parts").flex_1().min_w_0().flex_wrap().gap_1p5().children(fields).child(
-            tool("add-part", IconName::Plus, tip)
-                .on_click(cx.listener(move |this, _, w, cx| this.part(ix, n, true, w, cx))),
-        )
+        let fields: Vec<_> = fields.collect();
+        h_flex()
+            .id("parts")
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap_1p5()
+            .children(self.frame(ix, true, cx))
+            .children(fields)
+            .child(
+                tool("add-part", IconName::Plus, tip)
+                    .on_click(cx.listener(move |this, _, w, cx| this.part(ix, n, true, w, cx))),
+            )
+            .children(self.frame(ix, false, cx))
     }
 
     /// Chooses what a message is cut by.
@@ -1276,11 +1340,18 @@ impl RequestView {
                     None => {
                         let e = &s.send[0].0;
                         let up = icon(IconName::ArrowUp).xsmall().text_color(k.accent);
-                        div()
+                        let field = div()
                             .flex_1()
                             .min_w_0()
                             .font_family(CODE_FONT)
-                            .child(suggest::marked_field(e, entry(e).prefix(up), message_marks, cx))
+                            .child(suggest::marked_field(e, entry(e).prefix(up), message_marks, cx));
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .children(self.frame(ix, true, cx))
+                            .child(field)
+                            .children(self.frame(ix, false, cx))
                             .into_any_element()
                     }
                 })
@@ -1705,7 +1776,7 @@ mod telnet_tests {
                 (all.collect::<Vec<_>>().join(" "), v.req.telnet.steps[ix].send.clone())
             })
         };
-        assert_eq!(texts(0, cx).0, "CUP 7  oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP 7  oat");
         let type_in = |ix: usize, part: usize, text: &str, cx: &mut TestAppContext| {
             cx.update_window(w.into(), |_, window, cx| {
                 window.activate_window();
@@ -1721,10 +1792,10 @@ mod telnet_tests {
         assert_eq!(texts(0, cx).1, r"CUP\x057\x05milk\x05oat\x03");
         // The separator itself makes a part.
         type_in(0, 2, r"\x05cold", cx);
-        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat");
         // A byte typed as an escape gets its name, and one Backspace takes it away whole.
         type_in(0, 1, r"\x03", cx);
-        assert_eq!(texts(0, cx).0, "CUP 7‹ETX› milk cold oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP 7‹ETX› milk cold oat");
         let backspace = |cx: &mut TestAppContext| {
             cx.update_window(w.into(), |_, window, cx| {
                 window.render_frame(cx);
@@ -1734,14 +1805,36 @@ mod telnet_tests {
             cx.run_until_parked();
         };
         backspace(cx);
-        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP 7 milk cold oat");
         // Emptied, one more takes the part away and goes on in the one before.
         backspace(cx);
-        assert_eq!(texts(0, cx).0, "CUP  milk cold oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP  milk cold oat");
         backspace(cx);
-        assert_eq!(texts(0, cx).0, "CUP milk cold oat‹ETX›");
+        assert_eq!(texts(0, cx).0, "CUP milk cold oat");
         backspace(cx);
-        assert_eq!(texts(0, cx), ("CU milk cold oat‹ETX›".into(), r"CU\x05milk\x05cold\x05oat\x03".into()));
+        assert_eq!(texts(0, cx), ("CU milk cold oat".into(), r"CU\x05milk\x05cold\x05oat\x03".into()));
+        // Typed at the end, ETX leaves the field. Its cross takes it away.
+        let tail = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).steps[1].tail.clone());
+        type_in(1, 0, r"\x02HI\x03", cx);
+        assert_eq!((texts(1, cx).0.as_str(), tail(cx).as_str()), ("HI", r"\x03"));
+        assert_eq!(texts(1, cx).1, r"\x02HI\x03");
+        for _ in 0..2 {
+            cx.update_window(w.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let id = if view.read(cx).steps[1].head.is_empty() { 101usize } else { 100 };
+                window.click(("frame-drop", id), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(texts(1, cx).1, "HI");
+        cx.update_window(w.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.cut(1, None, window, cx));
+            let e = view.read(cx).steps[1].send[0].0.clone();
+            e.update(cx, |e, cx| e.set_value("", window, cx));
+            view.update(cx, |v, cx| v.pull(cx));
+        })
+        .unwrap();
         // A whole message pasted in an empty one falls apart.
         type_in(1, 0, "TEA\u{5}9", cx);
         assert_eq!(texts(1, cx), ("TEA 9".into(), r"TEA\x059".into()));
