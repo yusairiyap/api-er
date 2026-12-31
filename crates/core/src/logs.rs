@@ -1,14 +1,16 @@
 //! Follow log files as they grow, across a folder and through rotation.
 
+use crate::columns::LogColumn;
+use crate::span::Span;
 use crate::{Id, LogKind, LogSource};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
@@ -66,41 +68,102 @@ pub enum Mark {
     Level(Level),
 }
 
+/// What makes a line an error, unless someone says otherwise. `*` stands for the rest of a word.
+pub const ERROR_WORDS: &str = "error, err, fatal, critical, fail, failed, failure, *exception";
+/// The same for a warning.
+pub const WARN_WORDS: &str = "warn, warning, wrn";
+
+struct Words {
+    error: Regex,
+    warn: Regex,
+    /// Everything that gets a colour.
+    marks: Regex,
+}
+
+static WORDS: LazyLock<RwLock<Arc<Words>>> = LazyLock::new(|| RwLock::new(Arc::new(Words::new("", ""))));
+
+fn words() -> Arc<Words> {
+    WORDS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Choose the words, split by commas. Nothing means the usual ones.
+pub fn set_level_words(error: &str, warn: &str) {
+    let new = Arc::new(Words::new(error, warn));
+    *WORDS.write().unwrap_or_else(|e| e.into_inner()) = new;
+}
+
+/// Finds any of the words, each as a whole one.
+fn any_of(list: &str, usual: &str) -> String {
+    let list = if list.split(',').all(|w| w.trim().is_empty()) { usual } else { list };
+    let one = |w: &str| {
+        let body = w.split('*').map(regex::escape).collect::<Vec<_>>().join(r"[\w.]*");
+        // A word ends where letters do. One that ends in a sign, such as `:02`, ends itself.
+        let edge = |c: Option<char>| {
+            if c.is_some_and(|c| c == '*' || c == '_' || c.is_alphanumeric()) { r"\b" } else { "" }
+        };
+        format!("{}{body}{}", edge(w.chars().next()), edge(w.chars().last()))
+    };
+    let all: Vec<_> = list.split(',').map(str::trim).filter(|w| !w.is_empty()).map(one).collect();
+    format!("(?i:{})", all.join("|"))
+}
+
+const KINDS: [&str; 14] = [
+    "title", "time", "link", "json", "text", "error", "warn", "info", "debug", "name", "header", "word",
+    "id", "number",
+];
+
+impl Words {
+    fn new(error: &str, warn: &str) -> Self {
+        let (error, warn) = (any_of(error, ERROR_WORDS), any_of(warn, WARN_WORDS));
+        let parts: [&str; 14] = [
+            r"^(?:===|---) .+ (?:===|---)$",
+            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,:]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
+            r#"\bhttps?://[^\s"'<>]+"#,
+            r#""(?:[^"\\\n]|\\.)*"\s*:"#,
+            r#""(?:[^"\\\n]|\\.)*""#,
+            &error,
+            &warn,
+            r"\b(?:(?i:info|information)|INF|PASS)\b",
+            r"\b(?i:debug|dbg|trace|verbose)\b",
+            r"\b[A-Za-z_][\w.@-]*=",
+            r"^[A-Za-z][\w-]*:(?:\s|$)",
+            r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|true|false|null)\b",
+            r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b",
+            r"\b\d+(?:\.\d+)*\b",
+        ];
+        let all: Vec<_> = KINDS.iter().zip(parts).map(|(n, r)| format!("(?P<{n}>{r})")).collect();
+        // So many words that no pattern takes them all leave the usual ones.
+        let build = |p: &str| Regex::new(p).ok();
+        match (build(&error), build(&warn), build(&format!("(?m){}", all.join("|")))) {
+            (Some(error), Some(warn), Some(marks)) => Self { error, warn, marks },
+            _ => Self::new("", ""),
+        }
+    }
+}
+
 /// The parts of a log worth a colour, in order and never overlapping.
 pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
-    const KINDS: [(&str, Mark, &str); 14] = [
-        ("title", Mark::Title, r"^(?:===|---) .+ (?:===|---)$"),
-        (
-            "time",
-            Mark::Time,
-            r"\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,:]\d+)?(?:Z\b| ?[+-]\d\d:?\d\d\b)?",
-        ),
-        ("link", Mark::Link, r#"\bhttps?://[^\s"'<>]+"#),
-        ("json", Mark::Key, r#""(?:[^"\\\n]|\\.)*"\s*:"#),
-        ("text", Mark::Text, r#""(?:[^"\\\n]|\\.)*""#),
-        (
-            "error",
-            Mark::Level(Level::Error),
-            r"\b(?i:error|err|fatal|critical|fail(?:ed|ure)?|(?:\w+\.)*\w*exception)\b",
-        ),
-        ("warn", Mark::Level(Level::Warn), r"\b(?i:warn(?:ing)?|wrn)\b"),
-        ("info", Mark::Level(Level::Info), r"\b(?:(?i:info|information)|INF|PASS)\b"),
-        ("debug", Mark::Level(Level::Debug), r"\b(?i:debug|dbg|trace|verbose)\b"),
-        ("name", Mark::Key, r"\b[A-Za-z_][\w.@-]*="),
-        ("header", Mark::Key, r"^[A-Za-z][\w-]*:(?:\s|$)"),
-        ("word", Mark::Word, r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|true|false|null)\b"),
-        ("id", Mark::Number, r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"),
-        ("number", Mark::Number, r"\b\d+(?:\.\d+)*\b"),
+    const MARKS: [Mark; 14] = [
+        Mark::Title,
+        Mark::Time,
+        Mark::Link,
+        Mark::Key,
+        Mark::Text,
+        Mark::Level(Level::Error),
+        Mark::Level(Level::Warn),
+        Mark::Level(Level::Info),
+        Mark::Level(Level::Debug),
+        Mark::Key,
+        Mark::Key,
+        Mark::Word,
+        Mark::Number,
+        Mark::Number,
     ];
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        let all: Vec<_> = KINDS.iter().map(|(n, _, r)| format!("(?P<{n}>{r})")).collect();
-        Regex::new(&format!("(?m){}", all.join("|"))).unwrap()
-    });
-    RE.captures_iter(text)
+    words()
+        .marks
+        .captures_iter(text)
         .filter_map(|c| {
-            // Groups are numbered from 1, in the order above: none has a capturing group inside.
-            let (i, m) = (1..c.len()).find_map(|i| c.get(i).map(|m| (i - 1, m)))?;
-            let kind = KINDS[i].1;
+            let (kind, m) = KINDS.iter().zip(MARKS).find_map(|(n, k)| c.name(n).map(|m| (k, m)))?;
             // The `:` or `=` after a name stays plain.
             let end = match kind {
                 Mark::Key => m.as_str().trim_end().trim_end_matches([':', '=']).trim_end().len(),
@@ -112,20 +175,22 @@ pub fn marks(text: &str) -> Vec<(Range<usize>, Mark)> {
 }
 
 pub fn level_of(text: &str) -> Level {
-    static RE: LazyLock<[(Level, Regex); 3]> = LazyLock::new(|| {
-        let r = |p: &str| RegexBuilder::new(p).case_insensitive(true).build().unwrap();
-        [
-            (Level::Error, r(r"\b(error|err|fatal|critical|fail(ed|ure)?|[a-z.]*exception)\b")),
-            (Level::Warn, r(r"\b(warn(ing)?)\b")),
-            (Level::Debug, r(r"\b(debug|trace|verbose)\b")),
-        ]
-    });
+    static DEBUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(debug|trace|verbose)\b").unwrap());
     // The level is near the start; scanning whole payloads would mislabel them.
     let mut end = text.len().min(160);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    RE.iter().find(|(_, r)| r.is_match(&text[..end])).map_or(Level::Info, |(l, _)| *l)
+    let (w, head) = (words(), &text[..end]);
+    if w.error.is_match(head) {
+        Level::Error
+    } else if w.warn.is_match(head) {
+        Level::Warn
+    } else if DEBUG.is_match(head) {
+        Level::Debug
+    } else {
+        Level::Info
+    }
 }
 
 /// What a filter does with the lines it finds.
@@ -148,6 +213,8 @@ pub struct Term {
     pub on: bool,
     /// Which of the chart colours it has, if someone chose one.
     pub hue: Option<usize>,
+    /// A colour of its own as `0xrrggbb`, instead of one of those.
+    pub rgb: Option<u32>,
     find: Regex,
 }
 
@@ -155,13 +222,13 @@ impl Term {
     /// A plain text, whatever signs are in it.
     pub fn plain(text: &str, how: Use) -> Option<Self> {
         let find = RegexBuilder::new(&regex::escape(text)).case_insensitive(true).build().ok()?;
-        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, find })
+        (!text.is_empty()).then(|| Self { text: text.into(), how, on: true, hue: None, rgb: None, find })
     }
 
     fn pattern(text: &str, how: Use) -> Option<Self> {
         let p = text.strip_prefix('/')?.strip_suffix('/').filter(|p| !p.is_empty())?;
         let find = RegexBuilder::new(p).case_insensitive(true).build().ok()?;
-        Some(Self { text: text.into(), how, on: true, hue: None, find })
+        Some(Self { text: text.into(), how, on: true, hue: None, rgb: None, find })
     }
 
     /// The first place in a text.
@@ -185,20 +252,36 @@ pub struct Chip {
     pub pattern: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hue: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<u32>,
 }
 
 impl From<&Term> for Chip {
     fn from(t: &Term) -> Self {
         let pattern = t.find.as_str() != regex::escape(&t.text);
-        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue }
+        Self { text: t.text.clone(), how: t.how, on: t.on, pattern, hue: t.hue, rgb: t.rgb }
     }
 }
 
 impl Chip {
     pub fn term(&self) -> Option<Term> {
         let make = if self.pattern { Term::pattern } else { Term::plain };
-        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, ..t })
+        make(&self.text, self.how).map(|t| Term { on: self.on, hue: self.hue, rgb: self.rgb, ..t })
     }
+}
+
+/// Puts the term at `from` before the one now at `before`, to do `how` there. A colour nobody chose
+/// went by the place, so it is kept first.
+pub fn move_term(terms: &mut Vec<Term>, from: usize, before: usize, how: Use) {
+    if from >= terms.len() || before > terms.len() {
+        return;
+    }
+    for (i, t) in terms.iter_mut().enumerate() {
+        t.hue.get_or_insert(i);
+    }
+    let mut t = terms.remove(from);
+    t.how = how;
+    terms.insert(if before > from { before - 1 } else { before }, t);
 }
 
 /// How someone left the logs of a request: it is there again the next time.
@@ -209,11 +292,20 @@ pub struct Look {
     pub off: Vec<Id>,
     pub chips: Vec<Chip>,
     pub any: bool,
-    pub min: Option<Level>,
+    /// Only lines of this level.
+    #[serde(alias = "min")]
+    pub level: Option<Level>,
     /// A column for each log.
     pub split: bool,
     /// What is typed next hides lines.
     pub hide: bool,
+    /// The time the query logs cover, instead of what each of them says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<Span>,
+    /// The columns of the table, and whether it is shown instead of the lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<LogColumn>,
+    pub table: bool,
 }
 
 /// Which lines to show, and what to mark in them.
@@ -224,14 +316,15 @@ pub struct Filter {
     pub any: bool,
     /// Every line needs this too, whatever the others say.
     pub must: Option<Term>,
-    pub min: Option<Level>,
+    /// Only lines of this level.
+    pub level: Option<Level>,
 }
 
 impl Filter {
     pub const MUST: usize = usize::MAX;
 
     pub fn matches(&self, l: &LogLine) -> bool {
-        if self.min.is_some_and(|m| l.level < m) {
+        if self.level.is_some_and(|only| l.level != only) {
             return false;
         }
         let of = |how| self.terms.iter().filter(move |t| t.on && t.how == how);
@@ -390,6 +483,52 @@ pub fn has_time(text: &str) -> bool {
     text.chars().take(12).filter(char::is_ascii_digit).count() >= 6
 }
 
+/// The time a line says it was written, told as `at` tells time. It may be written in another time
+/// zone, so whole quarters of an hour between the two are the zone's. `None` when the line starts
+/// with no date and time, or with one that is nowhere near.
+fn written_time(text: &str, at: DateTime<Local>) -> Option<DateTime<Local>> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\W{0,3}(\d{4})[-/](\d\d)[-/](\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,:](\d{1,9}))?").unwrap()
+    });
+    let c = RE.captures(text)?;
+    let n = |i: usize| c[i].parse::<u32>().ok();
+    let day = NaiveDate::from_ymd_opt(c[1].parse().ok()?, n(2)?, n(3)?)?;
+    // `.5` is half a second.
+    let part = c.get(7).map_or(Some(0), |m| format!("{:0<9}", m.as_str()).parse().ok())?;
+    let said = day.and_hms_nano_opt(n(4)?, n(5)?, n(6)?, part)?;
+    let apart = at.naive_local() - said;
+    const QUARTER: i64 = 15 * 60;
+    let zone = TimeDelta::seconds((apart.num_seconds() as f64 / QUARTER as f64).round() as i64 * QUARTER);
+    let near = (apart - zone).abs() <= TimeDelta::minutes(5) && zone.abs() <= TimeDelta::hours(14);
+    near.then(|| at - (apart - zone))
+}
+
+/// Orders lines by when they say they were written. A collector stamps them when it gets to them,
+/// which can be out of order. `lines` come sorted by that stamp. What goes on below a line, such as a
+/// stack trace, stays with it.
+pub fn use_written_times(lines: &mut [LogLine]) {
+    // For each log stream: the stamp of the last line with a time, and the time it says.
+    let mut last: HashMap<(Id, String), (DateTime<Local>, DateTime<Local>)> = HashMap::new();
+    for l in lines.iter_mut() {
+        let stream = (l.source.clone(), l.origin.clone());
+        match written_time(&l.text, l.at) {
+            Some(said) => {
+                last.insert(stream, (l.at, said));
+                l.at = said;
+            }
+            None if !has_time(&l.text) => {
+                if let Some((stamp, said)) = last.get(&stream)
+                    && *stamp == l.at
+                {
+                    l.at = *said;
+                }
+            }
+            None => {}
+        }
+    }
+    lines.sort_by_key(|l| l.at);
+}
+
 /// Turn rows, indexes into `lines` from old to new, around. Lines that were written together,
 /// such as an exception and its stack trace, keep their own order.
 pub fn newest_first<L: AsRef<LogLine>>(lines: &[L], rows: &[usize]) -> Vec<usize> {
@@ -428,6 +567,8 @@ pub struct Pace {
     pub every: Every,
     /// Counts how often someone asked.
     pub asked: u64,
+    /// The time queries cover, instead of their own.
+    pub span: Option<Span>,
 }
 
 /// Until the next look: after `every`, or `usual`, but not sooner than `least`. At once when asked,
@@ -545,6 +686,75 @@ pub async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_of_ones_own_make_a_level() {
+        // With the usual ones, so tests beside this one see no difference.
+        set_level_words(&format!("{ERROR_WORDS}, declined, code:99"), "");
+        assert_eq!(level_of("payment Declined"), Level::Error);
+        assert_eq!(level_of("got code:99 back"), Level::Error);
+        assert_eq!(level_of("undeclined"), Level::Info);
+        let text = "was declined";
+        assert!(
+            marks(text)
+                .iter()
+                .any(|(r, m)| &text[r.clone()] == "declined" && *m == Mark::Level(Level::Error))
+        );
+        set_level_words(" , ", "");
+        assert_eq!(level_of("payment declined"), Level::Info);
+    }
+
+    #[test]
+    fn lines_go_by_the_time_they_say() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 4).unwrap().and_hms_opt(13, 9, 6).unwrap();
+        let stamp = day.and_local_timezone(Local).unwrap();
+        let line = |text: &str, late: i64| LogLine {
+            source: "s".into(),
+            origin: "o".into(),
+            at: stamp + TimeDelta::seconds(late),
+            level: Level::Info,
+            text: text.into(),
+        };
+        // Stamped in another order than written, and written eight hours ahead.
+        let mut lines = vec![
+            line("2026/03/04 21:09:05:325 third", 0),
+            line("2026/03/04 21:09:04:924 first", 1),
+            line("   at Some.Stack()", 1),
+            line("2026/03/04 21:09:05:246 second", 2),
+            line("2001/01/01 00:07:30 a date it only talks about", 3),
+        ];
+        use_written_times(&mut lines);
+        let order: Vec<_> = lines.iter().map(|l| l.text.split_whitespace().last().unwrap()).collect();
+        assert_eq!(order, ["first", "Some.Stack()", "second", "third", "about"]);
+        assert_eq!(lines[0].at, stamp - TimeDelta::milliseconds(1076));
+    }
+
+    #[test]
+    fn a_moved_chip_keeps_its_colour() {
+        let of = |t: &str| Term::plain(t, Use::Keep).unwrap();
+        let mut terms = vec![of("a"), of("b"), of("c")];
+        move_term(&mut terms, 0, 3, Use::Mark);
+        let now: Vec<_> = terms.iter().map(|t| (t.text.as_str(), t.how, t.hue)).collect();
+        assert_eq!(now, [("b", Use::Keep, Some(1)), ("c", Use::Keep, Some(2)), ("a", Use::Mark, Some(0))]);
+        move_term(&mut terms, 2, 0, Use::Keep);
+        assert_eq!(terms.iter().map(|t| t.text.as_str()).collect::<String>(), "abc");
+        move_term(&mut terms, 7, 0, Use::Hide);
+        move_term(&mut terms, 0, 7, Use::Hide);
+        assert_eq!((terms.len(), terms[0].how), (3, Use::Keep));
+    }
+
+    #[test]
+    fn chip_colours_are_kept() {
+        let mut t = Term::plain("x", Use::Mark).unwrap();
+        t.rgb = Some(0x12a5a5);
+        let chip = Chip::from(&t);
+        let back: Chip = serde_json::from_str(&serde_json::to_string(&chip).unwrap()).unwrap();
+        assert_eq!(back.term().unwrap().rgb, Some(0x12a5a5));
+        let old: Chip = serde_json::from_str(r#"{"text":"x","how":"mark","on":true}"#).unwrap();
+        assert_eq!((old.rgb, old.hue), (None, None));
+        let look: Look = serde_json::from_str("{}").unwrap();
+        assert_eq!(look.span, None);
+    }
     use std::io::Write as _;
 
     #[test]
@@ -711,7 +921,12 @@ mod tests {
         let quiet = f(&["pay", "-health"]);
         assert!(quiet.matches(&l("GET /Pay")) && !quiet.matches(&l("GET /pay health")));
         assert!(f(&[r"/id=\d+/"]).matches(&l("id=42")) && !f(&[r"/id=\d+/"]).matches(&l("id=x")));
-        assert!(!Filter { min: Some(Level::Warn), ..Default::default() }.matches(&l("info only")));
+        let warnings = Filter { level: Some(Level::Warn), ..Default::default() };
+        assert!(!warnings.matches(&l("info only")) && !warnings.matches(&l("an error")));
+        assert!(warnings.matches(&l("a warning")));
+        // Filters saved before keep their level.
+        let old: Look = serde_json::from_str(r#"{"min":"warn"}"#).unwrap();
+        assert_eq!(old.level, Some(Level::Warn));
         // Spaces and quotes are part of it, those around it are not.
         assert!(f(&[" a  b "]).matches(&l("x A  b")) && !f(&["a  b"]).matches(&l("a b")));
         assert!(f(&["\"id\": 7"]).matches(&l("{\"id\": 7}")) && !f(&["a b"]).matches(&l("b a")));

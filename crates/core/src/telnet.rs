@@ -224,6 +224,60 @@ pub fn unspell(s: &str) -> String {
     out + &s[from..]
 }
 
+/// A message as written, with the names of its control bytes instead of their `\\xNN`: `‹ETX›`.
+pub fn badged(s: &str) -> String {
+    let (mut out, mut from) = (String::with_capacity(s.len()), 0);
+    for (r, b) in escapes(s) {
+        if s[r.clone()].starts_with("\\x") && b.is_ascii_control() {
+            out.push_str(&s[from..r.start]);
+            out.push_str(&spell(&(b as char).to_string()));
+            // Line ends and tabs stay as they are written.
+            if matches!(b, b'\r' | b'\n' | b'\t') {
+                out.truncate(out.len() - 1);
+                out.push_str(&written(b));
+            }
+            from = r.end;
+        }
+    }
+    out + &s[from..]
+}
+
+/// And back to how it is written.
+pub fn unbadged(s: &str) -> String {
+    let (mut out, mut from) = (String::with_capacity(s.len()), 0);
+    for r in spelled(s) {
+        out.push_str(&s[from..r.start]);
+        out.extend(of_name(&s[r.start + OPEN.len_utf8()..r.end - SHUT.len_utf8()]).map(|c| written(c as u8)));
+        from = r.end;
+    }
+    out + &s[from..]
+}
+
+/// A message as written, cut into the bytes that open it (SOH, STX), what it says, and the bytes
+/// that close it (ETX, EOT, with any line end after them).
+pub fn framed(s: &str) -> (&str, &str, &str) {
+    let all = escapes(s);
+    let mut from = 0;
+    for (r, b) in &all {
+        if r.start != from || !matches!(b, 1 | 2) {
+            break;
+        }
+        from = r.end;
+    }
+    let (mut to, mut end) = (s.len(), s.len());
+    for (r, b) in all.iter().rev() {
+        if r.end != end || r.start < from || !matches!(b, 3 | 4 | b'\r' | b'\n') {
+            break;
+        }
+        end = r.start;
+        // A line end alone is not a frame.
+        if matches!(b, 3 | 4) {
+            to = r.start;
+        }
+    }
+    (&s[..from], &s[from..to], &s[to..])
+}
+
 /// The escapes in a message as it is written, and the byte each one stands for.
 pub fn escapes(s: &str) -> Vec<(Range<usize>, u8)> {
     let mut out = vec![];
@@ -588,6 +642,14 @@ mod tests {
         assert_eq!(join(&parts, 5), shown);
         // One that is escaped itself, line ends and frames are none.
         assert_eq!(separator(r"\x02a\\x05b\r\n\x03"), None);
+
+        let shown = badged(r"a\x03\x05\r\x0a\\x03\x41{{v}}");
+        assert_eq!(shown, r"a‹ETX›‹ENQ›\r\n\\x03\x41{{v}}");
+        assert_eq!(unbadged(&shown), r"a\x03\x05\r\n\\x03\x41{{v}}");
+
+        assert_eq!(framed(r"\x02a\x03b\x03\r\n"), (r"\x02", r"a\x03b", r"\x03\r\n"));
+        assert_eq!(framed(r"a\r\n"), ("", r"a\r\n", ""));
+        assert_eq!(framed(r"\x02\x03"), (r"\x02", "", r"\x03"));
         assert_eq!(split(r"a\\x05b", 5).len(), 1);
         assert_eq!(split("a|{{b|c}}|d", b'|'), ["a", "{{b|c}}", "d"]);
         assert_eq!(split(r"a\tb", b'\t'), ["a", "b"]);

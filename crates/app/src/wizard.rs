@@ -9,7 +9,7 @@ use api_er_core::{Request, curl};
 
 pub struct Wizard {
     paste: Entity<InputState>,
-    /// Collections that were there before, to tell what an import added.
+    /// What was there before, to tell what an import added.
     had: usize,
     _subs: [Subscription; 2],
 }
@@ -32,7 +32,7 @@ impl Wizard {
         // Once it is on screen, so a paste goes straight into it.
         let focus = paste.focus_handle(cx);
         window.defer(cx, move |w, cx| focus.focus(w, cx));
-        Self { paste, had: state(cx).read(cx).collections.len(), _subs }
+        Self { paste, had: kept(cx), _subs }
     }
 
     fn finish(&mut self, open: Option<Request>, cx: &mut Context<Self>) {
@@ -79,8 +79,20 @@ impl Wizard {
                 )
                 .child(icon(IconName::ChevronRight).small().text_color(k.muted))
         };
-        let new = state(cx).read(cx).collections.len().saturating_sub(self.had);
+        let new = kept(cx).saturating_sub(self.had);
+        let import = way(
+            "import",
+            IconName::Download,
+            "Import your data",
+            "api-er or Postman files, or a zip. You can drop them here too",
+        )
+        .border_1()
+        .border_color(k.accent.opacity(0.5))
+        .bg(k.accent.opacity(0.07))
+        .on_click(|_, w, cx| transfer::import(w, cx))
+        .test_support();
         card("Start with a request", cx)
+            .child(import)
             .child(
                 h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(entry(&self.paste))).child(
                     Button::new("open")
@@ -93,15 +105,6 @@ impl Wizard {
                 v_flex()
                     .w_full()
                     .gap_1()
-                    .child(
-                        way(
-                            "import",
-                            IconName::Download,
-                            "Import from Postman",
-                            "Pick files or a zip, or drop them here",
-                        )
-                        .on_click(|_, w, cx| transfer::import(w, cx)),
-                    )
                     .child(
                         way(
                             "samples",
@@ -129,9 +132,9 @@ impl Wizard {
                         .text_color(k.good)
                         .child(icon(IconName::CircleCheck).small())
                         .child(if new == 1 {
-                            "1 collection is in".to_owned()
+                            "Your data is in".to_owned()
                         } else {
-                            format!("{new} collections are in")
+                            format!("{new} things are in")
                         }),
                 )
             })
@@ -153,6 +156,12 @@ impl Wizard {
     }
 }
 
+/// Everything an import can bring.
+fn kept(cx: &App) -> usize {
+    let s = state(cx).read(cx);
+    s.collections.len() + s.environments.len() + s.log_sets.len()
+}
+
 fn card(title: &'static str, cx: &App) -> Div {
     let k = skin(cx);
     v_flex()
@@ -170,7 +179,7 @@ fn card(title: &'static str, cx: &App) -> Div {
 impl Render for Wizard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let k = skin(cx);
-        let ready = state(cx).read(cx).collections.len() > self.had;
+        let ready = kept(cx) > self.had;
         let wide = window.viewport_size().width > rems(56.).to_pixels(window.rem_size());
         let done = Button::new("done").on_click(cx.listener(|this, _, _, cx| this.finish(None, cx)));
         let cards = if wide { h_flex().items_stretch() } else { v_flex() };

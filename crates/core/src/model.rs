@@ -341,6 +341,9 @@ pub enum LogKind {
         query: String,
         #[serde(default)]
         minutes: u32,
+        /// A query over a fixed time, in Unix seconds, instead of the last `minutes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        between: Option<(i64, i64)>,
     },
 }
 

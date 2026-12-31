@@ -1,27 +1,35 @@
 //! Live logs from files, folders and CloudWatch, together or side by side.
 //! The same view is a tab of its own and a section inside a request.
 
+#[path = "log_chips.rs"]
+mod log_chips;
 #[path = "log_lines.rs"]
 mod log_lines;
+#[path = "log_table.rs"]
+mod log_table;
 
 use crate::kv::{PickWhat, pick};
 use crate::log_text::LINE;
 use crate::mood::{Mood, mood};
+use crate::range_picker;
 use crate::state::{Go, settings, state};
 use crate::suggest;
 use crate::ui::*;
+use api_er_core::columns::LogColumn;
 use api_er_core::logs::{
-    Chip, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, follow, newest_first, trim,
+    Chip, ERROR_WORDS, Every, Filter, Level, LogEvent, LogLine, Look, Pace, Term, Use, WARN_WORDS, follow,
+    level_of, newest_first, set_level_words, trim,
 };
+use api_er_core::span::Span;
 use api_er_core::store::{LineClick, LogSet};
 use api_er_core::telnet::{Shown, spell, spelled, unspell};
 use api_er_core::trace::{self, Found};
 use api_er_core::{Follow, Id, LogKind, LogSource, Response, cloudwatch, new_id};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, RopeExt as _};
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollbarHandle as _;
 use log_lines::{Grip, Touch, above, row_at};
+use log_table::Chooser;
 use std::collections::HashMap;
 
 /// Lines to hold, of all logs together.
@@ -43,7 +51,7 @@ struct Trail {
 }
 
 /// How often to refresh: on the button, and in its menu.
-const EVERY: [(Every, &str, &str); 8] = [
+pub(crate) const EVERY: [(Every, &str, &str); 8] = [
     (Every::Usual, "Auto", "Auto, as fast as the log allows"),
     (Every::Seconds(1), "1 s", "Every second"),
     (Every::Seconds(5), "5 s", "Every 5 seconds"),
@@ -99,7 +107,7 @@ fn lenders(here: &[LogSource], cx: &App) -> Vec<Lent> {
 
 /// What an empty filter field says.
 fn hint(hide: bool) -> &'static str {
-    if hide { "Hide lines with this, then Enter" } else { "Show only lines with this, then Enter" }
+    if hide { "Hide, then Enter" } else { "Filter, then Enter" }
 }
 
 /// The names of the colours a chip can have, in the order of `Skin::hues`.
@@ -154,6 +162,14 @@ pub struct LogsView {
     /// Only beside a request.
     trail: Option<Trail>,
     split: bool,
+    /// Columns of a table, shown instead of the lines when `table` is on.
+    columns: Vec<LogColumn>,
+    table: bool,
+    chooser: Option<Chooser>,
+    /// How many letters wide each column has grown.
+    letters: Vec<usize>,
+    /// The width of a letter of a line.
+    ch: Pixels,
     /// New lines wait here while paused.
     held: Vec<LogLine>,
     paused: bool,
@@ -164,6 +180,10 @@ pub struct LogsView {
     row: Pixels,
     focus: FocusHandle,
     scroll: Vec<Grip>,
+    /// The chip a dragged one is over, and whether it goes after it.
+    landing: Option<(usize, bool)>,
+    /// What makes a line an error and a warning, as the lines here were read.
+    words: (String, String),
     tx: tokio::sync::mpsc::UnboundedSender<LogEvent>,
     pace: tokio::sync::watch::Sender<Pace>,
     _pump: Task<()>,
@@ -176,6 +196,8 @@ impl EventEmitter<FollowChanged> for LogsView {}
 impl LogsView {
     pub fn new(sources: Vec<LogSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let words = chosen_words(cx);
+        set_level_words(&words.0, &words.1);
         let typed = input("", hint(false), window, cx);
         let _subs = [
             cx.subscribe_in(&typed, window, |this, _, e: &InputEvent, w, cx| match e {
@@ -191,6 +213,7 @@ impl LogsView {
                     this.pace.send_modify(|p| p.every = every);
                     cx.notify();
                 }
+                this.relevel(cx);
             }),
         ];
         let _pump = cx.spawn(async move |this, cx| {
@@ -222,6 +245,11 @@ impl LogsView {
             whose: None,
             trail: None,
             split: false,
+            columns: vec![],
+            table: false,
+            chooser: None,
+            letters: vec![],
+            ch: px(8.),
             held: vec![],
             paused: false,
             stick: true,
@@ -229,8 +257,10 @@ impl LogsView {
             row: px(20.),
             focus: cx.focus_handle(),
             scroll: vec![],
+            landing: None,
+            words,
             tx,
-            pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, asked: 0 }),
+            pace: tokio::sync::watch::Sender::new(Pace { every: settings(cx).log_every, ..Pace::default() }),
             _pump,
             _subs,
         };
@@ -322,8 +352,11 @@ impl LogsView {
         self.hidden = look.off;
         self.hidden.retain(|h| self.sources.iter().any(|s| s.id == *h));
         self.terms = look.chips.iter().filter_map(Chip::term).collect();
-        (self.filter.any, self.filter.min) = (look.any, look.min);
+        (self.filter.any, self.filter.level) = (look.any, look.level);
         (self.split, self.hide) = (look.split, look.hide);
+        (self.columns, self.table) = (look.columns, look.table);
+        (self.chooser, self.letters) = (None, vec![]);
+        self.set_span(look.span, cx);
         self.typed.update(cx, |t, cx| t.set_placeholder(hint(look.hide), window, cx));
         self.refilter(cx);
     }
@@ -338,9 +371,12 @@ impl LogsView {
             off: self.hidden.clone(),
             chips: self.terms.iter().map(Chip::from).collect(),
             any: self.filter.any,
-            min: self.filter.min,
+            level: self.filter.level,
             split: self.split,
             hide: self.hide,
+            span: self.pace.borrow().span,
+            columns: self.columns.clone(),
+            table: self.table,
         }
     }
 
@@ -381,6 +417,73 @@ impl LogsView {
         // New lines come this way too, and change nothing.
         if state(cx).read(cx).log_look(whose) != look {
             state(cx).update(cx, |s, cx| s.save_log_look(whose, look, cx));
+        }
+    }
+
+    /// Other words were chosen for errors and warnings.
+    fn relevel(&mut self, cx: &mut Context<Self>) {
+        let words = chosen_words(cx);
+        if self.words == words {
+            return;
+        }
+        set_level_words(&words.0, &words.1);
+        self.words = words;
+        for l in self.lines.iter_mut() {
+            Rc::make_mut(l).level = level_of(&l.text);
+        }
+        self.held.iter_mut().for_each(|l| l.level = level_of(&l.text));
+        self.refilter(cx);
+    }
+
+    /// The time the query logs cover, instead of what each says. They start over.
+    fn set_span(&mut self, span: Option<Span>, cx: &mut Context<Self>) {
+        if self.pace.borrow().span == span {
+            return;
+        }
+        self.pace.send_modify(|p| p.span = span);
+        let asked = self.asked();
+        self.lines.retain(|l| !asked.contains(&l.source));
+        self.held.retain(|l| !asked.contains(&l.source));
+        self.forget();
+        for s in self.sources.clone() {
+            if asked.contains(&s.id) {
+                let text = "Searching".into();
+                self.status.insert(s.id.clone(), Status { ok: true, text, mfa: false, busy: true });
+                self.start(s);
+            }
+        }
+        self.refilter(cx);
+    }
+
+    /// Says which logs a time is for, when live ones are beside the queries.
+    fn only_for(&self) -> Option<String> {
+        let asked = self.asked();
+        let shown = self.sources.iter().filter(|s| !self.hidden.contains(&s.id));
+        let (queries, live): (Vec<_>, Vec<_>) = shown.partition(|s| asked.contains(&s.id));
+        let names = match queries.as_slice() {
+            [] => return None,
+            [one] => one.name.clone(),
+            [one, two] => format!("{} and {}", one.name, two.name),
+            more => format!("{} query logs", more.len()),
+        };
+        (!live.is_empty()).then(|| format!("Applies to {names}. Other logs are not affected."))
+    }
+
+    /// What the query logs cover, on a button.
+    fn covers(&self) -> String {
+        if let Some(s) = self.pace.borrow().span {
+            return s.label();
+        }
+        let shown = self.sources.iter().filter(|s| !self.hidden.contains(&s.id));
+        let mut own = shown.filter_map(|s| match &s.kind {
+            LogKind::CloudWatch { query, minutes, between, .. } if !query.trim().is_empty() => {
+                Some(between.map_or(Span::Last((*minutes).max(1)), |(a, b)| Span::Between(a, b)))
+            }
+            _ => None,
+        });
+        match own.next() {
+            Some(first) if own.all(|s| s == first) => first.label(),
+            _ => "Own times".into(),
         }
     }
 
@@ -471,8 +574,11 @@ impl LogsView {
             self.terms = look.chips.iter().filter_map(Chip::term).collect();
             self.filter.any = look.any;
         }
+        if self.columns.is_empty() {
+            (self.columns, self.table) = (look.columns, look.table);
+        }
         if self.sources.is_empty() {
-            (self.split, self.filter.min) = (look.split, look.min);
+            (self.split, self.filter.level) = (look.split, look.level);
         }
         for s in all {
             if !has(&self.sources, s) {
@@ -515,6 +621,9 @@ impl LogsView {
     }
 
     fn visible_text(&self) -> String {
+        if self.table {
+            return self.table_text();
+        }
         let mut out = String::new();
         for c in &self.shown {
             for i in c.rows.iter() {
@@ -523,13 +632,6 @@ impl LogsView {
             }
         }
         out
-    }
-
-    /// The colour of a term, the same in its chip and in the lines.
-    fn hue(&self, term: usize, cx: &App) -> Hsla {
-        let k = skin(cx);
-        let picked = self.filter.terms.get(term).and_then(|t| t.hue);
-        k.hues.get(picked.unwrap_or(term)).copied().unwrap_or(k.accent)
     }
 
     fn typing(&self, cx: &App) -> Option<Term> {
@@ -608,12 +710,34 @@ impl LogsView {
     /// Look for new lines now, and choose how often that happens by itself.
     fn refresher(&self, cx: &mut Context<Self>) -> Div {
         let now = settings(cx).log_every;
+        // A time does nothing to a log that is switched off.
+        let asked = self.asked().iter().filter(|id| !self.hidden.contains(id)).count();
+        let range = (asked > 0).then(|| {
+            let me = cx.entity();
+            let note = self.only_for();
+            let tip = note.clone().unwrap_or_else(|| "The time the queries cover".into());
+            Button::new("range")
+                .ghost()
+                .small()
+                .icon(icon(IconName::CalendarClock))
+                .label(self.covers())
+                .tip(tip)
+                .dropdown_caret(true)
+                .dropdown(move |spot, w, cx| {
+                    let (now, me) = (me.read(cx).pace.borrow().span, me.clone());
+                    let note = note.clone();
+                    let offer = range_picker::Offer { now, refresh: true, reset: now.is_some(), note };
+                    let on = move |s, _: &mut Window, cx: &mut App| me.update(cx, |v, cx| v.set_span(s, cx));
+                    range_picker::open(spot, offer, on, w, cx)
+                })
+        });
         h_flex()
+            .children(range)
             .child(
                 tool("refresh", IconName::RefreshCw, "Refresh now")
                     .on_click(cx.listener(|this, _, _, _| this.pace.send_modify(|p| p.asked += 1))),
             )
-            .child(
+            .children((asked == 0).then(|| {
                 Button::new("every")
                     .ghost()
                     .small()
@@ -627,8 +751,8 @@ impl LogsView {
                                 move |_, _, cx| crate::settings_view::edit(cx, |s| s.log_every = every),
                             ))
                         })
-                    }),
-            )
+                    })
+            }))
     }
 
     /// Chooses what a click on a line does.
@@ -773,149 +897,6 @@ impl LogsView {
         self.terms.retain(|t| !t.text.eq_ignore_ascii_case(text));
         self.terms.extend(Term::plain(text, how));
         self.refilter(cx);
-    }
-
-    /// One thing entered to look for. A click goes to its lines, a right click offers what to do.
-    fn term(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let t = &self.terms[i];
-        let k = skin(cx);
-        let color = if t.how == Use::Hide { k.bad } else { self.hue(i, cx) };
-        let set = |how: Use| {
-            cx.listener(move |v: &mut Self, _: &ClickEvent, _, cx| {
-                v.terms.get_mut(i).into_iter().for_each(|t| t.how = how);
-                v.refilter(cx);
-            })
-        };
-        let (sign, tip, other) = match t.how {
-            Use::Keep => (IconName::Eye, "Hide these lines instead", Use::Hide),
-            Use::Hide => (IconName::EyeOff, "Show only these lines instead", Use::Keep),
-            Use::Mark => (IconName::Highlighter, "Show only these lines instead", Use::Keep),
-        };
-        let (me, term) = (cx.entity(), t.clone());
-        let hidden = t.how == Use::Hide;
-        let label = Button::new(("term", i))
-            .ghost()
-            .xsmall()
-            .label(Shown::of(&t.text).text)
-            .tip(match (hidden, t.on) {
-                (false, _) => {
-                    "Go to the next line with it, with Shift to the one before. Right click to change it"
-                }
-                (true, true) => "Switch off. Right click to change it",
-                (true, false) => "Switch on. Right click to change it",
-            })
-            .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
-                if hidden {
-                    // Its lines are not there to go to.
-                    v.terms.get_mut(i).into_iter().for_each(|t| t.on ^= true);
-                    v.refilter(cx);
-                } else {
-                    v.jump(i, e.modifiers().shift, w, cx);
-                }
-            }));
-        let went = self.jumped(&t.text);
-        let hues = k.hues;
-        let now = t.hue.unwrap_or(i);
-        let menu = move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let change = |label: &'static str, f: fn(&mut Term)| {
-                let me = me.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    me.update(cx, |v, cx| {
-                        v.terms.get_mut(i).into_iter().for_each(f);
-                        v.refilter(cx);
-                    })
-                })
-            };
-            let (me, paint) = (me.clone(), me.clone());
-            let m = m
-                .item(change("Show only lines with it", |t| t.how = Use::Keep).checked(term.how == Use::Keep))
-                .item(change("Hide lines with it", |t| t.how = Use::Hide).checked(term.how == Use::Hide))
-                .item(change("Only highlight it", |t| t.how = Use::Mark).checked(term.how == Use::Mark))
-                .separator()
-                .item(change(if term.on { "Switch off" } else { "Switch on" }, |t| t.on ^= true))
-                .item(
-                    PopupMenuItem::new("Edit")
-                        .on_click(move |_, w, cx| me.update(cx, |v, cx| v.edit_term(i, w, cx))),
-                );
-            if term.how == Use::Hide {
-                return m;
-            }
-            HUES.iter().enumerate().fold(m.separator(), |m, (hue, name)| {
-                let me = paint.clone();
-                m.item(
-                    PopupMenuItem::new(*name)
-                        .icon(
-                            icon(if hue == now { IconName::Check } else { IconName::Palette })
-                                .text_color(hues[hue]),
-                        )
-                        .on_click(move |_, _, cx| {
-                            me.update(cx, |v, cx| {
-                                v.terms.get_mut(i).into_iter().for_each(|t| t.hue = Some(hue));
-                                v.refilter(cx);
-                            })
-                        }),
-                )
-            })
-        };
-        h_flex()
-            .id(("chip", i))
-            .test_support()
-            .rounded_full()
-            .border_1()
-            .border_color(color.opacity(0.5))
-            .bg(color.opacity(0.1))
-            .when(!t.on, |d| d.opacity(0.45))
-            .child(
-                Button::new(("flip", i))
-                    .ghost()
-                    .xsmall()
-                    .icon(icon(sign).text_color(color))
-                    .accessibility_label(tip)
-                    .tip(tip)
-                    .on_click(set(other)),
-            )
-            .child(label)
-            .children(went.map(|n| div().text_xs().text_color(k.muted).child(n)))
-            .child(tool(("drop", i), IconName::X, "Remove").xsmall().on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.terms.remove(i);
-                    this.refilter(cx);
-                },
-            )))
-            .context_menu(menu)
-            .into_any_element()
-    }
-
-    /// What was entered, by what it does.
-    fn terms(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let k = skin(cx);
-        let uses =
-            [(Use::Keep, "Only with", k.muted), (Use::Hide, "Hidden", k.bad), (Use::Mark, "Marked", k.muted)];
-        let mut out = vec![];
-        for (how, name, color) in uses {
-            let all: Vec<usize> = (0..self.terms.len()).filter(|i| self.terms[*i].how == how).collect();
-            if all.is_empty() {
-                continue;
-            }
-            let several = how == Use::Keep && all.iter().filter(|i| self.terms[**i].on).count() > 1;
-            let chips: Vec<AnyElement> = all.into_iter().map(|i| self.term(i, cx)).collect();
-            let me = cx.entity();
-            out.push(self.group(name, color, cx).children(chips).when(several, |d| {
-                d.child(segmented(
-                    "any",
-                    [(false, "All of them".into()), (true, "Any of them".into())],
-                    self.filter.any,
-                    cx,
-                    move |v, _, cx| {
-                        me.update(cx, |this, cx| {
-                            this.filter.any = v;
-                            this.refilter(cx);
-                        })
-                    },
-                ))
-            }));
-        }
-        out
     }
 
     /// What the logs that are not there yet are doing.
@@ -1084,22 +1065,47 @@ impl Render for LogsView {
                                     ),
                             ),
                     )
-                    .child(segmented(
-                        "level",
-                        [
-                            level(None, "All"),
-                            level(Some(Level::Warn), "Warnings"),
-                            level(Some(Level::Error), "Errors"),
-                        ],
-                        self.filter.min,
-                        cx,
-                        move |v, _, cx| {
-                            this.update(cx, |this, cx| {
-                                this.filter.min = v;
-                                this.refilter(cx);
-                            })
-                        },
-                    ))
+                    .child(
+                        div()
+                            .id("levels")
+                            .tip("Right click to choose what counts")
+                            .child(segmented(
+                                "level",
+                                [
+                                    level(None, "All"),
+                                    level(Some(Level::Warn), "Warnings"),
+                                    level(Some(Level::Error), "Errors"),
+                                ],
+                                self.filter.level,
+                                cx,
+                                move |v, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.filter.level = v;
+                                        this.refilter(cx);
+                                    })
+                                },
+                            ))
+                            .context_menu(|m, _, _| {
+                                m.item(
+                                    PopupMenuItem::new("Edit error words")
+                                        .icon(icon(IconName::Pencil))
+                                        .on_click(|_, w, cx| ask_words(true, w, cx)),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Edit warning words")
+                                        .icon(icon(IconName::Pencil))
+                                        .on_click(|_, w, cx| ask_words(false, w, cx)),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("Use the usual words").on_click(|_, _, cx| {
+                                        crate::settings_view::edit(cx, |s| {
+                                            (s.error_words, s.warn_words) = Default::default();
+                                        })
+                                    }),
+                                )
+                            }),
+                    )
                     .when(self.sources.len() > 1, |d| {
                         d.child(
                             tool("split", IconName::Columns2, "One column per log")
@@ -1119,6 +1125,21 @@ impl Render for LogsView {
                                 this.refilter(cx);
                             })),
                     )
+                    .child(
+                        tool("table", IconName::Table, "Show as a table")
+                            .selected(self.table)
+                            .on_click(cx.listener(|this, _, w, cx| this.set_table(!this.table, w, cx))),
+                    )
+                    .when(self.table, |d| {
+                        d.child(
+                            tool("columns-choose", IconName::ListPlus, "Choose columns")
+                                .selected(self.chooser.is_some())
+                                .on_click(cx.listener(|this, _, w, cx| match this.chooser {
+                                    Some(_) => this.done_choosing(w, cx),
+                                    None => this.choose(None, w, cx),
+                                })),
+                        )
+                    })
                     .child(self.refresher(cx))
                     .child(
                         tool(
@@ -1187,12 +1208,15 @@ impl Render for LogsView {
                         },
                     ),
             )
+            .children(self.chooser_panel(cx))
             .child(if count == 0 {
                 let held = if self.paused && !self.held.is_empty() {
                     format!("Paused, {} new lines waiting", self.held.len())
+                } else if let Some(what) = searching.clone() {
+                    what
                 } else if self.lines.is_empty() {
                     let why = self.status.values().find(|s| !s.ok).map(|s| s.text.clone());
-                    searching.clone().or(why).unwrap_or_else(|| {
+                    why.unwrap_or_else(|| {
                         let answered = self.sources.iter().all(|s| self.status.contains_key(&s.id));
                         if answered { "Waiting for new lines" } else { "Opening the logs" }.into()
                     })
@@ -1202,7 +1226,8 @@ impl Render for LogsView {
                     "Nothing matches the filter".into()
                 };
                 let bad = searching.is_none() && self.status.values().any(|s| !s.ok);
-                let look = match (self.lines.is_empty(), self.paused) {
+                let waiting = self.lines.is_empty() || searching.is_some();
+                let look = match (waiting, self.paused) {
                     (true, false) => Some(if bad { Mood::Sad } else { Mood::Busy }),
                     _ => None,
                 };
@@ -1242,6 +1267,31 @@ impl Render for LogsView {
 /// The end of `data.referenceId`.
 fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
+}
+
+fn chosen_words(cx: &App) -> (String, String) {
+    let s = settings(cx);
+    (s.error_words.clone(), s.warn_words.clone())
+}
+
+/// Change the words for errors, or for warnings.
+fn ask_words(errors: bool, window: &mut Window, cx: &mut App) {
+    let (error, warn) = chosen_words(cx);
+    let (title, now, usual) = match errors {
+        true => ("Words that mean an error", error, ERROR_WORDS),
+        false => ("Words that mean a warning", warn, WARN_WORDS),
+    };
+    let now = if now.is_empty() { usual.to_owned() } else { now };
+    ask_for(title, &now, "Words split by commas, * for any ending", "Save", window, cx, move |v, _, cx| {
+        // The usual ones are not kept, so they can grow with api-er.
+        let v = if v == usual { String::new() } else { v };
+        crate::settings_view::edit(cx, |s| if errors { s.error_words = v } else { s.warn_words = v });
+    });
+}
+
+/// What a chip says, with control characters by name.
+fn clip_chip(text: &str) -> String {
+    Shown::of(text).text
 }
 
 /// A value that fits a chip.
@@ -1307,6 +1357,8 @@ struct SourceForm {
     live: bool,
     query: Entity<EditorState>,
     minutes: Entity<InputState>,
+    /// What a query covers.
+    span: Span,
     busy: bool,
     error: Option<String>,
     /// The account wants an MFA code first.
@@ -1355,10 +1407,18 @@ impl SourceForm {
         let mut pattern = "*.log;*.txt".to_owned();
         let (mut profile, mut region, mut groups, mut query, mut minutes, mut cloud) =
             (String::new(), String::new(), vec![], String::new(), 15, false);
+        let mut between = None;
         match s.map(|s| s.kind) {
             Some(LogKind::Local { path: p, pattern: q }) => (path, pattern) = (p, q),
-            Some(LogKind::CloudWatch { profile: a, region: b, groups: c, query: d, minutes: e }) => {
-                (profile, region, groups, query, minutes, cloud) = (a, b, c, d, e, true);
+            Some(LogKind::CloudWatch {
+                profile: a,
+                region: b,
+                groups: c,
+                query: d,
+                minutes: e,
+                between: f,
+            }) => {
+                (profile, region, groups, query, minutes, between, cloud) = (a, b, c, d, e, f, true);
             }
             None => {}
         }
@@ -1390,6 +1450,7 @@ impl SourceForm {
             live,
             query,
             minutes: input(&minutes.to_string(), "15", window, cx),
+            span: between.map_or(Span::Last(minutes.max(1)), |(a, b)| Span::Between(a, b)),
             busy: false,
             error: None,
             mfa: false,
@@ -1412,12 +1473,19 @@ impl SourceForm {
                 return None;
             }
             let query = if self.live { String::new() } else { self.query.read(cx).value().to_string() };
+            let typed = get(&self.minutes, cx).parse().unwrap_or(15);
+            let (minutes, between) = match self.span {
+                _ if self.live => (typed, None),
+                Span::Last(m) => (m, None),
+                Span::Between(a, b) => (typed, Some((a, b))),
+            };
             let kind = |groups: &[String]| LogKind::CloudWatch {
                 profile: self.profile.clone(),
                 region: get(&self.region, cx),
                 groups: groups.to_vec(),
                 query: query.clone(),
-                minutes: get(&self.minutes, cx).parse().unwrap_or(15),
+                minutes,
+                between,
             };
             let first = short(&self.groups[0]);
             let more = self.groups.len() - 1;
@@ -1736,9 +1804,38 @@ impl Render for SourceForm {
                                 })
                             },
                         ))
-                        .child(div().text_sm().text_color(k.muted).child("last"))
-                        .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
-                        .child(div().text_sm().text_color(k.muted).child("minutes"))
+                        .map(|d| {
+                            if self.live {
+                                return d
+                                    .child(div().text_sm().text_color(k.muted).child("last"))
+                                    .child(div().w(rems(4.)).child(entry(&self.minutes).small()))
+                                    .child(div().text_sm().text_color(k.muted).child("minutes"));
+                            }
+                            let form = this.clone();
+                            d.child(
+                                Button::new("form-range")
+                                    .outline()
+                                    .icon(icon(IconName::CalendarClock))
+                                    .label(self.span.label())
+                                    .dropdown_caret(true)
+                                    .dropdown(move |spot, w, cx| {
+                                        let (now, form) = (form.read(cx).span, form.clone());
+                                        let offer = range_picker::Offer {
+                                            now: Some(now),
+                                            refresh: false,
+                                            reset: false,
+                                            note: None,
+                                        };
+                                        let on = move |s: Option<Span>, _: &mut Window, cx: &mut App| {
+                                            form.update(cx, |f, cx| {
+                                                f.span = s.unwrap_or(f.span);
+                                                cx.notify();
+                                            })
+                                        };
+                                        range_picker::open(spot, offer, on, w, cx)
+                                    }),
+                            )
+                        })
                         .into_any_element(),
                 ))
                 .when(!self.live, |d| {
@@ -2018,7 +2115,7 @@ mod tests {
             v.add_term("a /b/", Use::Hide, cx);
             v.terms.extend(["/c+/", "d"].into_iter().filter_map(|t| Term::typed(t, Use::Keep)));
             v.terms[2].on = false;
-            (v.filter.any, v.filter.min, v.split, v.hide) = (true, Some(Level::Warn), true, true);
+            (v.filter.any, v.filter.level, v.split, v.hide) = (true, Some(Level::Warn), true, true);
         });
         visit("two", cx, &|v, _| {
             assert!(v.terms.is_empty() && v.hidden.is_empty() && !v.split, "each request has its own")
@@ -2035,7 +2132,10 @@ mod tests {
                 terms,
                 [("a /b/", Use::Hide, true), ("/c+/", Use::Keep, true), ("d", Use::Keep, false)]
             );
-            assert_eq!((v.filter.any, v.filter.min, v.split, v.hide), (true, Some(Level::Warn), true, true));
+            assert_eq!(
+                (v.filter.any, v.filter.level, v.split, v.hide),
+                (true, Some(Level::Warn), true, true)
+            );
         });
     }
 
@@ -2410,9 +2510,303 @@ mod tests {
         .unwrap();
     }
 
+    /// The logs with what floats over them, as the window draws it.
+    struct Held(gpui_kit::Entity<LogsView>);
+
+    impl gpui_kit::Render for Held {
+        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _};
+            gpui_kit::div().size_full().child(self.0.clone()).child(crate::float::float(cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn chips_are_dragged_and_coloured(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-chips", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let chips = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let v = view.read(cx);
+                v.terms.iter().map(|t| (t.text.clone(), t.how, t.hue)).collect::<Vec<_>>()
+            })
+        };
+        act(cx, &|_, cx| {
+            view.update(cx, |v, cx| {
+                v.add_term("one", Use::Mark, cx);
+                v.add_term("two", Use::Mark, cx);
+                v.add_term("gone", Use::Hide, cx);
+            })
+        });
+        // Dragged onto the near half of the first one, the second goes before it.
+        act(cx, &|window, cx| {
+            let chip = |i: usize| window.find(("chip", i)).bounds();
+            let to = point(chip(0).left() + px(4.), chip(0).center().y);
+            window.drag(point(chip(1).left() + px(40.), chip(1).center().y), to, cx);
+        });
+        let now = chips(cx);
+        assert_eq!(now[0], ("two".into(), Use::Mark, Some(1)), "{now:?}");
+        assert_eq!(now[1], ("one".into(), Use::Mark, Some(0)));
+        // Onto a chip of another group, it does what that one does.
+        act(cx, &|window, cx| {
+            let chip = |i: usize| window.find(("chip", i)).bounds();
+            window.drag(
+                point(chip(0).left() + px(40.), chip(0).center().y),
+                point(chip(2).right() - px(4.), chip(2).center().y),
+                cx,
+            );
+        });
+        assert_eq!(chips(cx)[2], ("two".into(), Use::Hide, Some(1)));
+        // The colours are in a menu of their own.
+        act(cx, &|window, cx| window.right_click(("chip", 0usize), cx));
+        act(cx, &|window, cx| window.press("up", cx));
+        act(cx, &|window, cx| window.press("right", cx));
+        act(cx, &|window, cx| window.click(("more", 1usize), cx));
+        cx.update(|cx| {
+            let t = &view.read(cx).terms[0];
+            assert_eq!(t.rgb, Some(crate::color_card::MORE[1].0), "{}", t.text);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_time_is_picked_for_queries_alone(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-range", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(800.)), |window, cx| {
+            let file = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "f".into(), name: "f".into(), kind: file };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        eprintln!("STEP 1");
+        act(cx, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("range").is_none() && window.try_find("every").is_some());
+            let kind = LogKind::CloudWatch {
+                profile: "none".into(),
+                region: "none".into(),
+                groups: vec!["group".into()],
+                query: "fields @message".into(),
+                minutes: 15,
+                between: None,
+            };
+            view.update(cx, |v, cx| v.put(LogSource { id: "q".into(), name: "q".into(), kind }, cx));
+        });
+        eprintln!("STEP 2");
+        act(cx, &|window, cx| {
+            assert!(window.try_find("every").is_none(), "the picker has it");
+            let note = view.read(cx).only_for().unwrap();
+            assert_eq!(note, "Applies to q. Other logs are not affected.");
+            assert_eq!(view.read(cx).covers(), "Last 15 min");
+            window.click("range", cx);
+        });
+        eprintln!("STEP 3");
+        act(cx, &|window, cx| {
+            assert!(window.try_find("range-note").is_some());
+            window.click(("preset", 3usize), cx)
+        });
+        eprintln!("STEP 4");
+        cx.update(|cx| assert_eq!(view.read(cx).covers(), "Last 1 h"));
+        eprintln!("STEP 5");
+        cx.update(|cx| assert_eq!(view.read(cx).look().span, Some(api_er_core::span::Span::Last(60))));
+
+        // With the query switched off there is no time to choose.
+        for (off, shown) in [(vec!["q".to_owned()], false), (vec![], true)] {
+            act(cx, &|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.hidden = off.clone();
+                    v.refilter(cx);
+                });
+                window.render_frame(cx);
+                assert_eq!(window.try_find("range").is_some(), shown);
+                assert_eq!(window.try_find("every").is_some(), !shown);
+            });
+        }
+
+        // Today from its first to its last minute, then back to what the log says itself.
+        eprintln!("STEP 6");
+        act(cx, &|window, cx| window.click("range", cx));
+        eprintln!("STEP 7");
+        act(cx, &|window, cx| window.click(("range-kind", 1usize), cx));
+        eprintln!("STEP 8");
+        act(cx, &|window, cx| window.click("range-apply", cx));
+        eprintln!("STEP 9");
+        cx.update(|cx| {
+            let span = view.read(cx).look().span;
+            assert!(
+                matches!(span, Some(api_er_core::span::Span::Between(a, b)) if b - a > 80_000),
+                "{span:?}"
+            );
+        });
+        eprintln!("STEP 10");
+        act(cx, &|window, cx| window.click("range", cx));
+        eprintln!("STEP 11");
+        act(cx, &|window, cx| window.click("range-reset", cx));
+        eprintln!("STEP 12");
+        cx.update(|cx| assert_eq!(view.read(cx).look().span, None));
+
+        // The dialog of a log picks its own time the same way, over the dialog.
+        eprintln!("STEP 13");
+        act(cx, &|window, cx| {
+            let source = view.read(cx).sources[1].clone();
+            super::open_editor(view.clone(), Some(source), window, cx);
+        });
+        eprintln!("STEP 14");
+        act(cx, &|window, cx| window.click("form-range", cx));
+        eprintln!("STEP 15");
+        act(cx, &|window, cx| window.click(("preset", 4usize), cx));
+        eprintln!("STEP 16");
+        act(cx, &|window, cx| window.click("ok", cx));
+        eprintln!("STEP 17");
+        cx.update(|cx| {
+            let kind = &view.read(cx).sources[1].kind;
+            assert!(matches!(kind, LogKind::CloudWatch { minutes: 180, between: None, .. }), "{kind:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fields_are_ticked_into_a_table(cx: &mut TestAppContext) {
+        crate::window_tests::open("log-table", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
+        let mut view = None;
+        let w = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };
+            let source = LogSource { id: "s".into(), name: "s".into(), kind };
+            let v = cx.new(|cx| LogsView::new(vec![source], window, cx));
+            view = Some(v.clone());
+            Root::new(cx.new(|_| Held(v)), window, cx)
+        });
+        let view = view.unwrap();
+        let act = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(w.into(), |_, window, cx| {
+                f(window, cx);
+                (0..3).for_each(|_| window.render_frame(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.recall("table-test", window, cx);
+            })
+        });
+        act(cx, &|_, cx| {
+            view.update(cx, |v, cx| {
+                let line = |text: &str| LogLine {
+                    source: "s".into(),
+                    origin: "o".into(),
+                    at: chrono::Local::now(),
+                    level: Level::Info,
+                    text: text.into(),
+                };
+                v.push(vec![line("app=shop code=7"), line("nothing to find")], cx);
+            })
+        });
+        // The first time, the chooser comes with the table.
+        act(cx, &|window, cx| window.click("table", cx));
+        act(cx, &|window, cx| window.click(("field", 1usize), cx));
+        act(cx, &|window, cx| window.click(("field", 0usize), cx));
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["code", "app"]);
+            let text = v.visible_text();
+            assert!(text.starts_with("time\tcode\tapp\n"), "{text}");
+            assert!(text.contains("\t7\tshop\n") && text.contains("\tnothing to find\n"), "{text}");
+        });
+        // A column is carried up in the chooser, and its edge dragged in the table.
+        act(cx, &|window, cx| {
+            let grip = |i: usize| window.find(("col-grip", i)).bounds().center();
+            window.drag(grip(1), grip(0), cx);
+        });
+        cx.update(|cx| assert_eq!(view.read(cx).columns[0].name, "app"));
+        act(cx, &|window, cx| {
+            let edge = window.find(("widen", 0usize)).bounds().center();
+            window.drag(edge, point(edge.x + px(80.), edge.y), cx);
+        });
+        cx.update(|cx| assert!(view.read(cx).columns[0].width.is_some()));
+        act(cx, &|window, cx| window.click(("col-drop", 1usize), cx));
+        act(cx, &|window, cx| window.click("columns-done", cx));
+        // A line with none of the columns is still text to select.
+        act(cx, &|window, cx| {
+            let v = view.read(cx);
+            let rows = v.shown[0].rows.clone();
+            let row = rows.iter().position(|i| v.lines[*i].text.starts_with("nothing")).unwrap();
+            let at = window.find(("lines", 0usize)).bounds().origin;
+            let y = at.y + v.row * (row as f32 + 0.5);
+            window.drag(point(at.x + px(100.), y), point(at.x + px(220.), y), cx);
+        });
+        cx.update(|cx| {
+            let text = view.read(cx).selected_text();
+            assert!(text.as_ref().is_some_and(|t| "nothing to find".contains(t.as_str())), "{text:?}");
+        });
+        act(cx, &|window, cx| {
+            assert!(window.try_find("chooser").is_none());
+            window.click(("lines", 0usize), cx);
+        });
+        cx.update(|cx| {
+            let look = view.read(cx).look();
+            assert!(look.table && look.columns.len() == 1, "{look:?}");
+            let kept = crate::state::state(cx).read(cx).log_look("table-test");
+            assert_eq!(kept.columns, look.columns);
+        });
+        act(cx, &|window, cx| {
+            let line = view.read(cx).lines.iter().find(|l| l.text.starts_with("nothing")).unwrap().clone();
+            view.update(cx, |v, cx| v.selection_column(&line, 8..10, window, cx));
+        });
+        act(cx, &|window, cx| window.press("enter", cx));
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.columns.len(), 2, "{:?}", v.columns);
+            assert!(v.visible_text().contains("\tto\n"), "{}", v.visible_text());
+        });
+        act(cx, &|window, cx| window.click("table", cx));
+        cx.update(|cx| assert!(!view.read(cx).look().table));
+        // A table of no columns is no table.
+        act(cx, &|window, cx| {
+            view.update(cx, |v, cx| {
+                v.columns.clear();
+                v.set_table(true, window, cx);
+            })
+        });
+        act(cx, &|window, cx| window.click("columns-done", cx));
+        cx.update(|cx| assert!(!view.read(cx).look().table));
+    }
+
     #[gpui_kit::test]
     fn a_chip_goes_to_its_lines(cx: &mut TestAppContext) {
         crate::window_tests::open("log-jump", cx);
+        // The log is followed on a thread of its own, which reports when it likes.
+        cx.executor().allow_parking();
         let mut view = None;
         let w = cx.open_window(size(px(700.), px(400.)), |window, cx| {
             let kind = LogKind::Local { path: "no such file".into(), pattern: String::new() };

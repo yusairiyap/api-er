@@ -504,6 +504,7 @@ impl AppState {
             globals: to_map(&self.globals),
             collection: self.collection_of(id).map(|c| to_map(&c.vars)).unwrap_or_default(),
             env: self.active_env().map(|e| to_map(&e.vars)).unwrap_or_default(),
+            env_name: self.active_env().map(|e| e.name.clone()).unwrap_or_default(),
             ..Default::default()
         }
     }

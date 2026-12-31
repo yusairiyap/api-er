@@ -4,6 +4,7 @@
 pub mod certs;
 pub mod cloudwatch;
 pub mod codegen;
+pub mod columns;
 pub mod complete;
 pub mod cookies;
 pub mod curl;
@@ -18,6 +19,7 @@ pub mod postman;
 pub mod runner;
 pub mod script;
 pub mod send;
+pub mod span;
 pub mod store;
 pub mod telnet;
 pub mod trace;

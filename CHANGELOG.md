@@ -2,6 +2,21 @@
 
 Versions are `major.minor.patch`: patch for fixes, minor for new things, major when saved files or exports stop working with older versions.
 
+## 1.2.0
+
+- **Drag filter chips** to put them in your order, which is saved. Drop one on another group to change what it does.
+- **Colors** in a chip's menu: more ready colours, and Custom for any other.
+- **Choose the time of Log Insights queries** from the toolbar: the last minutes, hours or days, or from one day and time to another. It holds for that tab until you reset it, and the add and edit dialog picks the log's own the same way.
+- **Choose what counts as an error or a warning**: right click Warnings or Errors in the logs.
+- **A new time range shows that it is searching**, and the refresh choice is in its picker.
+- **CloudWatch lines are ordered by the time written in them**, not by when they were collected.
+- **Warnings shows only warnings**, no longer errors too.
+- **The time picker shows only while a query log is switched on**, and says which logs it is for when live ones are beside them.
+- **Logs as a table.** Tick the fields api-er finds in XML, JSON and `name=value` lines, or select any part of a line and add it as a column. Clicking a row still opens the whole line.
+- **Control bytes in TCP messages show by name**, with STX and ETX around a message beside its fields, and Backspace in an empty part removes it.
+- **`pm.environment.name` works in scripts**, so ones that check which environment is selected run as they do in Postman.
+- **Import your data** is up front when api-er starts for the first time.
+
 ## 1.1.0
 
 - **OAuth 2** under Auth, for a request, a folder or a collection: sign in with your browser, client credentials or a password. It shows when the token ends and renews it by itself.

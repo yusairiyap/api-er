@@ -137,6 +137,9 @@ pub struct Settings {
     /// How often the logs look for new lines.
     pub log_every: Every,
     pub log_click: LineClick,
+    /// Words that make a log line an error or a warning, split by commas. Empty for the usual ones.
+    pub error_words: String,
+    pub warn_words: String,
     /// Offer values sent before in the fields for headers and variables.
     pub past_values: bool,
     pub redact_logs: bool,
@@ -185,6 +188,8 @@ impl Default for Settings {
             history_limit: 200,
             log_every: Every::Usual,
             log_click: LineClick::default(),
+            error_words: String::new(),
+            warn_words: String::new(),
             past_values: true,
             redact_logs: true,
             secret_buttons: false,
