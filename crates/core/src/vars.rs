@@ -34,6 +34,8 @@ pub struct Scope {
     pub globals: VarMap,
     pub collection: VarMap,
     pub env: VarMap,
+    /// What the selected environment is called, for `pm.environment.name`. Empty when none is.
+    pub env_name: String,
     /// Row from the runner's data file.
     pub data: VarMap,
     /// `pm.variables.set`, lives for one request.

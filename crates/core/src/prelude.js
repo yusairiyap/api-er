@@ -232,7 +232,7 @@
 
   const pm = {
     info: { requestName: S.info.request_name, requestId: S.info.request_id, iteration: S.info.iteration, iterationCount: S.info.iterations, eventName: S.response ? "test" : "prerequest" },
-    environment: store(S.env), globals: store(S.globals), collectionVariables: store(S.collection), iterationData: store(S.data),
+    environment: { ...store(S.env), name: S.env_name || undefined }, globals: store(S.globals), collectionVariables: store(S.collection), iterationData: store(S.data),
     variables: { ...store(S.local), get: lookup, has: (k) => lookup(k) !== undefined, toObject: () => ({ ...S.globals, ...S.collection, ...S.env, ...S.data, ...S.local }) },
     test, sendRequest,
     expect: (v) => new Assertion(v),

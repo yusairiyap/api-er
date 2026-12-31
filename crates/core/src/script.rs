@@ -35,6 +35,8 @@ struct Io {
     globals: VarMap,
     collection: VarMap,
     env: VarMap,
+    #[serde(default)]
+    env_name: String,
     data: VarMap,
     local: VarMap,
     #[serde(default)]
@@ -100,6 +102,7 @@ pub fn run(
         globals: scope.globals.clone(),
         collection: scope.collection.clone(),
         env: scope.env.clone(),
+        env_name: scope.env_name.clone(),
         data: scope.data.clone(),
         local: scope.local.clone(),
         request: prepared.as_ref().map(|p| JsRequest {
@@ -383,6 +386,18 @@ mod tests {
         );
         assert_eq!(o.error, None);
         assert_eq!(p.headers, vec![("A".into(), "2".into()), ("X-Sig".into(), "2".into())]);
+    }
+
+    #[test]
+    fn the_environment_has_its_name() {
+        let code = r#"pm.environment.set("who", pm.environment.name ?? "none");"#;
+        let mut s = Scope { env_name: "Local".into(), ..Default::default() };
+        assert_eq!(go(code, &mut s, "").error, None);
+        assert_eq!(s.env["who"], "Local");
+
+        let mut s = Scope::default();
+        go(code, &mut s, "");
+        assert_eq!(s.env["who"], "none");
     }
 
     #[test]

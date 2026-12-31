@@ -14,6 +14,7 @@ Versions are `major.minor.patch`: patch for fixes, minor for new things, major w
 - **The time picker shows only while a query log is switched on**, and says which logs it is for when live ones are beside them.
 - **Logs as a table.** Tick the fields api-er finds in XML, JSON and `name=value` lines, or select any part of a line and add it as a column. Clicking a row still opens the whole line.
 - **Control bytes in TCP messages show by name**, with STX and ETX around a message beside its fields, and Backspace in an empty part removes it.
+- **`pm.environment.name` works in scripts**, so ones that check which environment is selected run as they do in Postman.
 - **Import your data** is up front when api-er starts for the first time.
 
 ## 1.1.0
